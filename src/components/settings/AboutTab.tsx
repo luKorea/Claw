@@ -62,11 +62,11 @@ export function AboutTab({ onUpdateAvailable }: AboutTabProps) {
   return (
     <div className="space-y-3 pt-2 text-sm">
       <div className="flex items-center gap-3">
-        <div className="flex size-12 shrink-0 items-center justify-center rounded-xl bg-[#F4F8FF]">
+        <div className="flex size-12 shrink-0 items-center justify-center rounded-xl border border-[#E2E8F0] bg-white dark:border-white/15 dark:bg-[#F4F8FF]">
           <img
             src={BRAND_ICON_SRC}
             alt="Claw"
-            className="size-8"
+            className="size-10 select-none"
             draggable={false}
           />
         </div>

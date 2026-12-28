@@ -56,11 +56,11 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
   return (
     <aside className="flex h-full w-64 shrink-0 flex-col border-r bg-sidebar text-sidebar-foreground">
       <div className="flex h-12 items-center gap-2 border-b px-3">
-        <div className="flex size-8 shrink-0 items-center justify-center rounded-md bg-[#F4F8FF]">
+        <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-[#E2E8F0] bg-white dark:border-white/15 dark:bg-[#F4F8FF]">
           <img
             src={BRAND_ICON_SRC}
             alt="Claw"
-            className="size-6"
+            className="size-[26px] select-none"
             draggable={false}
           />
         </div>

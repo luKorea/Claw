@@ -103,8 +103,12 @@ function EmptyState() {
 
   return (
     <div className="flex min-h-[420px] flex-col items-center justify-center px-6 pt-16 text-center">
-      <div className="mb-5 flex size-20 items-center justify-center rounded-md border bg-primary/5 text-primary shadow-sm">
-        <SparklesIcon className="size-9" />
+      <div className="mb-5 flex size-16 items-center justify-center rounded-2xl border border-border/80 bg-card shadow-xs">
+        <img
+          src="/brand/final/claw-ui-mark.svg"
+          alt="Claw"
+          className="size-10"
+        />
       </div>
       <h2 className="text-2xl font-semibold">你好，我是 Claw</h2>
       <p className="mt-2 max-w-md text-sm text-muted-foreground">

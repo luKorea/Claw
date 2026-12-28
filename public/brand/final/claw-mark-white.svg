@@ -1,13 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
-  <title id="title">Claw White Mark</title>
-  <desc id="desc">Single color white Command C logo mark for dark backgrounds.</desc>
-  <path
-    d="M661 275C601 229 525 211 451 225C331 247 235 343 216 466C191 626 300 774 460 801C545 815 630 790 694 735C723 710 748 680 766 646"
-    fill="none"
-    stroke="#FFFFFF"
-    stroke-width="132"
-    stroke-linecap="round"
-    stroke-linejoin="round"
-  />
-  <path d="M685 350L826 511L675 670L638 571L533 535L685 350Z" fill="#FFFFFF"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" fill="none" role="img" aria-label="Claw">
+  <path d="M50 14C66 14 78 24 80 39C68 35 58 39 52 48C46 36 45 24 50 14Z" fill="#FFFFFF" fill-opacity="0.55"/>
+  <path d="M81 68C73 82 58 87 44 82C53 73 55 62 50 52C63 53 74 58 81 68Z" fill="#FFFFFF"/>
+  <path d="M19 68C11 54 14 38 26 29C29 41 37 49 48 50C40 61 30 67 19 68Z" fill="#FFFFFF" fill-opacity="0.78"/>
 </svg>

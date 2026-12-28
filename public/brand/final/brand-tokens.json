@@ -1,13 +1,22 @@
 {
   "name": "Claw",
-  "concept": "Command C",
+  "concept": "Provider Triad",
+  "conceptZh": "三叶汇流",
   "colors": {
     "primary": "#044AE9",
+    "triadLight": "#5A92FF",
+    "triadPrimary": "#044AE9",
+    "triadDeep": "#052882",
+    "triadDarkLight": "#93B8FF",
+    "triadDarkPrimary": "#4A83FF",
+    "triadDarkDeep": "#1D4ED8",
+    "cardBorder": "#E2E8F0",
     "softBlue": "#EAF2FF",
     "surfaceBlue": "#F4F8FF",
-    "ink": "#0B1220",
+    "ink": "#0F172A",
     "muted": "#44617F",
-    "white": "#FFFFFF"
+    "white": "#FFFFFF",
+    "offWhite": "#F8FAFC"
   },
   "usage": {
     "appIcon": "claw-app-icon.svg",

@@ -1,40 +1,60 @@
 # Claw Logo Kit
 
-Final concept: **Command C**.
+Final concept: **Provider Triad（三叶汇流）** — three curved directional blades converging toward a calm central nexus, representing multi-provider AI models routed seamlessly inside one desktop workspace.
 
 ## Colors
 
-- Primary: `#044AE9`
+### Provider Triad (Light Surfaces)
+
+- Triad light blade: `#5A92FF`
+- Triad primary blade (brand primary): `#044AE9`
+- Triad deep blade: `#052882`
+- App icon tile: `#FFFFFF` with `1px` / `3%` `#E2E8F0` border (`rx="22"` on `100×100` viewBox)
+
+### Provider Triad (Dark Wordmark Surfaces)
+
+- Dark triad light blade: `#93B8FF`
+- Dark triad primary blade: `#4A83FF`
+- Dark triad deep blade: `#1D4ED8`
+- Dark wordmark text: `#F8FAFC`
+
+### Supporting Surfaces & Neutrals
+
 - Soft blue: `#EAF2FF`
 - Surface blue: `#F4F8FF`
-- Ink: `#0B1220`
+- Ink: `#0F172A`
 - Muted: `#44617F`
 - White: `#FFFFFF`
 
 ## Source Files
 
-- `claw-app-icon.svg`: main app icon source.
-- `claw-wordmark-horizontal.svg`: logo + Claw wordmark for light backgrounds.
-- `claw-wordmark-white.svg`: logo + Claw wordmark for dark backgrounds.
-- `claw-mark-mono.svg`: blue mono mark for light backgrounds.
-- `claw-mark-white.svg`: white mono mark for dark backgrounds.
-- `claw-ui-mark.svg`: small-size optimized mark for in-app UI, sidebar, and settings dialogs.
-- `brand-tokens.json`: brand color and usage metadata.
-- `preview.html`: visual preview for final assets.
+- `claw-ui-mark.svg`: transparent-background Provider Triad mark (`100×100` viewBox) for in-app UI containers (`/brand/final/claw-ui-mark.svg`, consumed by `Sidebar.tsx` and `AboutTab.tsx`).
+- `claw-app-icon.svg`: white rounded-squircle (`#FFFFFF` + `#E2E8F0` stroke) app icon with `0.84` centered Provider Triad scale.
+- `claw-wordmark-horizontal.svg`: Provider Triad + `Claw` wordmark (`#0F172A`) for light backgrounds.
+- `claw-wordmark-white.svg`: dark-surface Provider Triad + `Claw` wordmark (`#F8FAFC`) for dark backgrounds.
+- `claw-mark-mono.svg`: `#0F172A` monochrome opacity-stepped (`0.45` / `1.0` / `0.72`) mark for light backgrounds.
+- `claw-mark-white.svg`: `#FFFFFF` monochrome opacity-stepped (`0.55` / `1.0` / `0.78`) mark for dark backgrounds.
+- `brand-tokens.json`: brand color palette and asset usage metadata.
+- `preview.html`: visual preview sheet for final assets.
 
-## Client
+## In-App UI Usage Contract
 
-- `client/app-icon-desktop.svg`
-- `client/app-icon-32.png`
-- `client/app-icon-128.png`
-- `client/app-icon-256.png`
-- `client/app-icon-512.png`
-- `client/app-icon-1024.png`
+- Keep `/brand/final/claw-ui-mark.svg` as the canonical path referenced by `src/components/sidebar/Sidebar.tsx` and `src/components/settings/AboutTab.tsx`.
+- Because the deep blade uses `#052882`, mount `claw-ui-mark.svg` on a bright clean tile (`#FFFFFF` with subtle `#E2E8F0` border in light mode, `#F4F8FF` with `rgba(255,255,255,0.15)` border in dark mode) without heavy drop shadows or edge clipping.
 
-The Tauri bundle icons are generated from `client/app-icon-desktop.svg` and written to `src-tauri/icons/`.
-This desktop source keeps extra transparent padding so the icon does not look oversized in the macOS Dock.
+## Desktop Bundle Icons
 
-## Website
+Tauri desktop bundle icons are generated from the Provider Triad app icon and written to `src-tauri/icons/`:
+
+- `src-tauri/icons/icon.png`
+- `src-tauri/icons/32x32.png`
+- `src-tauri/icons/128x128.png`
+- `src-tauri/icons/128x128@2x.png`
+- `src-tauri/icons/icon.icns`
+- `src-tauri/icons/icon.ico`
+- `src-tauri/icons/Square*Logo.png` & `StoreLogo.png`
+
+## Website & PWA
 
 - `website/favicon.svg`
 - `website/favicon-16.png`
@@ -47,11 +67,4 @@ This desktop source keeps extra transparent padding so the icon does not look ov
 - `website/og-logo.svg`
 - `website/og-logo-1200x630.png`
 
-## Mini Program
-
-- `miniprogram/logo.svg`
-- `miniprogram/logo-144.png`
-- `miniprogram/logo-256.png`
-- `miniprogram/logo-512.png`
-
-Use the square app icon for mini program avatar and launcher surfaces. Use the wordmark only in wide marketing material.
+Use the square app icon for launcher and avatar surfaces. Use the horizontal wordmark in wide header or marketing layouts.
