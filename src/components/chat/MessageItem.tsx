@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 
 import { useChat } from '@/hooks/useChat';
+import { formatModelDisplayLabel } from '@/lib/model-routing';
 import { calculateMessageUsageCostUsd, formatUsd } from '@/lib/pricing';
 import { formatCompactTokens } from '@/lib/compaction';
 import { cn } from '@/lib/utils';
@@ -442,8 +443,11 @@ export const MessageItem = memo(function MessageItem({ message }: Props) {
             draggable={false}
           />
         </span>
-        <span className="font-medium text-foreground/85">
-          {message.model ?? 'Claw'}
+        <span
+          className="font-medium text-foreground/85"
+          title={message.model ?? undefined}
+        >
+          {formatModelDisplayLabel(message.model)}
         </span>
         {message.streaming && (
           <span className="inline-flex items-center gap-1 text-[11px] text-accent-foreground">

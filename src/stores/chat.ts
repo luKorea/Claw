@@ -122,6 +122,7 @@ export interface ChatState {
   setConversation: (id: string | null, messages?: ChatMessage[]) => void;
   appendMessage: (msg: ChatMessage) => void;
   updateMessage: (id: string, updater: (m: ChatMessage) => ChatMessage) => void;
+  removeMessage: (id: string) => void;
   appendContentBlock: (messageId: string, block: ContentBlock) => void;
   finalizeMessage: (messageId: string, usage?: Usage | null) => void;
   switchBranch: (messageId: string) => void;
@@ -186,6 +187,23 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return {
         allMessages: nextAll,
         messages: computeActiveBranch(nextAll, s.activeBranchByParent),
+      };
+    }),
+
+  removeMessage: (id) =>
+    set((s) => {
+      const baseAll = s.allMessages.length > 0 ? s.allMessages : s.messages;
+      if (!baseAll.some((m) => m.id === id)) return s;
+      const nextAll = baseAll.filter((m) => m.id !== id);
+      const nextBranch: Record<string, string> = {};
+      for (const [parentKey, childId] of Object.entries(s.activeBranchByParent)) {
+        if (parentKey === id || childId === id) continue;
+        nextBranch[parentKey] = childId;
+      }
+      return {
+        allMessages: nextAll,
+        activeBranchByParent: nextBranch,
+        messages: computeActiveBranch(nextAll, nextBranch),
       };
     }),
 

@@ -21,21 +21,15 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { useSettings } from '@/hooks/useSettings';
 import { useConversations } from '@/hooks/useConversations';
 import { useWorkstationBootstrap } from '@/hooks/useWorkstationBootstrap';
-import {
-  getFirstEnabledCustomModel,
-  resolveCustomModelSelection,
-  useCustomProvidersStore,
-} from '@/stores/customProviders';
+import { resolveRuntimeTarget } from '@/lib/model-routing';
+import { useCustomProvidersStore } from '@/stores/customProviders';
 import {
   applyDisplayPreferences,
   applyTheme,
   useSettingsStore,
 } from '@/stores/settings';
 import { useWorkstationStore } from '@/stores/workstation';
-import {
-  ALL_PROVIDER_IDS,
-  resolveConfiguredModel,
-} from '@/types/providers';
+import { ALL_PROVIDER_IDS } from '@/types/providers';
 import type { AvailableUpdate } from '@/lib/updater';
 
 const COMPACT_THREE_PANE_BREAKPOINT = 1080;
@@ -163,6 +157,9 @@ function WorkstationShell() {
   const customProviders = useCustomProvidersStore((s) => s.providers);
   const customProvidersHydrated = useCustomProvidersStore((s) => s.hydrated);
   const hydrateCustomProviders = useCustomProvidersStore((s) => s.hydrate);
+  const disabledProviders = useSettingsStore((s) => s.disabledProviders);
+  const providerCustomModels = useSettingsStore((s) => s.providerCustomModels);
+  const providerHiddenModels = useSettingsStore((s) => s.providerHiddenModels);
 
   const activeNavView = useWorkstationStore((s) => s.activeNavView);
   const activeSettingsSection = useWorkstationStore((s) => s.activeSettingsSection);
@@ -228,20 +225,16 @@ function WorkstationShell() {
     if (!customProvidersHydrated) void hydrateCustomProviders();
   }, [customProvidersHydrated, hydrateCustomProviders]);
 
-  // 启动时：若默认 provider 未配置 Key，优先切到已配置 provider 的首个模型；
-  // 完全没有 key 时跳转到全页设置工作区引导配置模型服务。
+  // 启动与配置变化时：若默认 provider 未配置 Key 或已被禁用，自动切到可用的静态或自定义模型；
+  // 没有任何可用模型时跳转到全页设置工作区引导配置模型服务。
   useEffect(() => {
     const keyStatesReady = ALL_PROVIDER_IDS.every(
       (provider) => !keys[provider].loading,
     );
     if (!keyStatesReady || !customProvidersHydrated) return;
 
-    const defaultCustomModel = resolveCustomModelSelection(defaultModel);
-    const resolvedModel =
-      defaultCustomModel?.modelId ??
-      resolveConfiguredModel(defaultModel, configuredProviders) ??
-      getFirstEnabledCustomModel()?.modelId ??
-      null;
+    const resolvedTarget = resolveRuntimeTarget(defaultModel, configuredProviders);
+    const resolvedModel = resolvedTarget?.conversationModel ?? null;
     if (resolvedModel && resolvedModel !== defaultModel) {
       setDefaultModel(resolvedModel);
       return;
@@ -263,8 +256,11 @@ function WorkstationShell() {
     customProviders,
     customProvidersHydrated,
     defaultModel,
+    disabledProviders,
     keys,
     openSettings,
+    providerCustomModels,
+    providerHiddenModels,
     setDefaultModel,
   ]);
 

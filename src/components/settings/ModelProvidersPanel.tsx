@@ -27,6 +27,8 @@ import {
 
 import { useSettings } from '@/hooks/useSettings';
 import { LISTABLE_PROVIDERS_FRONTEND, useModels } from '@/hooks/useModels';
+import { isProviderDisabled } from '@/lib/model-routing';
+import { useProviderKeysStore } from '@/stores/providerKeys';
 import { useSettingsStore } from '@/stores/settings';
 import { useModelsStore } from '@/stores/models';
 import {
@@ -54,6 +56,8 @@ import {
   ALL_PROVIDER_IDS,
   MODEL_REGISTRY,
   PROVIDERS,
+  getProviderOfModel,
+  isCustomModelId,
   isCustomProviderId,
   isStaticProviderId,
   makeCustomModelId,
@@ -118,6 +122,66 @@ function isLocalSelection(id: SelectionId): id is `local:${LocalModelRuntime}` {
 
 function uniqIds(ids: readonly string[]): string[] {
   return Array.from(new Set(ids.map((id) => id.trim()).filter(Boolean)));
+}
+
+function maybePromoteCustomProviderAsDefaultModel(provider: {
+  id: CustomProviderId;
+  protocol: CustomProviderProtocol;
+  modelIds: readonly string[];
+  selectedModelId: string;
+  enabled: boolean;
+}): boolean {
+  if (!provider.enabled || isProviderDisabled(provider.id)) {
+    return false;
+  }
+
+  const settings = useSettingsStore.getState();
+  const currentDefault = settings.defaultModel.trim();
+  const keys = useProviderKeysStore.getState().keys;
+
+  let shouldPromote = !currentDefault;
+  if (
+    currentDefault &&
+    !isCustomModelId(currentDefault) &&
+    !isCustomProviderId(currentDefault)
+  ) {
+    let staticProvider: StaticProviderId | null =
+      getProviderOfModel(currentDefault);
+    if (!staticProvider) {
+      for (const pid of ALL_PROVIDER_IDS) {
+        if ((settings.providerCustomModels[pid] ?? []).includes(currentDefault)) {
+          staticProvider = pid;
+          break;
+        }
+      }
+    }
+    if (staticProvider) {
+      const configured = Boolean(keys[staticProvider]?.configured);
+      const disabled = isProviderDisabled(staticProvider);
+      if (!configured || disabled) {
+        shouldPromote = true;
+      }
+    }
+  }
+
+  if (!shouldPromote) return false;
+
+  const chatModels = provider.modelIds.filter(
+    (id) => inferModelModality(id) === 'chat',
+  );
+  const preferredChatModel =
+    (provider.selectedModelId && chatModels.includes(provider.selectedModelId)
+      ? provider.selectedModelId
+      : pickBestProbeModels(chatModels, provider.protocol, 1)[0]) ||
+    chatModels[0] ||
+    provider.selectedModelId ||
+    provider.modelIds[0] ||
+    '';
+
+  if (!preferredChatModel) return false;
+
+  settings.setDefaultModel(makeCustomModelId(provider.id, preferredChatModel));
+  return true;
 }
 
 function ModelCapabilityBadges({ model }: { model: ProviderModelEntry }) {
@@ -523,7 +587,7 @@ export function ModelProvidersPanel() {
                     <span className="min-w-0 flex-1 truncate text-[13px] font-medium">
                       {provider.name}
                     </span>
-                    {provider.enabled ? (
+                    {provider.enabled && !disabledSet.has(provider.id) ? (
                       <span className="shrink-0 rounded-full border border-emerald-500/30 bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-emerald-700 dark:text-emerald-400">
                         ON
                       </span>
@@ -747,7 +811,45 @@ function BuiltinProviderDetail({
         return;
       }
       const key = typedKey || (await getApiKey(providerId));
-      if (LISTABLE_PROVIDERS_FRONTEND.includes(providerId)) {
+      const hasBaseUrlOverride = Boolean(baseUrlOverride.trim());
+      const probeModel =
+        activeModelIds[0] ?? MODEL_REGISTRY[providerId][0]?.id ?? 'claude-sonnet-4-6';
+
+      if (hasBaseUrlOverride) {
+        try {
+          const fetched = await listCustomProviderModels({
+            protocol: meta.protocol,
+            baseUrl: effectiveBaseUrl,
+            apiKey: key,
+          });
+          setModelsIds(providerId, fetched);
+          const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
+          setCheckStatus({
+            kind: 'ok',
+            latencyMs,
+            message: `已获取 ${fetched.length} 个模型`,
+          });
+        } catch (listErr) {
+          const listMsg =
+            listErr instanceof Error ? listErr.message : String(listErr);
+          if (
+            /\b(401|402|403)\b|invalid_api_key|unauthorized|insufficient/i.test(
+              listMsg,
+            )
+          ) {
+            throw listErr;
+          }
+          await testCustomProviderChat({
+            protocol: meta.protocol,
+            streamMode: 'auto',
+            baseUrl: effectiveBaseUrl,
+            apiKey: key,
+            model: probeModel,
+          });
+          const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
+          setCheckStatus({ kind: 'ok', latencyMs });
+        }
+      } else if (LISTABLE_PROVIDERS_FRONTEND.includes(providerId)) {
         const fetched = await listProviderModels(providerId, key);
         setModelsIds(providerId, fetched);
         const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
@@ -757,8 +859,6 @@ function BuiltinProviderDetail({
           message: `已获取 ${fetched.length} 个模型`,
         });
       } else {
-        const probeModel =
-          activeModelIds[0] ?? MODEL_REGISTRY[providerId][0]?.id ?? 'claude-sonnet-4-6';
         await testCustomProviderChat({
           protocol: meta.protocol,
           streamMode: 'auto',
@@ -795,13 +895,15 @@ function BuiltinProviderDetail({
     }
     try {
       const key = typedKey || (await getApiKey(providerId));
-      const fetched = LISTABLE_PROVIDERS_FRONTEND.includes(providerId)
-        ? await listProviderModels(providerId, key)
-        : await listCustomProviderModels({
-            protocol: meta.protocol,
-            baseUrl: effectiveBaseUrl,
-            apiKey: key,
-          });
+      const hasBaseUrlOverride = Boolean(baseUrlOverride.trim());
+      const fetched =
+        hasBaseUrlOverride || !LISTABLE_PROVIDERS_FRONTEND.includes(providerId)
+          ? await listCustomProviderModels({
+              protocol: meta.protocol,
+              baseUrl: effectiveBaseUrl,
+              apiKey: key,
+            })
+          : await listProviderModels(providerId, key);
       setModelsIds(providerId, fetched);
       setModalFetchNotice(`成功同步 ${fetched.length} 个远程模型`);
     } catch (err) {
@@ -1510,6 +1612,8 @@ function CustomProviderDetail({
 }) {
   const updateProvider = useCustomProvidersStore((s) => s.updateProvider);
   const removeProvider = useCustomProvidersStore((s) => s.removeProvider);
+  const disabledProviders = useSettingsStore((s) => s.disabledProviders);
+  const toggleProviderEnabled = useSettingsStore((s) => s.toggleProviderEnabled);
   const defaultModel = useSettingsStore((s) => s.defaultModel);
   const setDefaultModel = useSettingsStore((s) => s.setDefaultModel);
   const defaultImageModel = useSettingsStore((s) => s.defaultImageModel);
@@ -1692,6 +1796,13 @@ function CustomProviderDetail({
           selectedModelId: nextSelected,
         });
         setProbeModelId(nextSelected);
+        if (keyStatus.configured) {
+          maybePromoteCustomProviderAsDefaultModel({
+            ...provider,
+            modelIds: nextIds,
+            selectedModelId: nextSelected,
+          });
+        }
         return { syncedCount: nextIds.length, replacedPlaceholder: true };
       }
 
@@ -1707,11 +1818,18 @@ function CustomProviderDetail({
           });
         }
         setProbeModelId(verifiedModel);
+        if (keyStatus.configured) {
+          maybePromoteCustomProviderAsDefaultModel({
+            ...provider,
+            modelIds: nextIds,
+            selectedModelId: verifiedModel,
+          });
+        }
       }
 
       return { syncedCount: 0, replacedPlaceholder: false };
     },
-    [draft.protocol, provider.id, provider.modelIds, provider.selectedModelId, updateProvider],
+    [draft.protocol, keyStatus.configured, provider, updateProvider],
   );
 
   const handleSaveKey = async () => {
@@ -1738,6 +1856,11 @@ function CustomProviderDetail({
           // 静默回退，不干扰密钥保存成功体验
         }
       }
+      const latestProvider =
+        useCustomProvidersStore
+          .getState()
+          .providers.find((item) => item.id === provider.id) ?? provider;
+      maybePromoteCustomProviderAsDefaultModel(latestProvider);
     } catch (err) {
       setKeyError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -2064,6 +2187,27 @@ function CustomProviderDetail({
     onDeleted();
   };
 
+  const customModelPrefix = `custom-model:${provider.id.slice('custom:'.length)}:`;
+  const preferredDefaultChatModel =
+    probeSelectableModelIds[0] || provider.selectedModelId;
+  const isEffectivelyEnabled =
+    provider.enabled && !disabledProviders.includes(provider.id);
+  const canActivateAsDefault =
+    isEffectivelyEnabled &&
+    keyStatus.configured &&
+    !defaultModel.startsWith(customModelPrefix) &&
+    Boolean(preferredDefaultChatModel);
+
+  const handleActivateAsDefault = () => {
+    if (!preferredDefaultChatModel) return;
+    setDefaultModel(makeCustomModelId(provider.id, preferredDefaultChatModel));
+    if (provider.selectedModelId !== preferredDefaultChatModel) {
+      void updateProvider(provider.id, {
+        selectedModelId: preferredDefaultChatModel,
+      }).catch(() => undefined);
+    }
+  };
+
   return (
     <div className="mx-auto max-w-3xl space-y-5">
       {/* Header */}
@@ -2097,12 +2241,13 @@ function CustomProviderDetail({
 
         <div className="flex shrink-0 items-center gap-2.5 pt-0.5">
           <span className="whitespace-nowrap text-xs font-medium text-muted-foreground">
-            {provider.enabled ? '已启用' : '已停用'}
+            {isEffectivelyEnabled ? '已启用' : '已停用'}
           </span>
           <Switch
             aria-label={`启用服务商 ${provider.name}`}
-            checked={provider.enabled}
+            checked={isEffectivelyEnabled}
             onCheckedChange={(enabled) => {
+              toggleProviderEnabled(provider.id, enabled);
               void updateProvider(provider.id, { enabled }).catch((err: unknown) => {
                 setMetaError(err instanceof Error ? err.message : String(err));
               });
@@ -2120,6 +2265,33 @@ function CustomProviderDetail({
           </Button>
         </div>
       </div>
+
+      {canActivateAsDefault && (
+        <div
+          data-testid="activate-custom-default-bar"
+          className="claw-panel-enter flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/6 px-3.5 py-2.5 text-xs"
+        >
+          <div className="min-w-0 flex-1 text-foreground/90">
+            <span className="font-medium text-primary">平台已就绪</span>
+            <span className="mx-1.5 text-muted-foreground">·</span>
+            <span className="text-muted-foreground">
+              当前默认对话尚未使用「{provider.name}」，首选模型{' '}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">
+                {preferredDefaultChatModel}
+              </code>
+            </span>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            className="h-7 shrink-0 gap-1.5 whitespace-nowrap px-2.5 text-xs"
+            onClick={handleActivateAsDefault}
+          >
+            <StarIcon className="size-3" />
+            设为当前默认对话平台
+          </Button>
+        </div>
+      )}
 
       {/* Card 1: API 密钥 */}
       <section className="space-y-3 rounded-xl border bg-card p-4 shadow-2xs">

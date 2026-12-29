@@ -4,16 +4,27 @@ import { BROWSER_DEMO_API_KEY } from '@/lib/browser-fallback';
 import { resolveMaxTokens } from '@/lib/chat-engine';
 import { conversationApi, messageApi } from '@/lib/db';
 import { getApiKey } from '@/lib/keyring';
+import {
+  filterEnabledStaticProviders,
+  formatProviderChatError,
+  resolveRuntimeTarget,
+  resolveStaticProviderOfModel,
+  type ResolvedRuntimeTarget,
+} from '@/lib/model-routing';
 import { calculateMessageUsageCostUsd } from '@/lib/pricing';
 import { buildAdapterMessages, selectAdapter, type AdapterEvent } from '@/lib/providers';
 import { shouldUseBrowserFallback } from '@/lib/tauri-bridge';
 import { autoTitle, now, uuid } from '@/lib/utils';
 import { useChatStore } from '@/stores/chat';
 import { useConversationsStore } from '@/stores/conversations';
-import { resolveCustomModelSelection } from '@/stores/customProviders';
 import { useWorkstationStore } from '@/stores/workstation';
 import type { ChatMessage, ContentBlock, Usage } from '@/types/claude';
-import { getModelInfo, getProviderOfModel } from '@/types/providers';
+import {
+  ALL_PROVIDER_IDS,
+  isCustomModelId,
+  isCustomProviderId,
+  type ProviderId,
+} from '@/types/providers';
 import type { ArenaColumnState } from '@/types/workstation';
 
 export interface ArenaRunOptions {
@@ -192,24 +203,48 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
       const startedAt = now();
       const controller = new AbortController();
       activeControllers.set(col.id, controller);
+      let resolvedProvider: ProviderId | null = null;
+      let resolvedRequestModel = col.model;
 
       try {
-        const customSel = resolveCustomModelSelection(col.model);
-        const modelInfo = customSel ? null : getModelInfo(col.model);
-        const provider =
-          customSel?.providerId ??
-          modelInfo?.provider ??
-          getProviderOfModel(col.model);
-        if (!provider) {
-          throw new Error(`未知模型: ${col.model}`);
+        const enabledStatic = filterEnabledStaticProviders(ALL_PROVIDER_IDS);
+        let target: ResolvedRuntimeTarget | null = null;
+        if (isCustomModelId(col.model) || isCustomProviderId(col.model)) {
+          const customTarget = resolveRuntimeTarget(col.model, []);
+          if (
+            customTarget &&
+            (customTarget.conversationModel === col.model ||
+              customTarget.provider === col.model)
+          ) {
+            target = customTarget;
+          }
+        } else {
+          const staticProvider = resolveStaticProviderOfModel(
+            col.model,
+            enabledStatic,
+          );
+          if (staticProvider) {
+            target = resolveRuntimeTarget(col.model, new Set([staticProvider]));
+          } else {
+            // 裸模型 ID 未命中启用的内置平台时，在启用自定义 Provider 中精准匹配
+            const candidate = resolveRuntimeTarget(col.model, []);
+            if (candidate && candidate.requestModel === col.model) {
+              target = candidate;
+            }
+          }
         }
-        const requestModel = customSel?.rawModelId ?? col.model;
+        if (!target) {
+          throw new Error(`模型不可用或所属服务商已禁用: ${col.model}`);
+        }
+
+        const provider = target.provider;
+        const requestModel = target.requestModel;
+        resolvedProvider = provider;
+        resolvedRequestModel = requestModel;
         const apiKey = await getApiKey(provider);
 
-        const supportsThinking =
-          customSel?.provider.supportsThinking ?? modelInfo?.supportsThinking ?? false;
         const thinking =
-          opts.thinkingBudget && supportsThinking
+          opts.thinkingBudget && target.supportsThinking
             ? { budget_tokens: opts.thinkingBudget }
             : null;
 
@@ -259,7 +294,10 @@ export const useArenaStore = create<ArenaState>((set, get) => ({
         }));
       } catch (err) {
         const durationMs = now() - startedAt;
-        const message = err instanceof Error ? err.message : String(err);
+        const rawMessage = err instanceof Error ? err.message : String(err);
+        const message = resolvedProvider
+          ? formatProviderChatError(rawMessage, resolvedProvider, resolvedRequestModel)
+          : rawMessage;
         patchColumn(col.id, (c) => ({
           ...c,
           status: controller.signal.aborted ? 'aborted' : 'error',

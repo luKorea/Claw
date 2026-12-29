@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircleIcon,
+  ArrowLeftRightIcon,
   ArrowUpRightIcon,
   BookOpenIcon,
   BotIcon,
@@ -12,12 +14,16 @@ import {
   GitBranchIcon,
   GitForkIcon,
   ImageIcon,
+  Settings2Icon,
   ShieldCheckIcon,
   WrenchIcon,
   XCircleIcon,
+  XIcon,
 } from 'lucide-react';
 
 import { useChat } from '@/hooks/useChat';
+import { useModelSelection } from '@/hooks/useModelSelection';
+import { formatModelDisplayLabel } from '@/lib/model-routing';
 import { useAgentsStore } from '@/stores/agents';
 import { useApprovalsStore } from '@/stores/approvals';
 import { useChatStore, type ActiveSubagentRun } from '@/stores/chat';
@@ -27,6 +33,13 @@ import { useSkillsStore } from '@/stores/skills';
 import { useWorkspacesStore } from '@/stores/workspaces';
 import { useWorkstationStore } from '@/stores/workstation';
 import { cn } from '@/lib/utils';
+import {
+  getProviderOfModel,
+  isCustomProviderId,
+  parseCustomModelId,
+  type ModelInfo,
+  type ProviderId,
+} from '@/types/providers';
 
 import { MessageItem } from './MessageItem';
 import { ToolApprovalCard } from './ToolApprovalCard';
@@ -103,11 +116,7 @@ export function MessageList() {
               </div>
             )}
 
-          {error && (
-            <div className="claw-panel-enter rounded-xl border border-destructive/40 bg-destructive/8 px-3.5 py-2.5 text-sm text-destructive">
-              错误：{error}
-            </div>
-          )}
+          {error && <ChatErrorBanner error={error} />}
 
           <div ref={bottomRef} />
         </div>
@@ -128,6 +137,174 @@ export function MessageList() {
           </Button>
         </div>
       )}
+    </div>
+  );
+}
+
+interface ClassifiedChatError {
+  headline: string;
+  hint: string;
+}
+
+function classifyChatError(rawError: string): ClassifiedChatError {
+  const normalized = rawError.trim();
+  if (/\b402\b|insufficient[_ ]?balance|余额不足/i.test(normalized)) {
+    return {
+      headline: '当前模型服务商账户余额不足 (402)',
+      hint: '可一键切换至其他已配置服务商，或在「模型服务」中停用该内置平台。',
+    };
+  }
+  if (
+    /\b401\b|invalid_api_key|unauthorized|authentication_error|密钥无效|鉴权失败/i.test(
+      normalized,
+    )
+  ) {
+    return {
+      headline: 'API 密钥无效或已过期 (401)',
+      hint: '请前往「模型服务」重新填写或检测该平台的 API 密钥，或切换至其他已配置服务商。',
+    };
+  }
+  if (
+    /\b404\b|model_not_found|无可用渠道|no available channel/i.test(normalized)
+  ) {
+    return {
+      headline: '当前模型在此服务商下不可用',
+      hint: '当前服务商暂未提供此模型渠道，可切换至其他可用模型或在「模型服务」中同步模型列表。',
+    };
+  }
+  if (
+    /\b429\b|rate_limit|rate limit|too many requests|频率受限/i.test(normalized)
+  ) {
+    return {
+      headline: '请求频率受限 (429)',
+      hint: '当前服务商触发限流，请稍后重试或一键切换至其他已配置服务商。',
+    };
+  }
+  return {
+    headline: '请求失败',
+    hint: '请检查网络连接、API 地址与模型配置，或切换至其他已配置服务商重试。',
+  };
+}
+
+function inferFailedProvider(
+  selectedModelId: string | null,
+  requestedModelId: string,
+  flat: readonly ModelInfo[],
+): ProviderId | null {
+  if (selectedModelId) {
+    const matched = flat.find((model) => model.id === selectedModelId);
+    if (matched) return matched.provider;
+  }
+  const ref = selectedModelId || requestedModelId;
+  if (!ref) return null;
+  const parsedCustom = parseCustomModelId(ref);
+  if (parsedCustom) return parsedCustom.providerId;
+  if (isCustomProviderId(ref)) return ref;
+  return getProviderOfModel(ref);
+}
+
+function pickAlternativeModel(
+  flat: readonly ModelInfo[],
+  failedProvider: ProviderId | null,
+  selectedModelId: string | null,
+): ModelInfo | null {
+  if (flat.length === 0) return null;
+  const candidates = failedProvider
+    ? flat.filter((model) => model.provider !== failedProvider)
+    : flat.filter((model) => model.id !== selectedModelId);
+  if (candidates.length === 0) return null;
+
+  const failedIsCustom = failedProvider
+    ? isCustomProviderId(failedProvider)
+    : false;
+  if (failedIsCustom) {
+    return (
+      candidates.find((model) => !isCustomProviderId(model.provider)) ??
+      candidates[0] ??
+      null
+    );
+  }
+  return (
+    candidates.find((model) => isCustomProviderId(model.provider)) ??
+    candidates[0] ??
+    null
+  );
+}
+
+function ChatErrorBanner({ error }: { error: string }) {
+  const { flat, selectedModelId, requestedModelId, selectModel } =
+    useModelSelection();
+
+  const diagnosis = useMemo(() => classifyChatError(error), [error]);
+  const alternativeModel = useMemo(() => {
+    const failedProvider = inferFailedProvider(
+      selectedModelId,
+      requestedModelId,
+      flat,
+    );
+    return pickAlternativeModel(flat, failedProvider, selectedModelId);
+  }, [flat, requestedModelId, selectedModelId]);
+
+  return (
+    <div
+      role="alert"
+      data-testid="chat-error-banner"
+      className="claw-panel-enter space-y-2.5 rounded-xl border border-destructive/35 bg-destructive/6 p-3.5 text-sm shadow-2xs dark:border-destructive/45 dark:bg-destructive/10"
+    >
+      <div className="flex items-start gap-2.5">
+        <AlertCircleIcon className="mt-0.5 size-4 shrink-0 text-destructive" />
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="font-semibold text-destructive">
+            {diagnosis.headline}
+          </div>
+          <p className="text-xs leading-relaxed text-foreground/80">
+            {diagnosis.hint}
+          </p>
+        </div>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          aria-label="关闭错误提示"
+          data-testid="chat-error-dismiss"
+          className="size-6 shrink-0 text-muted-foreground hover:bg-destructive/12 hover:text-destructive"
+          onClick={() => useChatStore.getState().setError(null)}
+        >
+          <XIcon className="size-3.5" />
+        </Button>
+      </div>
+
+      <p className="rounded-lg border border-destructive/20 bg-background/75 px-2.5 py-1.5 font-mono text-[11px] leading-relaxed break-all text-muted-foreground">
+        {error}
+      </p>
+
+      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+        {alternativeModel && (
+          <Button
+            type="button"
+            size="sm"
+            data-testid="chat-error-switch-model"
+            className="h-7 gap-1.5 px-2.5 text-xs"
+            onClick={() => selectModel(alternativeModel.id)}
+          >
+            <ArrowLeftRightIcon className="size-3" />
+            <span className="max-w-[240px] truncate">
+              切换至 {alternativeModel.label}
+            </span>
+          </Button>
+        )}
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          data-testid="chat-error-open-settings"
+          className="h-7 gap-1.5 px-2.5 text-xs"
+          onClick={() => useWorkstationStore.getState().openSettings('providers')}
+        >
+          <Settings2Icon className="size-3" />
+          前往模型服务
+        </Button>
+      </div>
     </div>
   );
 }
@@ -164,7 +341,7 @@ function SubagentsBanner({ runs }: { runs: readonly ActiveSubagentRun[] }) {
               </span>
               <span className="truncate text-muted-foreground">{run.task}</span>
               <span className="tabular-nums ml-auto shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                {run.model}
+                {formatModelDisplayLabel(run.model)}
                 {run.turns !== undefined ? ` · ${run.turns} 轮` : ''}
               </span>
             </div>

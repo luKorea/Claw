@@ -2,6 +2,7 @@ import { useEffect, useMemo } from 'react';
 
 import { inferModelModality } from '@/components/settings/providerCatalog';
 import { useModels } from '@/hooks/useModels';
+import { formatModelDisplayLabel } from '@/lib/model-routing';
 import {
   customProviderToModelInfos,
   resolveCustomModelSelection,
@@ -61,6 +62,12 @@ export function resolveAvailableModelId(
     const resolved = resolveCustomModelSelection(id);
     if (resolved && flat.some((model) => model.id === resolved.modelId)) return resolved.modelId;
   }
+
+  // 裸模型 ID 若不属于可用静态平台，尝试在自定义模型的 rawModelId 中精确匹配
+  const bareMatch = flat.find(
+    (model) => parseCustomModelId(model.id)?.rawModelId === id,
+  );
+  if (bareMatch) return bareMatch.id;
 
   return flat[0]?.id ?? null;
 }
@@ -153,6 +160,13 @@ export function useAvailableModels(): UseAvailableModelsReturn {
 
     const flat = Object.values(grouped).flat();
     const availableIds = new Set(flat.map((model) => model.id));
+    const availableRawCustomIds = new Set<string>();
+    for (const model of flat) {
+      const parsed = parseCustomModelId(model.id);
+      if (parsed) {
+        availableRawCustomIds.add(parsed.rawModelId);
+      }
+    }
     const labelById = new Map(flat.map((model) => [model.id, model.label]));
 
     return {
@@ -163,10 +177,12 @@ export function useAvailableModels(): UseAvailableModelsReturn {
       firstModelId: flat[0]?.id ?? null,
       isModelAvailable: (id: string) => {
         if (availableIds.has(id)) return true;
+        if (availableRawCustomIds.has(id)) return true;
         const resolved = resolveCustomModelSelection(id);
         return resolved ? availableIds.has(resolved.modelId) : false;
       },
-      getModelLabel: (id: string) => labelById.get(id) ?? id,
+      getModelLabel: (id: string) =>
+        labelById.get(id) ?? (id ? formatModelDisplayLabel(id) : ''),
     };
   }, [
     customProviders,

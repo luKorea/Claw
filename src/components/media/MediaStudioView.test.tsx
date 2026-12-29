@@ -4,10 +4,24 @@ import { invoke } from '@tauri-apps/api/core';
 
 import { MediaStudioView } from '@/components/media/MediaStudioView';
 import {
+  generateImage,
+  generateVideo,
+  resetBrowserMediaDemoStateForTest,
+} from '@/lib/media';
+import {
+  handleBrowserFallbackInvoke,
+  resetBrowserDemoState,
+} from '@/lib/browser-fallback';
+import { setBrowserFallbackOverrideForTest } from '@/lib/tauri-bridge';
+import {
   resetCustomProvidersStoreForTest,
   useCustomProvidersStore,
 } from '@/stores/customProviders';
 import { resetMediaStoreForTest, useMediaStore } from '@/stores/media';
+import {
+  resetProviderKeysStoreForTest,
+  useProviderKeysStore,
+} from '@/stores/providerKeys';
 import { useSettingsStore } from '@/stores/settings';
 import {
   resetWorkstationStoreForTest,
@@ -70,7 +84,11 @@ describe('MediaStudioView (2-Pane Studio Architecture + Capsule Composer)', () =
     mockedInvoke.mockReset();
     resetMediaStoreForTest();
     resetCustomProvidersStoreForTest();
+    resetProviderKeysStoreForTest();
     resetWorkstationStoreForTest();
+    resetBrowserDemoState();
+    resetBrowserMediaDemoStateForTest();
+    setBrowserFallbackOverrideForTest(null);
     if (!HTMLElement.prototype.scrollIntoView) {
       HTMLElement.prototype.scrollIntoView = vi.fn();
     }
@@ -90,10 +108,14 @@ describe('MediaStudioView (2-Pane Studio Architecture + Capsule Composer)', () =
     useSettingsStore.setState({
       defaultImageModel: 'gpt-image-1',
       defaultVideoModel: 'MiniMax-Hailuo-02',
+      disabledProviders: [],
+      providerBaseUrlOverrides: {},
     });
   });
 
   afterEach(() => {
+    setBrowserFallbackOverrideForTest(null);
+    vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
@@ -789,5 +811,263 @@ describe('MediaStudioView (2-Pane Studio Architecture + Capsule Composer)', () =
         model: 'wan3.0-video',
       });
     });
+  });
+
+  it('内置平台未配置密钥或已停用时，自动选中首个含对应模态模型的自定义服务商并同步模型；手动切至 custom:* 时若旧模型不匹配自动切换', async () => {
+    const relayProvider = {
+      id: 'custom:llm' as const,
+      name: 'LLM 中转',
+      protocol: 'openai-compatible' as const,
+      baseUrl: 'https://llm.quwork.cn/v1',
+      modelIds: [
+        'deepseek-v4-pro',
+        'qwen-image-2.0',
+        'wan3.0-video',
+        'viduq3-ad_reference2video',
+      ],
+      selectedModelId: 'deepseek-v4-pro',
+      enabled: true,
+      supportsThinking: true,
+      supportsTools: true,
+      streamMode: 'auto' as const,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    mockedInvoke.mockImplementation(async (command) => {
+      if (command === 'list_media_generations') return [];
+      if (command === 'list_custom_providers') return [relayProvider];
+      if (command === 'list_api_key_statuses') {
+        return {
+          anthropic: { configured: false, preview: null, metadataKnown: true },
+          openai: { configured: false, preview: null, metadataKnown: true },
+          deepseek: { configured: false, preview: null, metadataKnown: true },
+          minimaxi: { configured: false, preview: null, metadataKnown: true },
+        };
+      }
+      return undefined;
+    });
+
+    // 1. 内置 openai / minimaxi 均未配置密钥时：自动选 custom:llm + qwen-image-2.0 / wan3.0-video
+    const { unmount } = render(<MediaStudioView />);
+    await waitFor(() => expect(useCustomProvidersStore.getState().hydrated).toBe(true));
+
+    expect(screen.getByRole('button', { name: '选择生成模型' })).toHaveTextContent(
+      'qwen-image-2.0',
+    );
+    fireEvent.click(screen.getByRole('tab', { name: /AI 生视频/ }));
+    expect(screen.getByRole('button', { name: '选择生成模型' })).toHaveTextContent(
+      'wan3.0-video',
+    );
+    unmount();
+
+    // 2. 内置 minimaxi 已配置密钥（默认选中 minimaxi + MiniMax-Hailuo-02）时，手动切至 custom:llm 自动切换视频模型为 wan3.0-video
+    resetMediaStoreForTest();
+    resetProviderKeysStoreForTest();
+    useProviderKeysStore.setState({
+      initialized: true,
+      keys: {
+        ...useProviderKeysStore.getState().keys,
+        minimaxi: {
+          configured: true,
+          preview: 'sk-…mini',
+          metadataKnown: true,
+          loading: false,
+          saving: false,
+          error: null,
+        },
+      },
+    });
+    useMediaStore.setState({ activeTab: 'video' });
+
+    render(<MediaStudioView />);
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '选择生成模型' })).toHaveTextContent(
+        'MiniMax-Hailuo-02',
+      ),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '选择生成模型' }));
+    fireEvent.click(await screen.findByRole('combobox', { name: '服务商' }));
+    fireEvent.click(await screen.findByRole('option', { name: /LLM 中转/ }));
+
+    await waitFor(() => {
+      expect(
+        (screen.getByLabelText('模型 ID') as HTMLInputElement).value,
+      ).toBe('wan3.0-video');
+    });
+  });
+
+  it('自定义中转站同步超过 12 个视频模型时完整展示不截断（不丢失 wan3.0-video 与 viduq3-ad_reference2video）', async () => {
+    const manyVideoModels = [
+      ...Array.from({ length: 13 }, (_, idx) => `kling-v2-clip-${idx + 1}`),
+      'wan3.0-video',
+      'viduq3-ad_reference2video',
+    ];
+    useCustomProvidersStore.setState({
+      hydrated: true,
+      providers: [
+        {
+          id: 'custom:many',
+          name: 'FullRelay',
+          protocol: 'openai-compatible',
+          baseUrl: 'https://llm.quwork.cn/v1',
+          modelIds: manyVideoModels,
+          selectedModelId: 'kling-v2-clip-1',
+          enabled: true,
+          supportsThinking: false,
+          supportsTools: false,
+          streamMode: 'auto',
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+    useMediaStore.setState({ activeTab: 'video' });
+
+    mockedInvoke.mockImplementation(async (command) => {
+      if (command === 'list_media_generations') return [];
+      if (command === 'list_custom_providers') {
+        return useCustomProvidersStore.getState().providers;
+      }
+      return undefined;
+    });
+
+    render(<MediaStudioView />);
+    await waitFor(() => expect(useMediaStore.getState().hydrated).toBe(true));
+
+    fireEvent.click(screen.getByRole('button', { name: '选择生成模型' }));
+    expect(await screen.findByRole('button', { name: 'wan3.0-video' })).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'viduq3-ad_reference2video' }),
+    ).toBeInTheDocument();
+  });
+
+  it('media.ts 自动注入 providerBaseUrlOverrides，并在浏览器回退视频接口遇到 500/400 时自动重试 /videos（402 不重试）', async () => {
+    useSettingsStore.setState({
+      providerBaseUrlOverrides: {
+        openai: 'https://img-proxy.example.com/v1',
+        minimaxi: 'https://vid-proxy.example.com/v1',
+      },
+    });
+
+    mockedInvoke.mockImplementation(async (command, args) => {
+      if (command === 'generate_image') {
+        return makeImageItem({
+          id: 'img-override',
+          provider: (args as { input: GenerateImageInput }).input.provider,
+        });
+      }
+      if (command === 'generate_video') {
+        return makeVideoItem({
+          id: 'vid-override',
+          provider: (args as { input: GenerateVideoInput }).input.provider,
+        });
+      }
+      return undefined;
+    });
+
+    await generateImage({
+      provider: 'openai',
+      model: 'gpt-image-1',
+      mode: 't2i',
+      prompt: 'test override',
+      aspectRatio: '1:1',
+      resolution: '1K',
+      count: 1,
+    });
+    expect(mockedInvoke).toHaveBeenCalledWith('generate_image', {
+      input: expect.objectContaining({
+        provider: 'openai',
+        baseUrlOverride: 'https://img-proxy.example.com/v1',
+      }),
+    });
+
+    await generateVideo({
+      provider: 'minimaxi',
+      model: 'MiniMax-Hailuo-02',
+      mode: 't2v',
+      prompt: 'test video override',
+      aspectRatio: '16:9',
+      resolution: '1080p',
+      durationSecs: 5,
+    });
+    expect(mockedInvoke).toHaveBeenCalledWith('generate_video', {
+      input: expect.objectContaining({
+        provider: 'minimaxi',
+        baseUrlOverride: 'https://vid-proxy.example.com/v1',
+      }),
+    });
+
+    // Browser fallback: /video/generations 返回 HTTP 500 时自动重试 /videos 成功
+    setBrowserFallbackOverrideForTest(true);
+    await handleBrowserFallbackInvoke('create_custom_provider', {
+      input: {
+        id: 'custom:relay',
+        name: 'Relay',
+        protocol: 'openai-compatible',
+        baseUrl: 'https://relay.test/v1',
+        modelIds: ['wan3.0-video'],
+        selectedModelId: 'wan3.0-video',
+        supportsThinking: false,
+        supportsTools: false,
+        streamMode: 'auto',
+      },
+    });
+    await handleBrowserFallbackInvoke('set_api_key', {
+      provider: 'custom:relay',
+      apiKey: 'sk-live-relay',
+    });
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { message: 'route mismatch' } }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 'task_fallback_ok' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+
+    const retryOk = await generateVideo({
+      provider: 'custom:relay',
+      model: 'wan3.0-video',
+      mode: 't2v',
+      prompt: '海边日落',
+      aspectRatio: '16:9',
+      resolution: '1080p',
+      durationSecs: 5,
+    });
+    expect(retryOk.status).toBe('running');
+    expect(retryOk.remoteTaskId).toBe('task_fallback_ok');
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe('https://relay.test/v1/video/generations');
+    expect(fetchSpy.mock.calls[1]?.[0]).toBe('https://relay.test/v1/videos');
+
+    // 402 余额不足属于计费错误，不应盲目重试下一个端点
+    fetchSpy.mockClear();
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: { message: 'Insufficient Balance' } }), {
+        status: 402,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const billingFail = await generateVideo({
+      provider: 'custom:relay',
+      model: 'wan3.0-video',
+      mode: 't2v',
+      prompt: '海边日落',
+      aspectRatio: '16:9',
+      resolution: '1080p',
+      durationSecs: 5,
+    });
+    expect(billingFail.status).toBe('failed');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 });

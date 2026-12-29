@@ -264,7 +264,7 @@ export function MediaCapsuleComposer({
     const matched = provider.modelIds.filter(
       (id) => inferModelModality(id) === targetModality,
     );
-    return (matched.length > 0 ? matched : provider.modelIds).slice(0, 12);
+    return matched.length > 0 ? matched : provider.modelIds;
   }, [activeProvider, enabledCustomProviders, isImage]);
 
   const handleLoadFile = async (
@@ -783,9 +783,9 @@ export function MediaCapsuleComposer({
                 {selectedCustomModels.length > 0 && (
                   <div className="space-y-1.5">
                     <span className="text-[11px] font-medium text-primary">
-                      当前中转站可用模型
+                      当前中转站可用模型 ({selectedCustomModels.length})
                     </span>
-                    <div className="flex max-h-28 flex-wrap gap-1 overflow-y-auto">
+                    <div className="flex max-h-36 flex-wrap gap-1 overflow-y-auto">
                       {selectedCustomModels.map((modelId) => {
                         const active = activeModel === modelId;
                         return (

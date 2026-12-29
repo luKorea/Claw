@@ -56,12 +56,12 @@ describe('AboutTab', () => {
     expect(mockedGetVersion).toHaveBeenCalledTimes(1);
   });
 
-  it('在非 Tauri 浏览器预览环境下回退显示默认版本号 v2.0.0', async () => {
+  it('在非 Tauri 浏览器预览环境下回退显示默认版本号 v2.0.1', async () => {
     mockedGetVersion.mockRejectedValueOnce(new Error('not in tauri'));
 
     render(<AboutTab />);
 
-    expect(await screen.findByText(/v2\.0\.0/)).toBeInTheDocument();
+    expect(await screen.findByText(/v2\.0\.1/)).toBeInTheDocument();
   });
 
   it('手动检查无更新时展示已是最新版本', async () => {

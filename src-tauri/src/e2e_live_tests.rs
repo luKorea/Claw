@@ -389,6 +389,7 @@ async fn full_claw_2_backend_live_e2e() {
         count: 1,
         source_image_data_url: None,
         strength: None,
+        base_url_override: None,
     })
     .await
     .expect("generate_image t2i command");
@@ -423,6 +424,7 @@ async fn full_claw_2_backend_live_e2e() {
         count: 1,
         source_image_data_url: Some(t2i.output_urls[0].clone()),
         strength: Some(0.65),
+        base_url_override: None,
     })
     .await
     .expect("generate_image i2i command");
@@ -456,6 +458,7 @@ async fn full_claw_2_backend_live_e2e() {
         camera_motion: Some("缓慢推近".to_string()),
         first_frame_data_url: Some(t2i.output_urls[0].clone()),
         last_frame_data_url: None,
+        base_url_override: None,
     })
     .await
     .expect("generate_video i2v command");

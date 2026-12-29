@@ -7,11 +7,23 @@ import {
   type CustomProviderInput,
   type CustomProviderProtocol,
 } from '@/stores/customProviders';
+import { useProviderKeysStore } from '@/stores/providerKeys';
+import { useSettingsStore } from '@/stores/settings';
 import { listCustomProviderModels, setApiKey } from '@/lib/keyring';
-import type { CustomProviderId } from '@/types/providers';
+import { isProviderDisabled } from '@/lib/model-routing';
+import {
+  ALL_PROVIDER_IDS,
+  getProviderOfModel,
+  isCustomModelId,
+  isCustomProviderId,
+  makeCustomModelId,
+  type CustomProviderId,
+  type StaticProviderId,
+} from '@/types/providers';
 import { cn } from '@/lib/utils';
 import {
   buildEndpointPreview,
+  inferModelModality,
   PROTOCOL_LABELS,
   QUICK_PROVIDER_PRESETS,
   type QuickProviderPreset,
@@ -41,6 +53,70 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Spinner } from '@/components/ui/spinner';
+
+/**
+ * 当自定义服务商完成密钥配置或模型同步时，若当前默认对话模型仍指向未配置密钥或已停用的内置平台，
+ * 自动将默认对话模型切换为该自定义服务商的首选对话模型，避免新配平台后仍误打旧内置平台。
+ */
+function maybePromoteCustomProviderAsDefaultModel(provider: {
+  id: CustomProviderId;
+  protocol: CustomProviderProtocol;
+  modelIds: readonly string[];
+  selectedModelId: string;
+  enabled: boolean;
+}): boolean {
+  if (!provider.enabled || isProviderDisabled(provider.id)) {
+    return false;
+  }
+
+  const settings = useSettingsStore.getState();
+  const currentDefault = settings.defaultModel.trim();
+  const keys = useProviderKeysStore.getState().keys;
+
+  let shouldPromote = !currentDefault;
+  if (
+    currentDefault &&
+    !isCustomModelId(currentDefault) &&
+    !isCustomProviderId(currentDefault)
+  ) {
+    let staticProvider: StaticProviderId | null =
+      getProviderOfModel(currentDefault);
+    if (!staticProvider) {
+      for (const pid of ALL_PROVIDER_IDS) {
+        if ((settings.providerCustomModels[pid] ?? []).includes(currentDefault)) {
+          staticProvider = pid;
+          break;
+        }
+      }
+    }
+    if (staticProvider) {
+      const configured = Boolean(keys[staticProvider]?.configured);
+      const disabled = isProviderDisabled(staticProvider);
+      if (!configured || disabled) {
+        shouldPromote = true;
+      }
+    }
+  }
+
+  if (!shouldPromote) return false;
+
+  const chatModels = provider.modelIds.filter(
+    (id) => inferModelModality(id) === 'chat',
+  );
+  const preferredChatModel =
+    (provider.selectedModelId && chatModels.includes(provider.selectedModelId)
+      ? provider.selectedModelId
+      : pickBestProbeModels(chatModels, provider.protocol, 1)[0]) ||
+    chatModels[0] ||
+    provider.selectedModelId ||
+    provider.modelIds[0] ||
+    '';
+
+  if (!preferredChatModel) return false;
+
+  settings.setDefaultModel(makeCustomModelId(provider.id, preferredChatModel));
+  return true;
+}
 
 interface AddProviderModalProps {
   open: boolean;
@@ -168,6 +244,7 @@ export function AddProviderModal({
       const created = await createProvider(inputToCreate);
       if (trimmedKey) {
         await setApiKey(created.id, trimmedKey);
+        maybePromoteCustomProviderAsDefaultModel(created);
       }
       onCreated(created.id);
       onOpenChange(false);

@@ -159,6 +159,9 @@ describe('App startup API Key guidance & Claw 2.0 Workstation Shell', () => {
       theme: 'light',
       fontSize: 'md',
       messageDensity: 'comfortable',
+      disabledProviders: [],
+      providerHiddenModels: {},
+      providerCustomModels: {},
     });
     setDefaultModel.mockReset();
     mockedUseHotkeys.mockClear();
@@ -425,5 +428,45 @@ describe('App startup API Key guidance & Claw 2.0 Workstation Shell', () => {
     render(<App />);
 
     expect(screen.getByTestId('agents-skills-view')).toBeInTheDocument();
+  });
+
+  it('禁用当前默认静态 Provider 后，自动切换 defaultModel 到可用的自定义 Provider', async () => {
+    useCustomProvidersStore.setState({
+      providers: [
+        {
+          id: 'custom:quwork',
+          name: 'QuWork',
+          protocol: 'openai-compatible',
+          baseUrl: 'https://llm.quwork.cn/v1',
+          modelIds: ['deepseek-v4-pro'],
+          selectedModelId: 'deepseek-v4-pro',
+          enabled: true,
+          supportsThinking: true,
+          supportsTools: true,
+          streamMode: 'auto',
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      hydrated: true,
+    });
+    useSettingsStore.setState({
+      disabledProviders: ['deepseek'],
+    });
+    mockedUseSettings.mockReturnValue({
+      settings: {
+        defaultModel: 'deepseek-chat',
+        setDefaultModel,
+      },
+      keys: makeKeys(['deepseek']),
+      configuredProviders: new Set<ProviderId>(['deepseek']),
+    } as never);
+
+    render(<App />);
+
+    await waitFor(() =>
+      expect(setDefaultModel).toHaveBeenCalledWith('custom-model:quwork:deepseek-v4-pro'),
+    );
+    expect(screen.queryByTestId('settings-workspace')).not.toBeInTheDocument();
   });
 });

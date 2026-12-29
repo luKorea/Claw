@@ -130,4 +130,66 @@ describe('ChatHeader', () => {
     expect(screen.getByTestId('context-window-meter')).toHaveTextContent('%');
     expect(screen.getByTestId('toggle-right-canvas')).toBeInTheDocument();
   });
+
+  it('区分官方内置动态模型与自定义中转模型：下拉展示分组属性与内置平台右侧标签，触发器提示包含归属服务商', () => {
+    const deepseekDynamic = {
+      id: 'deepseek-v4-pro',
+      label: 'deepseek-v4-pro',
+      provider: 'deepseek' as const,
+      family: 'deepseek-v4-pro',
+      supportsThinking: false,
+      groupLabel: 'DeepSeek',
+    };
+    const customSameName = {
+      id: 'custom-model:llm:deepseek-v4-pro',
+      label: 'LLM · deepseek-v4-pro',
+      provider: 'custom:llm' as const,
+      family: 'openai-compatible',
+      supportsThinking: true,
+      groupLabel: 'LLM · 自定义',
+    };
+
+    mockedUseModelSelection.mockReturnValue({
+      grouped: {
+        DeepSeek: [deepseekDynamic],
+        'LLM · 自定义': [customSameName],
+      },
+      flat: [deepseekDynamic, customSameName],
+      configuredProviders: new Set(['deepseek']),
+      hasAvailableModels: true,
+      firstModelId: 'deepseek-v4-pro',
+      isModelAvailable: () => true,
+      getModelLabel: (id: string) =>
+        id === 'deepseek-v4-pro' ? 'deepseek-v4-pro' : 'LLM · deepseek-v4-pro',
+      requestedModelId: 'deepseek-v4-pro',
+      selectedModelId: 'deepseek-v4-pro',
+      selectedLabel: 'deepseek-v4-pro',
+      invalidModelId: null,
+      selectModel,
+    } as unknown as ReturnType<typeof useModelSelection>);
+
+    renderHeader();
+
+    const picker = screen.getByTestId('header-model-picker');
+    expect(picker).toHaveAttribute('title', 'DeepSeek · deepseek-v4-pro');
+
+    fireEvent.click(picker);
+    const modelList = screen.getByTestId('header-model-list');
+    expect(modelList).toHaveTextContent('内置平台');
+    expect(modelList).toHaveTextContent('自定义平台');
+
+    // 内置动态模型（label === id）右侧展示归属平台标签，避免与自定义 LLM 混淆
+    const officialBtn = screen.getByRole('button', {
+      name: /deepseek-v4-pro DeepSeek/,
+    });
+    expect(officialBtn).toHaveAttribute('title', 'DeepSeek · deepseek-v4-pro');
+
+    const customBtn = screen.getByRole('button', {
+      name: /LLM · deepseek-v4-pro/,
+    });
+    expect(customBtn).toHaveAttribute(
+      'title',
+      'LLM · deepseek-v4-pro（LLM · 自定义）',
+    );
+  });
 });

@@ -9,13 +9,18 @@ vi.mock('@/lib/customProviders', () => ({
 
 import {
   customProviderToModelInfo,
+  customProviderToModelInfos,
+  getFirstEnabledCustomModel,
+  listEnabledCustomProviders,
   normalizeBaseUrl,
   resetCustomProvidersStoreForTest,
+  resolveCustomModelSelection,
   useCustomProvidersStore,
   validateCustomProviderInput,
   type CustomProvider,
   type CustomProviderInput,
 } from '@/stores/customProviders';
+import { useSettingsStore } from '@/stores/settings';
 import {
   createCustomProvider,
   deleteCustomProvider,
@@ -59,6 +64,11 @@ describe('stores/customProviders', () => {
   beforeEach(() => {
     localStorage.clear();
     resetCustomProvidersStoreForTest();
+    useSettingsStore.setState({
+      disabledProviders: [],
+      providerHiddenModels: {},
+      providerCustomModels: {},
+    });
     mockedListCustomProviders.mockReset();
     mockedCreateCustomProvider.mockReset();
     mockedUpdateCustomProvider.mockReset();
@@ -146,7 +156,7 @@ describe('stores/customProviders', () => {
       id: expect.stringMatching(/^custom-model:/),
       provider: updated.id,
       label: '新名称',
-      groupLabel: '自定义',
+      groupLabel: '新名称 · 自定义',
     });
   });
 
@@ -211,5 +221,62 @@ describe('stores/customProviders', () => {
       'custom:legacy_provider',
     );
     expect(localStorage.getItem('claw.custom-providers.v1')).toBeNull();
+  });
+
+  it('listEnabledCustomProviders / resolveCustomModelSelection / getFirstEnabledCustomModel 均遵守 disabledProviders 且支持 providerCustomModels', async () => {
+    const providerA = makeProvider(
+      {
+        ...VALID_INPUT,
+        name: 'QuWork',
+        modelIds: ['deepseek-v4-pro'],
+        selectedModelId: 'deepseek-v4-pro',
+      },
+      'custom:quwork',
+    );
+    const providerB = makeProvider(
+      {
+        ...VALID_INPUT,
+        name: 'BackupRelay',
+        modelIds: ['qwen3.5-flash'],
+        selectedModelId: 'qwen3.5-flash',
+      },
+      'custom:backup',
+    );
+    useCustomProvidersStore.setState({
+      providers: [providerA, providerB],
+      hydrated: true,
+    });
+    useSettingsStore.setState({
+      disabledProviders: [],
+      providerCustomModels: {
+        'custom:quwork': ['manually-added-model'],
+      },
+    });
+
+    // 每个自定义平台拥有独立 groupLabel
+    expect(customProviderToModelInfos(providerA)[0]?.groupLabel).toBe('QuWork · 自定义');
+    expect(customProviderToModelInfos(providerB)[0]?.groupLabel).toBe('BackupRelay · 自定义');
+
+    // 支持解析 providerCustomModels 中追加的模型
+    expect(
+      resolveCustomModelSelection('custom-model:quwork:manually-added-model'),
+    ).toMatchObject({
+      providerId: 'custom:quwork',
+      rawModelId: 'manually-added-model',
+    });
+
+    // 禁用 custom:quwork 后，三个辅助函数均跳过它
+    useSettingsStore.setState({
+      disabledProviders: ['custom:quwork'],
+    });
+    expect(listEnabledCustomProviders().map((p) => p.id)).toEqual(['custom:backup']);
+    expect(
+      resolveCustomModelSelection('custom-model:quwork:deepseek-v4-pro'),
+    ).toBeNull();
+    expect(resolveCustomModelSelection('custom:quwork')).toBeNull();
+    expect(getFirstEnabledCustomModel()).toMatchObject({
+      providerId: 'custom:backup',
+      rawModelId: 'qwen3.5-flash',
+    });
   });
 });

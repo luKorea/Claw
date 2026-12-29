@@ -15,10 +15,6 @@ import { useArtifactsStore } from '@/stores/artifacts';
 import { useChatStore } from '@/stores/chat';
 import { useCheckpointsStore } from '@/stores/checkpoints';
 import { useConversationsStore } from '@/stores/conversations';
-import {
-  getFirstEnabledCustomModel,
-  resolveCustomModelSelection,
-} from '@/stores/customProviders';
 import { useKnowledgeStore } from '@/stores/knowledge';
 import { getActiveMemories, useMemoriesStore } from '@/stores/memories';
 import { useSettingsStore } from '@/stores/settings';
@@ -39,15 +35,15 @@ import {
 import { conversationApi, messageApi } from '@/lib/db';
 import { getApiKey, listConfiguredProviders } from '@/lib/keyring';
 import { listMcpTools } from '@/lib/mcp';
+import {
+  formatProviderChatError,
+  resolveRuntimeTarget,
+  type ResolvedRuntimeTarget,
+} from '@/lib/model-routing';
 import { filterEnabled } from '@/lib/tools/builtin';
 import { mergeToolDefinitions } from '@/lib/tools/executor';
 import { now, uuid } from '@/lib/utils';
-import {
-  getModelInfo,
-  getProviderOfModel,
-  resolveConfiguredModel,
-  type ProviderId,
-} from '@/types/providers';
+import type { ProviderId } from '@/types/providers';
 import type { ChatMessage, ContentBlock, Usage } from '@/types/claude';
 import type { ToolDefinition } from '@/types/tool';
 import type {
@@ -230,53 +226,29 @@ export function cancelActiveChatStream(): void {
   useChatStore.getState().setStreaming(false);
 }
 
-interface ResolvedRuntimeModel {
-  conversationModel: string;
-  requestModel: string;
-  provider: ProviderId;
+interface ResolvedRuntimeModel extends ResolvedRuntimeTarget {
   apiKey: string;
-  supportsThinking: boolean;
 }
 
 async function resolveRuntimeModel(preferredModel: string): Promise<ResolvedRuntimeModel> {
-  const configuredProviders = new Set(await listConfiguredProviders());
-  const firstCustomModel = getFirstEnabledCustomModel();
-  if (configuredProviders.size === 0 && !firstCustomModel) {
-    throw new Error('请先配置至少一个 Provider API Key');
+  const configuredProviders = await listConfiguredProviders();
+  const target = resolveRuntimeTarget(preferredModel, configuredProviders);
+  if (!target) {
+    throw new Error('请先配置至少一个可用的 Provider API Key');
   }
 
-  const preferredCustomModel = resolveCustomModelSelection(preferredModel);
-  const staticModel = preferredCustomModel
-    ? null
-    : resolveConfiguredModel(preferredModel, configuredProviders);
-  const selectedCustomModel =
-    preferredCustomModel ?? (staticModel ? null : firstCustomModel);
-  const conversationModel = selectedCustomModel?.modelId ?? staticModel;
-  if (!conversationModel) {
-    throw new Error('请先配置至少一个 Provider API Key');
+  try {
+    const apiKey = await getApiKey(target.provider);
+    return {
+      ...target,
+      apiKey,
+    };
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      formatProviderChatError(raw, target.provider, target.requestModel),
+    );
   }
-
-  const requestModel = selectedCustomModel?.rawModelId ?? conversationModel;
-  const modelInfo = selectedCustomModel ? null : getModelInfo(conversationModel);
-  const customProvider = selectedCustomModel?.provider ?? null;
-  const provider =
-    selectedCustomModel?.providerId ??
-    (modelInfo ? modelInfo.provider : getProviderOfModel(conversationModel));
-  if (!provider) {
-    throw new Error(`未知模型: ${conversationModel}`);
-  }
-
-  const apiKey = await getApiKey(provider);
-  const supportsThinking =
-    customProvider?.supportsThinking ?? modelInfo?.supportsThinking ?? false;
-
-  return {
-    conversationModel,
-    requestModel,
-    provider,
-    apiKey,
-    supportsThinking,
-  };
 }
 
 function extractTextFromBlocks(blocks: readonly ContentBlock[]): string {
@@ -341,7 +313,11 @@ export function useChat() {
 
       for await (const ev of gen) {
         if (ev.type === 'text_delta') summaryText += ev.text;
-        if (ev.type === 'error') throw new Error(ev.message);
+        if (ev.type === 'error') {
+          throw new Error(
+            formatProviderChatError(ev.message, runtime.provider, runtime.requestModel),
+          );
+        }
       }
 
       if (!summaryText.trim()) return;
@@ -370,7 +346,11 @@ export function useChat() {
     } catch (err) {
       if (!controller.signal.aborted) {
         const msg = err instanceof Error ? err.message : String(err);
-        useChatStore.getState().setError(msg);
+        useChatStore
+          .getState()
+          .setError(
+            formatProviderChatError(msg, runtime.provider, runtime.requestModel),
+          );
       }
       throw err;
     } finally {
@@ -475,6 +455,8 @@ export function useChat() {
           await handleEngineEvent(ev, {
             parentId: currentParentId,
             model: params.conversationModel,
+            provider: params.provider,
+            requestModel: params.requestModel,
             onToolResult: (tr) => {
               if (lastAssistantId) {
                 useChatStore.getState().appendContentBlock(lastAssistantId, {
@@ -537,12 +519,25 @@ export function useChat() {
       } catch (err) {
         if (!controller.signal.aborted) {
           const msg = err instanceof Error ? err.message : String(err);
-          useChatStore.getState().setError(msg);
-        }
-        if (lastAssistantId) {
           useChatStore
             .getState()
-            .updateMessage(lastAssistantId, (m) => ({ ...m, streaming: false }));
+            .setError(
+              formatProviderChatError(msg, params.provider, params.requestModel),
+            );
+        }
+        if (lastAssistantId) {
+          const currentStore = useChatStore.getState();
+          const failedAssistant = currentStore.messages.find(
+            (m) => m.id === lastAssistantId,
+          );
+          if (failedAssistant && failedAssistant.content.length === 0) {
+            currentStore.removeMessage(lastAssistantId);
+          } else if (failedAssistant) {
+            currentStore.updateMessage(lastAssistantId, (m) => ({
+              ...m,
+              streaming: false,
+            }));
+          }
         }
       } finally {
         activeSending = false;
@@ -600,12 +595,15 @@ export function useChat() {
           : (conv?.agent_profile_id ?? useAgentsStore.getState().activeProfileId);
       const activeProfile = getAgentProfileById(activeProfileId);
 
+      // 欢迎页（!conv）与 HeaderModelPicker 保持所见即所得：优先尊重用户当前选中的 settings.defaultModel，
+      // 仅在未设置时再回退到角色/工作区默认模型，避免工作区 defaultModel 静默劫持并回写用户刚选好的模型。
       const preferredModel =
         opts.model ??
         conv?.model ??
-        activeProfile?.model ??
-        activeWorkspace?.defaultModel ??
-        settings.defaultModel;
+        (settings.defaultModel.trim() ||
+          activeProfile?.model ||
+          activeWorkspace?.defaultModel ||
+          '');
 
       let runtime: ResolvedRuntimeModel;
       try {
@@ -828,9 +826,16 @@ export function useChat() {
       const activeProfileId =
         conv?.agent_profile_id ?? useAgentsStore.getState().activeProfileId;
 
-      const runtime = await resolveRuntimeModel(
-        overrideModel ?? conv?.model ?? settings.defaultModel,
-      );
+      let runtime: ResolvedRuntimeModel;
+      try {
+        runtime = await resolveRuntimeModel(
+          overrideModel ?? conv?.model ?? settings.defaultModel,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '未配置 API Key';
+        useChatStore.getState().setError(msg);
+        throw err;
+      }
 
       activeSending = true;
       useChatStore.getState().setStreaming(true);
@@ -905,6 +910,8 @@ export async function handleEngineEvent(
   hooks: {
     parentId?: string | null;
     model?: string;
+    provider?: ProviderId;
+    requestModel?: string;
     onToolResult: (tr: ToolResult) => void;
     onPersist: (blocks: ContentBlock[], usage?: Usage | null) => void;
   },
@@ -1024,12 +1031,19 @@ export async function handleEngineEvent(
         .reverse()
         .find((message) => message.role === 'assistant' && message.streaming);
       if (streamingAssistant) {
-        store.updateMessage(streamingAssistant.id, (message) => ({
-          ...message,
-          streaming: false,
-        }));
+        if (streamingAssistant.content.length === 0) {
+          store.removeMessage(streamingAssistant.id);
+        } else {
+          store.updateMessage(streamingAssistant.id, (message) => ({
+            ...message,
+            streaming: false,
+          }));
+        }
       }
-      store.setError(ev.message);
+      const message = hooks.provider
+        ? formatProviderChatError(ev.message, hooks.provider, hooks.requestModel)
+        : ev.message;
+      store.setError(message);
       return;
     }
     case 'tool_approval_required':

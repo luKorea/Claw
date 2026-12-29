@@ -13,8 +13,15 @@
 
 import { useCallback, useMemo } from 'react';
 
-import { getApiKey, listProviderModels } from '@/lib/keyring';
+import { BUILTIN_PROVIDER_META } from '@/components/settings/providerCatalog';
+import {
+  getApiKey,
+  listCustomProviderModels,
+  listProviderModels,
+} from '@/lib/keyring';
+import { normalizeBaseUrl } from '@/stores/customProviders';
 import { CACHE_TTL_MS, useModelsStore } from '@/stores/models';
+import { useSettingsStore } from '@/stores/settings';
 import {
   ALL_MODELS,
   MODEL_REGISTRY,
@@ -85,7 +92,16 @@ export function useModels(): UseModelsReturn {
       setLoading(provider, true);
       try {
         const apiKey = await getApiKey(provider);
-        const fetched = await listProviderModels(provider, apiKey);
+        const rawOverride =
+          useSettingsStore.getState().providerBaseUrlOverrides[provider]?.trim() ?? '';
+        const normalizedOverride = rawOverride ? normalizeBaseUrl(rawOverride) : '';
+        const fetched = normalizedOverride
+          ? await listCustomProviderModels({
+              protocol: BUILTIN_PROVIDER_META[provider].protocol,
+              baseUrl: normalizedOverride,
+              apiKey,
+            })
+          : await listProviderModels(provider, apiKey);
         setIds(provider, fetched);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

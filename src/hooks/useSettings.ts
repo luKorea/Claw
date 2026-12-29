@@ -19,6 +19,7 @@ export function useSettings() {
   const defaultModel = useSettingsStore((s) => s.defaultModel);
   const defaultThinkingEnabled = useSettingsStore((s) => s.defaultThinkingEnabled);
   const defaultThinkingBudget = useSettingsStore((s) => s.defaultThinkingBudget);
+  const disabledProviders = useSettingsStore((s) => s.disabledProviders);
   const setTheme = useSettingsStore((s) => s.setTheme);
   const setDefaultModel = useSettingsStore((s) => s.setDefaultModel);
   const setDefaultThinkingEnabled = useSettingsStore((s) => s.setDefaultThinkingEnabled);
@@ -61,12 +62,14 @@ export function useSettings() {
     if (!keysInitialized) void refreshAll();
   }, [keysInitialized, refreshAll]);
 
-  /** 同步拿已配置的 provider 集合(用于 UI 提示) */
+  /** 同步拿已配置且未禁用的 provider 集合(用于 UI 提示与默认模型回退) */
   // v1.2 Bug 3.1:用 useMemo 锁住 Set 引用,避免每次 render 新建触发子组件 re-render
-  const configuredProviders = useMemo(
-    () => new Set<StaticProviderId>(ALL_PROVIDER_IDS.filter((p) => keys[p].configured)),
-    [keys],
-  );
+  const configuredProviders = useMemo(() => {
+    const disabled = new Set(disabledProviders);
+    return new Set<StaticProviderId>(
+      ALL_PROVIDER_IDS.filter((p) => keys[p].configured && !disabled.has(p)),
+    );
+  }, [keys, disabledProviders]);
 
   return {
     settings,

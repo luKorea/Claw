@@ -6,18 +6,21 @@
 vi.mock('@/lib/keyring', () => ({
   getApiKey: vi.fn(),
   listProviderModels: vi.fn(),
+  listCustomProviderModels: vi.fn(),
 }));
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 
 import { useModelsStore, type ProviderModelState } from '@/stores/models';
+import { useSettingsStore } from '@/stores/settings';
 import { useModels } from '@/hooks/useModels';
 import { ALL_PROVIDER_IDS, type ProviderId } from '@/types/providers';
 import * as keyring from '@/lib/keyring';
 
 const mockedGetApiKey = vi.mocked(keyring.getApiKey);
 const mockedListProviderModels = vi.mocked(keyring.listProviderModels);
+const mockedListCustomProviderModels = vi.mocked(keyring.listCustomProviderModels);
 
 function freshByProvider(): Record<ProviderId, ProviderModelState> {
   return Object.fromEntries(
@@ -29,8 +32,10 @@ describe('hooks/useModels', () => {
   beforeEach(() => {
     localStorage.clear();
     useModelsStore.setState({ byProvider: freshByProvider() });
+    useSettingsStore.setState({ providerBaseUrlOverrides: {} });
     mockedGetApiKey.mockReset();
     mockedListProviderModels.mockReset();
+    mockedListCustomProviderModels.mockReset();
   });
 
   afterEach(() => {
@@ -247,5 +252,31 @@ describe('hooks/useModels', () => {
 
     expect(result.current.ids('deepseek')).toEqual([]);
     expect(result.current.error('deepseek')).toBeNull();
+  });
+
+  it('配置 providerBaseUrlOverrides 时 fetchProvider 走 listCustomProviderModels 而不是官方硬编码端点', async () => {
+    useSettingsStore.setState({
+      providerBaseUrlOverrides: {
+        deepseek: 'https://llm.quwork.cn/v1/',
+      },
+    });
+    mockedGetApiKey.mockResolvedValueOnce('sk-relay');
+    mockedListCustomProviderModels.mockResolvedValueOnce([
+      'deepseek-v4-pro',
+      'qwen3.5-flash',
+    ]);
+
+    const { result } = renderHook(() => useModels());
+    await act(async () => {
+      await result.current.fetchProvider('deepseek', { force: true });
+    });
+
+    expect(mockedListCustomProviderModels).toHaveBeenCalledWith({
+      protocol: 'openai-compatible',
+      baseUrl: 'https://llm.quwork.cn/v1',
+      apiKey: 'sk-relay',
+    });
+    expect(mockedListProviderModels).not.toHaveBeenCalled();
+    expect(result.current.ids('deepseek')).toEqual(['deepseek-v4-pro', 'qwen3.5-flash']);
   });
 });

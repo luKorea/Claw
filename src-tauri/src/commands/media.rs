@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -14,6 +16,31 @@ const OPENAI_MEDIA_BASE_URL: &str = "https://api.openai.com/v1";
 const MINIMAX_MEDIA_BASE_URL: &str = "https://api.minimax.io/v1";
 const MEDIA_USER_AGENT: &str = "claw-client/2.0";
 const MEDIA_REQUEST_TIMEOUT_SECS: u64 = 120;
+
+static VIDEO_TASK_BASE_URL_OVERRIDES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn remember_video_base_url_override(record_id: &str, base_url_override: Option<&str>) {
+    let Some(raw) = base_url_override.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let map = VIDEO_TASK_BASE_URL_OVERRIDES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(record_id.to_string(), raw.to_string());
+    }
+}
+
+fn get_video_base_url_override(record_id: &str) -> Option<String> {
+    let map = VIDEO_TASK_BASE_URL_OVERRIDES.get()?;
+    map.lock().ok()?.get(record_id).cloned()
+}
+
+fn clear_video_base_url_override(record_id: &str) {
+    if let Some(map) = VIDEO_TASK_BASE_URL_OVERRIDES.get() {
+        if let Ok(mut guard) = map.lock() {
+            guard.remove(record_id);
+        }
+    }
+}
 
 fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
@@ -125,6 +152,8 @@ pub struct GenerateImageInput {
     pub source_image_data_url: Option<String>,
     #[serde(default)]
     pub strength: Option<f64>,
+    #[serde(default)]
+    pub base_url_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -144,6 +173,8 @@ pub struct GenerateVideoInput {
     pub first_frame_data_url: Option<String>,
     #[serde(default)]
     pub last_frame_data_url: Option<String>,
+    #[serde(default)]
+    pub base_url_override: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,15 +264,50 @@ pub fn normalize_media_base_url(raw: &str) -> AppResult<String> {
 }
 
 pub fn is_minimax_image_target(provider: &str, model: &str) -> bool {
-    provider == "minimaxi" || model.trim().to_ascii_lowercase().starts_with("image-01")
+    let trimmed = provider.trim();
+    if trimmed.starts_with("custom:") {
+        return false;
+    }
+    trimmed == "minimaxi" || model.trim().to_ascii_lowercase().starts_with("image-01")
 }
 
 pub fn is_minimax_video_target(provider: &str, model: &str) -> bool {
-    provider == "minimaxi"
+    let trimmed = provider.trim();
+    if trimmed.starts_with("custom:") {
+        return false;
+    }
+    trimmed == "minimaxi"
         || model
             .trim()
             .to_ascii_lowercase()
             .starts_with("minimax-hailuo")
+}
+
+/// 判断视频提交/轮询在某个兼容路由失败后是否应继续尝试下一条兼容端点。
+///
+/// 鉴权、余额、配额与限流错误始终不切换路由；路由缺失与路由/协议/分发器不匹配允许自动回退。
+pub fn should_try_next_video_endpoint(status_code: u16, err_msg: &str) -> bool {
+    if matches!(status_code, 401 | 402 | 403 | 429) {
+        return false;
+    }
+    let lower = err_msg.to_ascii_lowercase();
+    const NON_RETRYABLE_KEYWORDS: [&str; 6] = [
+        "insufficient",
+        "balance",
+        "quota",
+        "invalid_api_key",
+        "unauthorized",
+        "rate_limit",
+    ];
+    if NON_RETRYABLE_KEYWORDS
+        .iter()
+        .any(|keyword| lower.contains(keyword))
+    {
+        return false;
+    }
+    matches!(status_code, 400 | 404 | 405 | 422 | 500 | 501 | 502 | 503)
+        || lower.contains("invalid url")
+        || lower.contains("unrecognized request url")
 }
 
 /// 识别万相 3.x（`wan3.0-video` / `wan-3` / `wanx-3`）模型，其图生视频需通过 `metadata.input.media` 传递首尾帧。
@@ -303,11 +369,19 @@ fn parse_progress_value(v: &Value) -> Option<i64> {
 pub async fn resolve_media_provider(
     pool: &SqlitePool,
     provider: &str,
+    base_url_override: Option<&str>,
 ) -> AppResult<ResolvedMediaProvider> {
     let trimmed = provider.trim();
+    let override_url = base_url_override.map(str::trim).filter(|s| !s.is_empty());
     let base_url = match trimmed {
-        "openai" => OPENAI_MEDIA_BASE_URL.to_string(),
-        "minimaxi" => MINIMAX_MEDIA_BASE_URL.to_string(),
+        "openai" => match override_url {
+            Some(url) => normalize_media_base_url(url)?,
+            None => OPENAI_MEDIA_BASE_URL.to_string(),
+        },
+        "minimaxi" => match override_url {
+            Some(url) => normalize_media_base_url(url)?,
+            None => MINIMAX_MEDIA_BASE_URL.to_string(),
+        },
         p if is_valid_custom_provider_id(p) => {
             let row = sqlx::query_as::<_, (String,)>(
                 "SELECT base_url FROM custom_providers WHERE id = ?1",
@@ -1327,7 +1401,13 @@ pub async fn generate_image(input: GenerateImageInput) -> AppResult<MediaGenerat
         updated_at: now,
     };
 
-    let resolved = match resolve_media_provider(&pool, &record.provider).await {
+    let resolved = match resolve_media_provider(
+        &pool,
+        &record.provider,
+        input.base_url_override.as_deref(),
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => {
             record.status = "failed".to_string();
@@ -1537,7 +1617,13 @@ pub async fn generate_video(input: GenerateVideoInput) -> AppResult<MediaGenerat
         updated_at: now,
     };
 
-    let resolved = match resolve_media_provider(&pool, &record.provider).await {
+    let resolved = match resolve_media_provider(
+        &pool,
+        &record.provider,
+        input.base_url_override.as_deref(),
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => {
             record.status = "failed".to_string();
@@ -1568,6 +1654,7 @@ pub async fn generate_video(input: GenerateVideoInput) -> AppResult<MediaGenerat
             record.progress = 15;
             record.error_message = None;
             record.updated_at = now_ms();
+            remember_video_base_url_override(&record.id, input.base_url_override.as_deref());
         }
         Ok(VideoSubmitOutcome::Immediate {
             output_urls,
@@ -1763,11 +1850,9 @@ async fn submit_video_api(
                 }
             }
 
+            let try_next = should_try_next_video_endpoint(status.as_u16(), &err_msg);
             last_err = AppError::Other(err_msg);
-            let is_missing_route = matches!(status.as_u16(), 404 | 405 | 501)
-                || lower_err.contains("invalid url")
-                || lower_err.contains("unrecognized request url");
-            if idx + 1 < endpoints.len() && is_missing_route {
+            if idx + 1 < endpoints.len() && try_next {
                 break;
             }
             return Err(last_err);
@@ -1796,7 +1881,13 @@ pub async fn poll_video_generation(id: String) -> AppResult<MediaGeneration> {
         return Ok(record);
     };
 
-    let resolved = resolve_media_provider(&pool, &record.provider).await?;
+    let base_url_override = get_video_base_url_override(&record.id);
+    let resolved = resolve_media_provider(
+        &pool,
+        &record.provider,
+        base_url_override.as_deref(),
+    )
+    .await?;
     let is_minimax = is_minimax_video_target(&resolved.provider_id, &record.model);
     let client = build_http_client()?;
 
@@ -1820,6 +1911,9 @@ pub async fn poll_video_generation(id: String) -> AppResult<MediaGeneration> {
                 .error_message
                 .map(|m| sanitize_error(&m, &resolved.api_key));
             record.updated_at = now_ms();
+            if record.status == "succeeded" || record.status == "failed" {
+                clear_video_base_url_override(&record.id);
+            }
             update_media_generation_state(&pool, &record).await?;
             Ok(record)
         }
@@ -1937,11 +2031,10 @@ async fn poll_openai_video(
             return Ok(outcome);
         }
 
-        last_err = AppError::Other(extract_remote_error_message(
-            &json_body,
-            Some(status.as_u16()),
-        ));
-        if idx + 1 < endpoints.len() && matches!(status.as_u16(), 404 | 405 | 501) {
+        let err_msg = extract_remote_error_message(&json_body, Some(status.as_u16()));
+        let try_next = should_try_next_video_endpoint(status.as_u16(), &err_msg);
+        last_err = AppError::Other(err_msg);
+        if idx + 1 < endpoints.len() && try_next {
             continue;
         }
         if let Some(prev) = fallback_succeeded {
@@ -2105,18 +2198,58 @@ mod tests {
         .await
         .unwrap();
 
-        let openai = resolve_media_provider(&pool, "openai").await.unwrap();
+        let openai = resolve_media_provider(&pool, "openai", None).await.unwrap();
         assert_eq!(openai.base_url, "https://api.openai.com/v1");
         assert_eq!(openai.api_key, "sk-openai-1234");
 
-        let minimax = resolve_media_provider(&pool, "minimaxi").await.unwrap();
+        let minimax = resolve_media_provider(&pool, "minimaxi", None)
+            .await
+            .unwrap();
         assert_eq!(minimax.base_url, "https://api.minimax.io/v1");
         assert!(is_minimax_image_target("minimaxi", "image-01"));
         assert!(is_minimax_video_target("openai", "MiniMax-Hailuo-02"));
 
-        let custom = resolve_media_provider(&pool, "custom:relay_1").await.unwrap();
+        let custom = resolve_media_provider(&pool, "custom:relay_1", None)
+            .await
+            .unwrap();
         assert_eq!(custom.base_url, "https://relay.example.com/v1");
         assert_eq!(custom.api_key, "sk-relay-9999");
+
+        // Built-in openai & minimaxi honor base_url_override and normalize it
+        let openai_override = resolve_media_provider(
+            &pool,
+            "openai",
+            Some("https://llm.quwork.cn/"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(openai_override.base_url, "https://llm.quwork.cn/v1");
+        assert_eq!(openai_override.api_key, "sk-openai-1234");
+
+        let minimax_override = resolve_media_provider(
+            &pool,
+            "minimaxi",
+            Some("https://api.minimaxi.com/v1/chat/completions"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(minimax_override.base_url, "https://api.minimaxi.com/v1");
+        assert_eq!(minimax_override.api_key, "sk-cp-5678");
+
+        // Blank override falls back to official default URL
+        let blank_override = resolve_media_provider(&pool, "openai", Some("   "))
+            .await
+            .unwrap();
+        assert_eq!(blank_override.base_url, "https://api.openai.com/v1");
+
+        // Invalid non-https override is rejected
+        assert!(resolve_media_provider(
+            &pool,
+            "openai",
+            Some("http://remote-insecure.example.com/v1")
+        )
+        .await
+        .is_err());
 
         // Root gateway without /v1 gets normalized to /v1
         assert_eq!(
@@ -2125,6 +2258,134 @@ mod tests {
         );
         assert!(normalize_media_base_url("http://remote-insecure.example.com/v1").is_err());
         assert!(normalize_media_base_url("http://localhost:8080").is_ok());
+    }
+
+    #[test]
+    fn custom_providers_are_never_routed_to_minimax_native_endpoints() {
+        assert!(!is_minimax_image_target("custom:relay_1", "image-01"));
+        assert!(!is_minimax_image_target(" custom:quwork ", "image-01-live"));
+        assert!(!is_minimax_video_target(
+            "custom:relay_1",
+            "MiniMax-Hailuo-02"
+        ));
+        assert!(!is_minimax_video_target(
+            " custom:quwork ",
+            "minimax-hailuo-2.3"
+        ));
+
+        // Built-in minimaxi and non-custom providers keep native MiniMax detection
+        assert!(is_minimax_image_target("minimaxi", "image-01"));
+        assert!(is_minimax_image_target("minimaxi", "any-model"));
+        assert!(is_minimax_image_target("openai", "image-01-live"));
+        assert!(!is_minimax_image_target("openai", "gpt-image-1"));
+
+        assert!(is_minimax_video_target("minimaxi", "MiniMax-Hailuo-02"));
+        assert!(is_minimax_video_target("minimaxi", "any-video"));
+        assert!(is_minimax_video_target("openai", "MiniMax-Hailuo-02"));
+        assert!(!is_minimax_video_target("openai", "sora-2"));
+    }
+
+    #[test]
+    fn should_try_next_video_endpoint_respects_auth_billing_and_route_mismatches() {
+        // Auth, billing, quota, and rate-limit errors must never retry another endpoint
+        assert!(!should_try_next_video_endpoint(401, "Unauthorized"));
+        assert!(!should_try_next_video_endpoint(402, "Insufficient Balance"));
+        assert!(!should_try_next_video_endpoint(403, "Forbidden"));
+        assert!(!should_try_next_video_endpoint(429, "Too Many Requests"));
+        assert!(!should_try_next_video_endpoint(
+            400,
+            "上游返回 HTTP 400: insufficient quota for model"
+        ));
+        assert!(!should_try_next_video_endpoint(
+            500,
+            "Upstream balance depleted"
+        ));
+        assert!(!should_try_next_video_endpoint(
+            400,
+            "invalid_api_key provided"
+        ));
+        assert!(!should_try_next_video_endpoint(
+            500,
+            "rate_limit reached on upstream"
+        ));
+        assert!(!should_try_next_video_endpoint(
+            400,
+            "Unauthorized token"
+        ));
+
+        // Missing routes and route/schema/upstream-distributor mismatches retry next route
+        assert!(should_try_next_video_endpoint(404, "Not Found"));
+        assert!(should_try_next_video_endpoint(405, "Method Not Allowed"));
+        assert!(should_try_next_video_endpoint(501, "Not Implemented"));
+        assert!(should_try_next_video_endpoint(
+            418,
+            "Invalid URL (POST /v1/video/generations)"
+        ));
+        assert!(should_try_next_video_endpoint(
+            418,
+            "Unrecognized request URL"
+        ));
+        assert!(should_try_next_video_endpoint(
+            400,
+            "invalid field for /v1/video/generations"
+        ));
+        assert!(should_try_next_video_endpoint(
+            422,
+            "unprocessable entity"
+        ));
+        assert!(should_try_next_video_endpoint(
+            500,
+            "channel distributor mismatch on /v1/video/generations"
+        ));
+        assert!(should_try_next_video_endpoint(502, "Bad Gateway"));
+        assert!(should_try_next_video_endpoint(503, "Service Unavailable"));
+
+        // Non-retryable unrelated client errors stay false
+        assert!(!should_try_next_video_endpoint(413, "Payload Too Large"));
+    }
+
+    #[test]
+    fn media_inputs_deserialize_optional_base_url_override() {
+        let img_without: GenerateImageInput = serde_json::from_value(json!({
+            "provider": "openai",
+            "model": "gpt-image-1",
+            "mode": "t2i",
+            "prompt": "hello",
+            "aspectRatio": "1:1",
+            "resolution": "1K"
+        }))
+        .unwrap();
+        assert!(img_without.base_url_override.is_none());
+
+        let img_with: GenerateImageInput = serde_json::from_value(json!({
+            "provider": "openai",
+            "model": "gpt-image-1",
+            "mode": "t2i",
+            "prompt": "hello",
+            "aspectRatio": "1:1",
+            "resolution": "1K",
+            "baseUrlOverride": "https://llm.quwork.cn"
+        }))
+        .unwrap();
+        assert_eq!(
+            img_with.base_url_override.as_deref(),
+            Some("https://llm.quwork.cn")
+        );
+
+        let vid_with: GenerateVideoInput = serde_json::from_value(json!({
+            "provider": "openai",
+            "model": "sora-2",
+            "mode": "t2v",
+            "prompt": "hello",
+            "aspectRatio": "16:9",
+            "resolution": "720p",
+            "baseUrlOverride": "https://llm.quwork.cn/v1"
+        }))
+        .unwrap();
+        assert_eq!(
+            vid_with.base_url_override.as_deref(),
+            Some("https://llm.quwork.cn/v1")
+        );
     }
 
     #[test]

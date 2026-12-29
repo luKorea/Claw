@@ -5,7 +5,10 @@ vi.mock('@/hooks/useModels', () => ({
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { useAvailableModels } from '@/hooks/useAvailableModels';
+import {
+  resolveAvailableModelId,
+  useAvailableModels,
+} from '@/hooks/useAvailableModels';
 import * as useModelsModule from '@/hooks/useModels';
 import {
   resetCustomProvidersStoreForTest,
@@ -197,7 +200,7 @@ describe('hooks/useAvailableModels', () => {
       'custom-model:quwork:qwen3.8-flash',
       'custom-model:quwork:deepseek-v4-flash',
     ]);
-    expect(result.current.grouped['自定义']?.map((m) => m.id)).toEqual([
+    expect(result.current.grouped['QuWork · 自定义']?.map((m) => m.id)).toEqual([
       'custom-model:quwork:qwen3.8-flash',
       'custom-model:quwork:deepseek-v4-flash',
     ]);
@@ -266,5 +269,52 @@ describe('hooks/useAvailableModels', () => {
     expect(result.current.isModelAvailable('custom-model:fluxonly:flux-pro-1.1')).toBe(
       true,
     );
+  });
+
+  it('resolveAvailableModelId 与 isModelAvailable 均支持裸模型 ID 匹配自定义模型（同时排除隐藏/禁用/非对话模型），getModelLabel 隐藏 custom-model 前缀', () => {
+    setConfiguredProviders([]);
+    useCustomProvidersStore.setState({
+      providers: [
+        {
+          id: 'custom:quwork',
+          name: 'QuWork',
+          protocol: 'openai-compatible',
+          baseUrl: 'https://llm.quwork.cn/v1',
+          modelIds: ['deepseek-v4-pro', 'qwen3.5-flash', 'hidden-chat', 'qwen-image-2.0'],
+          selectedModelId: 'deepseek-v4-pro',
+          enabled: true,
+          supportsThinking: true,
+          supportsTools: true,
+          streamMode: 'auto',
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      hydrated: true,
+    });
+    useSettingsStore.setState({
+      disabledProviders: ['deepseek'],
+      providerHiddenModels: {
+        'custom:quwork': ['hidden-chat'],
+      },
+      providerCustomModels: {},
+    });
+
+    const { result } = renderHook(() => useAvailableModels());
+    expect(resolveAvailableModelId('qwen3.5-flash', result.current.flat)).toBe(
+      'custom-model:quwork:qwen3.5-flash',
+    );
+    expect(result.current.isModelAvailable('deepseek-v4-pro')).toBe(true);
+    expect(result.current.isModelAvailable('qwen3.5-flash')).toBe(true);
+    expect(result.current.isModelAvailable('hidden-chat')).toBe(false);
+    expect(result.current.isModelAvailable('qwen-image-2.0')).toBe(false);
+    expect(result.current.getModelLabel('custom-model:quwork:missing-one')).toBe(
+      'QuWork · missing-one',
+    );
+
+    act(() => {
+      useSettingsStore.getState().toggleProviderEnabled('custom:quwork', false);
+    });
+    expect(result.current.isModelAvailable('deepseek-v4-pro')).toBe(false);
   });
 });

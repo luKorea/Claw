@@ -1,13 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { MediaGeneration, MediaKind } from '@/types/media';
+import { inferModelModality } from '@/components/settings/providerCatalog';
 import {
   useCustomProvidersStore,
   type CustomProvider,
 } from '@/stores/customProviders';
 import { useMediaStore } from '@/stores/media';
+import {
+  useProviderKeysStore,
+  type ProviderKeyStateMap,
+} from '@/stores/providerKeys';
 import { useSettingsStore } from '@/stores/settings';
 import { useWorkstationStore } from '@/stores/workstation';
+import { isStaticProviderId } from '@/types/providers';
 
 import { MediaArtboardStage } from './MediaArtboardStage';
 import { MediaCapsuleComposer } from './MediaCapsuleComposer';
@@ -30,24 +36,52 @@ function matchesFilter(item: MediaGeneration, filter: MediaStatusFilter): boolea
   return item.status === 'queued' || item.status === 'running';
 }
 
+function getCustomProviderModelsForKind(
+  provider: CustomProvider,
+  kind: MediaKind,
+): string[] {
+  return provider.modelIds.filter((id) => inferModelModality(id) === kind);
+}
+
 /**
- * 为默认生图/生视频模型解析初始服务商：
- * 优先匹配包含该模型 ID 的已启用自定义中转站（返回 `custom:...`），否则回退内置服务商推断。
+ * 为默认生图/生视频模型解析初始服务商与模型：
+ * 1. 若默认模型已存在于启用且未停用的自定义服务商，优先归属该服务商；
+ * 2. 否则推断内置服务商，若该内置服务商未配置 API Key 或已被停用，自动切换至首个拥有对应模态模型的自定义服务商及其首个匹配模型；
+ * 3. 否则回退至内置服务商与默认模型。
  */
-function resolveInitialProviderForMediaModel(
-  modelId: string,
-  customProviders: readonly CustomProvider[],
-): string {
-  const trimmed = modelId.trim();
-  if (trimmed) {
-    const matchedCustom = customProviders.find(
-      (provider) => provider.enabled && provider.modelIds.includes(trimmed),
-    );
-    if (matchedCustom) {
-      return matchedCustom.id;
+function resolveInitialMediaTarget(
+  kind: MediaKind,
+  defaultModelId: string,
+  enabledCustomProviders: readonly CustomProvider[],
+  keys: ProviderKeyStateMap,
+  disabledProviders: readonly string[],
+): { provider: string; model: string } {
+  const fallbackModel = kind === 'image' ? 'gpt-image-1' : 'MiniMax-Hailuo-02';
+  const trimmed = defaultModelId.trim() || fallbackModel;
+
+  const matchedCustom = enabledCustomProviders.find((provider) =>
+    provider.modelIds.includes(trimmed),
+  );
+  if (matchedCustom) {
+    return { provider: matchedCustom.id, model: trimmed };
+  }
+
+  const builtin = inferBuiltinProviderForModel(trimmed);
+  const builtinReady =
+    isStaticProviderId(builtin) &&
+    Boolean(keys[builtin]?.configured) &&
+    !disabledProviders.includes(builtin);
+
+  if (!builtinReady) {
+    for (const custom of enabledCustomProviders) {
+      const matchingModels = getCustomProviderModelsForKind(custom, kind);
+      if (matchingModels.length > 0) {
+        return { provider: custom.id, model: matchingModels[0]! };
+      }
     }
   }
-  return inferBuiltinProviderForModel(trimmed);
+
+  return { provider: builtin, model: trimmed };
 }
 
 /**
@@ -73,20 +107,41 @@ export function MediaStudioView() {
 
   const defaultImageModel = useSettingsStore((s) => s.defaultImageModel);
   const defaultVideoModel = useSettingsStore((s) => s.defaultVideoModel);
+  const disabledProviders = useSettingsStore((s) => s.disabledProviders);
+  const keys = useProviderKeysStore((s) => s.keys);
   const customProviders = useCustomProvidersStore((s) => s.providers);
   const openSettings = useWorkstationStore((s) => s.openSettings);
 
   const enabledCustomProviders = useMemo(
-    () => customProviders.filter((p) => p.enabled),
-    [customProviders],
+    () =>
+      customProviders.filter(
+        (p) => p.enabled && !disabledProviders.includes(p.id),
+      ),
+    [customProviders, disabledProviders],
   );
 
   // Image draft state
-  const [imageProvider, setImageProvider] = useState<string>(() =>
-    resolveInitialProviderForMediaModel(defaultImageModel, enabledCustomProviders),
+  const [imageProvider, setImageProvider] = useState<string>(
+    () =>
+      resolveInitialMediaTarget(
+        'image',
+        defaultImageModel,
+        enabledCustomProviders,
+        keys,
+        disabledProviders,
+      ).provider,
   );
   const [imageProviderTouched, setImageProviderTouched] = useState(false);
-  const [imageModel, setImageModel] = useState<string>(defaultImageModel || 'gpt-image-1');
+  const [imageModel, setImageModel] = useState<string>(
+    () =>
+      resolveInitialMediaTarget(
+        'image',
+        defaultImageModel,
+        enabledCustomProviders,
+        keys,
+        disabledProviders,
+      ).model,
+  );
   const [imageModelTouched, setImageModelTouched] = useState(false);
   const [imagePrompt, setImagePrompt] = useState('');
   const [negativePrompt, setNegativePrompt] = useState('');
@@ -97,12 +152,26 @@ export function MediaStudioView() {
   const [imageCount, setImageCount] = useState<number>(1);
 
   // Video draft state
-  const [videoProvider, setVideoProvider] = useState<string>(() =>
-    resolveInitialProviderForMediaModel(defaultVideoModel, enabledCustomProviders),
+  const [videoProvider, setVideoProvider] = useState<string>(
+    () =>
+      resolveInitialMediaTarget(
+        'video',
+        defaultVideoModel,
+        enabledCustomProviders,
+        keys,
+        disabledProviders,
+      ).provider,
   );
   const [videoProviderTouched, setVideoProviderTouched] = useState(false);
   const [videoModel, setVideoModel] = useState<string>(
-    defaultVideoModel || 'MiniMax-Hailuo-02',
+    () =>
+      resolveInitialMediaTarget(
+        'video',
+        defaultVideoModel,
+        enabledCustomProviders,
+        keys,
+        disabledProviders,
+      ).model,
   );
   const [videoModelTouched, setVideoModelTouched] = useState(false);
   const [videoPrompt, setVideoPrompt] = useState('');
@@ -172,50 +241,55 @@ export function MediaStudioView() {
     return () => window.cancelAnimationFrame(frameId);
   }, [sidebarCollapsed]);
 
-  // 挂载时水合媒体作品与自定义服务商
+  // 挂载时水合媒体作品、自定义服务商与内置密钥状态
   useEffect(() => {
     void useMediaStore.getState().hydrate();
     if (!useCustomProvidersStore.getState().hydrated) {
       void useCustomProvidersStore.getState().hydrate().catch(() => {});
     }
+    if (!useProviderKeysStore.getState().initialized) {
+      void useProviderKeysStore.getState().refreshAll().catch(() => {});
+    }
   }, []);
 
-  // 自动跟随默认生图模型与自定义中转站归属
+  // 自动跟随默认生图模型、内置密钥/停用状态与自定义中转站归属
   useEffect(() => {
-    if (!imageModelTouched && defaultImageModel) {
-      setImageModel(defaultImageModel);
-      if (!imageProviderTouched) {
-        setImageProvider(
-          resolveInitialProviderForMediaModel(
-            defaultImageModel,
-            enabledCustomProviders,
-          ),
-        );
-      }
-    }
+    if (imageProviderTouched || imageModelTouched) return;
+    const resolved = resolveInitialMediaTarget(
+      'image',
+      defaultImageModel,
+      enabledCustomProviders,
+      keys,
+      disabledProviders,
+    );
+    setImageProvider(resolved.provider);
+    setImageModel(resolved.model);
   }, [
     defaultImageModel,
+    disabledProviders,
     enabledCustomProviders,
     imageModelTouched,
     imageProviderTouched,
+    keys,
   ]);
 
-  // 自动跟随默认生视频模型与自定义中转站归属
+  // 自动跟随默认生视频模型、内置密钥/停用状态与自定义中转站归属
   useEffect(() => {
-    if (!videoModelTouched && defaultVideoModel) {
-      setVideoModel(defaultVideoModel);
-      if (!videoProviderTouched) {
-        setVideoProvider(
-          resolveInitialProviderForMediaModel(
-            defaultVideoModel,
-            enabledCustomProviders,
-          ),
-        );
-      }
-    }
+    if (videoProviderTouched || videoModelTouched) return;
+    const resolved = resolveInitialMediaTarget(
+      'video',
+      defaultVideoModel,
+      enabledCustomProviders,
+      keys,
+      disabledProviders,
+    );
+    setVideoProvider(resolved.provider);
+    setVideoModel(resolved.model);
   }, [
     defaultVideoModel,
+    disabledProviders,
     enabledCustomProviders,
+    keys,
     videoModelTouched,
     videoProviderTouched,
   ]);
@@ -672,6 +746,19 @@ export function MediaStudioView() {
           onChangeImageProvider={(next) => {
             setImageProvider(next);
             setImageProviderTouched(true);
+            if (next.startsWith('custom:')) {
+              const custom = enabledCustomProviders.find((p) => p.id === next);
+              if (custom && !custom.modelIds.includes(imageModel.trim())) {
+                const matchingModels = getCustomProviderModelsForKind(
+                  custom,
+                  'image',
+                );
+                if (matchingModels.length > 0) {
+                  setImageModel(matchingModels[0]!);
+                  setImageModelTouched(true);
+                }
+              }
+            }
           }}
           onChangeImageModel={(nextModel, presetProvider) => {
             setImageModel(nextModel);
@@ -700,6 +787,19 @@ export function MediaStudioView() {
           onChangeVideoProvider={(next) => {
             setVideoProvider(next);
             setVideoProviderTouched(true);
+            if (next.startsWith('custom:')) {
+              const custom = enabledCustomProviders.find((p) => p.id === next);
+              if (custom && !custom.modelIds.includes(videoModel.trim())) {
+                const matchingModels = getCustomProviderModelsForKind(
+                  custom,
+                  'video',
+                );
+                if (matchingModels.length > 0) {
+                  setVideoModel(matchingModels[0]!);
+                  setVideoModelTouched(true);
+                }
+              }
+            }
           }}
           onChangeVideoModel={(nextModel, presetProvider) => {
             setVideoModel(nextModel);

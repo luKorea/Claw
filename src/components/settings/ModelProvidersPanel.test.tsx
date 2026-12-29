@@ -533,4 +533,167 @@ describe('ModelProvidersPanel', () => {
       }
     }
   });
+
+  it('内置平台填写镜像 Base URL 覆盖后，检测连接与拉取模型均走 list_custom_provider_models 而非官方硬编码地址', async () => {
+    const prevImpl = mockedInvoke.getMockImplementation();
+    mockedInvoke.mockImplementation(async (command, args) => {
+      if (command === 'list_custom_provider_models') {
+        return ['deepseek-v4-pro', 'deepseek-chat'];
+      }
+      return prevImpl ? prevImpl(command, args) : undefined;
+    });
+
+    render(<ModelProvidersPanel />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /DeepSeek/ }));
+    fireEvent.change(screen.getByLabelText('DeepSeek API 地址'), {
+      target: { value: 'https://relay.example.com/v1' },
+    });
+    fireEvent.change(screen.getByLabelText('DeepSeek API 密钥'), {
+      target: { value: 'sk-relay-key' },
+    });
+
+    // 1. 点击检测 -> 必须走 list_custom_provider_models + 覆盖地址，绝不调用 list_provider_models
+    fireEvent.click(screen.getByRole('button', { name: '检测' }));
+    const okBadge = await screen.findByTestId('connectivity-ok-badge');
+    expect(okBadge).toHaveTextContent('已获取 2 个模型');
+    expect(mockedInvoke).toHaveBeenCalledWith('list_custom_provider_models', {
+      input: {
+        protocol: 'openai-compatible',
+        baseUrl: 'https://relay.example.com/v1',
+        apiKey: 'sk-relay-key',
+      },
+    });
+    expect(mockedInvoke).not.toHaveBeenCalledWith(
+      'list_provider_models',
+      expect.anything(),
+    );
+
+    // 2. 点击「获取模型」-> 同样走 list_custom_provider_models + 覆盖地址
+    mockedInvoke.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: '获取模型' }));
+    await waitFor(() => {
+      expect(mockedInvoke).toHaveBeenCalledWith('list_custom_provider_models', {
+        input: {
+          protocol: 'openai-compatible',
+          baseUrl: 'https://relay.example.com/v1',
+          apiKey: 'sk-relay-key',
+        },
+      });
+    });
+    expect(mockedInvoke).not.toHaveBeenCalledWith(
+      'list_provider_models',
+      expect.anything(),
+    );
+  });
+
+  it('带密钥新建自定义服务商时，若当前默认模型所属内置平台未配置或已停用，自动切换默认模型至新服务商', async () => {
+    // 默认模型为 MiniMax-M2.7，而 minimaxi 未配置密钥
+    useSettingsStore.setState({
+      defaultModel: 'MiniMax-M2.7',
+      disabledProviders: [],
+    });
+
+    render(<ModelProvidersPanel />);
+
+    fireEvent.click(await screen.findByRole('button', { name: '添加' }));
+    const dialog = await screen.findByRole('dialog');
+
+    fireEvent.click(within(dialog).getByRole('button', { name: /硅基流动 SiliconFlow/ }));
+    fireEvent.change(within(dialog).getByLabelText(/API 密钥/), {
+      target: { value: 'sk-sf-live' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: '创建并配置' }));
+
+    await waitFor(() => {
+      expect(useSettingsStore.getState().defaultModel).toBe(
+        'custom-model:new_provider:deepseek-ai%2FDeepSeek-V3',
+      );
+    });
+  });
+
+  it('自定义服务商保存密钥时若旧默认内置平台已停用则自动接管默认模型，且已就绪但非默认时提供「设为当前默认对话平台」一键入口', async () => {
+    const llmProvider = makeCustomProvider(
+      {
+        name: 'LLM',
+        protocol: 'openai-compatible',
+        baseUrl: 'https://llm.quwork.cn/v1',
+        modelIds: ['qwen-image-2.0', 'deepseek-v4-pro', 'qwen3.8-flash'],
+        selectedModelId: 'deepseek-v4-pro',
+        supportsThinking: true,
+        supportsTools: true,
+        streamMode: 'auto',
+      },
+      'custom:llm',
+    );
+
+    const prevImpl = mockedInvoke.getMockImplementation();
+    mockedInvoke.mockImplementation(async (command, args) => {
+      if (command === 'list_custom_providers') {
+        return [llmProvider];
+      }
+      if (command === 'get_api_key_status') {
+        const provider = (args as { provider: string }).provider;
+        if (provider === 'custom:llm') {
+          return { configured: true, preview: 'sk-…llm', metadataKnown: true };
+        }
+      }
+      return prevImpl ? prevImpl(command, args) : undefined;
+    });
+
+    render(<ModelProvidersPanel />);
+
+    // 1. 当前默认是已配置的 anthropic/claude-sonnet-4-6，选中自定义平台 LLM 后展示一键切换横幅
+    fireEvent.click(await screen.findByRole('button', { name: /LLM/ }));
+    const activateBar = await screen.findByTestId('activate-custom-default-bar');
+    expect(activateBar).toHaveTextContent('deepseek-v4-pro');
+
+    fireEvent.click(
+      within(activateBar).getByRole('button', { name: '设为当前默认对话平台' }),
+    );
+    expect(useSettingsStore.getState().defaultModel).toBe(
+      'custom-model:llm:deepseek-v4-pro',
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId('activate-custom-default-bar'),
+      ).not.toBeInTheDocument();
+    });
+
+    // 2. 将默认模型切回已停用的 anthropic，再次保存密钥时应自动切回自定义平台
+    useSettingsStore.setState({
+      defaultModel: 'claude-sonnet-4-6',
+      disabledProviders: ['anthropic'],
+    });
+    fireEvent.change(screen.getByLabelText('LLM API 密钥'), {
+      target: { value: 'sk-llm-rotated' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => {
+      expect(useSettingsStore.getState().defaultModel).toBe(
+        'custom-model:llm:deepseek-v4-pro',
+      );
+    });
+
+    // 3. 若该自定义服务商出现在 disabledProviders 中，侧栏显示 OFF 且详情页隐藏「设为当前默认对话平台」横幅
+    useSettingsStore.setState({
+      defaultModel: 'claude-sonnet-4-6',
+      disabledProviders: ['custom:llm'],
+    });
+    await waitFor(() => {
+      const sidebar = screen.getByTestId('model-providers-panel').querySelector('aside');
+      expect(sidebar).not.toBeNull();
+      const llmBtn = within(sidebar!).getByRole('button', { name: /LLM/ });
+      expect(llmBtn).toHaveTextContent('OFF');
+      expect(llmBtn).not.toHaveTextContent('ON');
+      expect(
+        screen.queryByTestId('activate-custom-default-bar'),
+      ).not.toBeInTheDocument();
+      expect(screen.getByLabelText('启用服务商 LLM')).toHaveAttribute(
+        'aria-checked',
+        'false',
+      );
+    });
+  });
 });

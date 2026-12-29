@@ -191,12 +191,12 @@ describe('hooks/useGroupedModels', () => {
     });
 
     const { result } = renderHook(() => useGroupedModels());
-    const customGroup = result.current.grouped['自定义'] ?? [];
+    const customGroup = result.current.grouped['本地模型 · 自定义'] ?? [];
     expect(customGroup).toHaveLength(1);
     expect(customGroup[0]).toMatchObject({
       label: '本地模型',
       provider: expect.stringMatching(/^custom:/),
-      groupLabel: '自定义',
+      groupLabel: '本地模型 · 自定义',
     });
   });
 });

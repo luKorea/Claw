@@ -128,6 +128,54 @@ function asStringArray(value: unknown): string[] | undefined {
   return filtered.length > 0 ? filtered : undefined;
 }
 
+const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
+
+/**
+ * 将相对路径按激活工作区根目录解析为绝对路径，避免打包后 macOS `.app` 默认 CWD 为 `/`
+ * 时触发后端路径越界拦截（例如模型调用 `list_dir(".")` 或 `read_file("package.json")`）。
+ */
+export function resolveWorkspacePath(
+  rawPath: string | undefined,
+  workspaceRoot?: string,
+  allowEmptyAsRoot = false,
+): string {
+  const trimmedPath = rawPath?.trim() ?? '';
+  const trimmedRoot = workspaceRoot?.trim() ?? '';
+  const normalizedRoot =
+    trimmedRoot.length > 1 ? trimmedRoot.replace(/[\\/]+$/, '') : trimmedRoot;
+
+  if (!trimmedPath) {
+    return allowEmptyAsRoot && normalizedRoot ? normalizedRoot : trimmedPath;
+  }
+
+  if (!normalizedRoot) {
+    return trimmedPath;
+  }
+
+  if (
+    trimmedPath.startsWith('/') ||
+    trimmedPath.startsWith('~') ||
+    trimmedPath.startsWith('$HOME') ||
+    trimmedPath.startsWith('${HOME}') ||
+    WINDOWS_DRIVE_RE.test(trimmedPath)
+  ) {
+    return trimmedPath;
+  }
+
+  if (trimmedPath === '.' || trimmedPath === './' || trimmedPath === '.\\') {
+    return normalizedRoot;
+  }
+
+  const strippedRelative = trimmedPath.replace(/^(?:\.[\\/])+/, '');
+  if (!strippedRelative) {
+    return normalizedRoot;
+  }
+
+  const sep =
+    normalizedRoot.includes('\\') && !normalizedRoot.includes('/') ? '\\' : '/';
+  return `${normalizedRoot}${sep}${strippedRelative}`;
+}
+
 /**
  * 执行一个内置工具调用。
  * 返回的 content 是 JSON 字符串或纯文本，将作为 tool_result 块回传模型。
@@ -140,10 +188,16 @@ export async function executeBuiltinTool(
   try {
     switch (name) {
       case 'read_file': {
-        const args = input as { path: string; max_bytes?: number };
+        const raw = asRecord(input);
+        const path = resolveWorkspacePath(
+          typeof raw.path === 'string' ? raw.path : undefined,
+          options.workspaceRoot,
+        );
+        const maxBytes =
+          asOptionalNumber(raw.max_bytes) ?? asOptionalNumber(raw.maxBytes);
         const result = await tauriInvoke<{ path: string; content: string; size: number }>(
           'read_text_file',
-          { path: args.path, maxBytes: args.max_bytes },
+          { path, maxBytes },
         );
         return {
           ok: true,
@@ -155,18 +209,28 @@ export async function executeBuiltinTool(
         };
       }
       case 'list_dir': {
-        const args = input as { path: string };
+        const raw = asRecord(input);
+        const path = resolveWorkspacePath(
+          typeof raw.path === 'string' ? raw.path : undefined,
+          options.workspaceRoot,
+          true,
+        );
         const result = await tauriInvoke<{
           path: string;
           entries: { name: string; path: string; is_dir: boolean; size: number }[];
-        }>('list_dir', { path: args.path });
+        }>('list_dir', { path });
         return { ok: true, content: JSON.stringify(result, null, 2) };
       }
       case 'write_file': {
-        const args = input as { path: string; content: string };
+        const raw = asRecord(input);
+        const path = resolveWorkspacePath(
+          typeof raw.path === 'string' ? raw.path : undefined,
+          options.workspaceRoot,
+        );
+        const content = String(raw.content ?? '');
         const result = await tauriInvoke<{ path: string; bytes_written: number }>(
           'write_text_file',
-          { path: args.path, content: args.content },
+          { path, content },
         );
         return {
           ok: true,
@@ -177,7 +241,10 @@ export async function executeBuiltinTool(
       }
       case 'edit_file': {
         const raw = asRecord(input);
-        const path = String(raw.path ?? '');
+        const path = resolveWorkspacePath(
+          typeof raw.path === 'string' ? raw.path : undefined,
+          options.workspaceRoot,
+        );
         const target = String(raw.target ?? '');
         const replacement = String(raw.replacement ?? '');
         const replaceAll = raw.replace_all === true || raw.replaceAll === true;
@@ -197,11 +264,10 @@ export async function executeBuiltinTool(
       case 'grep_search': {
         const raw = asRecord(input);
         const pattern = String(raw.pattern ?? '');
+        const rawRoot =
+          asOptionalString(raw.root_path) ?? asOptionalString(raw.rootPath);
         const rootPath =
-          asOptionalString(raw.root_path) ??
-          asOptionalString(raw.rootPath) ??
-          options.workspaceRoot ??
-          '.';
+          resolveWorkspacePath(rawRoot, options.workspaceRoot, true) || '.';
         const result = await grepSearch({
           pattern,
           rootPath,
@@ -214,11 +280,10 @@ export async function executeBuiltinTool(
       case 'find_files': {
         const raw = asRecord(input);
         const pattern = String(raw.pattern ?? '');
+        const rawRoot =
+          asOptionalString(raw.root_path) ?? asOptionalString(raw.rootPath);
         const rootPath =
-          asOptionalString(raw.root_path) ??
-          asOptionalString(raw.rootPath) ??
-          options.workspaceRoot ??
-          '.';
+          resolveWorkspacePath(rawRoot, options.workspaceRoot, true) || '.';
         const result = await findFiles({
           pattern,
           rootPath,
@@ -229,7 +294,12 @@ export async function executeBuiltinTool(
       case 'run_shell': {
         const raw = asRecord(input);
         const command = String(raw.command ?? '');
-        const cwd = asOptionalString(raw.cwd) ?? options.workspaceRoot;
+        const cwd =
+          resolveWorkspacePath(
+            asOptionalString(raw.cwd),
+            options.workspaceRoot,
+            true,
+          ) || undefined;
         const timeoutSecs =
           asOptionalNumber(raw.timeout_secs) ?? asOptionalNumber(raw.timeoutSecs);
         const runId = `sh_${uuid().slice(0, 8)}`;

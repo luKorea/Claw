@@ -43,6 +43,7 @@ export interface GenerateImageInput {
   count: number;
   sourceImageDataUrl?: string;
   strength?: number;
+  baseUrlOverride?: string;
 }
 
 export interface GenerateVideoInput {
@@ -56,6 +57,7 @@ export interface GenerateVideoInput {
   cameraMotion?: string;
   firstFrameDataUrl?: string;
   lastFrameDataUrl?: string;
+  baseUrlOverride?: string;
 }
 
 export interface MediaHandoffFrame {

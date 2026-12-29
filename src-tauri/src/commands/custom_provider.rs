@@ -16,8 +16,10 @@ use crate::db;
 use crate::error::{AppError, AppResult};
 
 static CANCELLED_STREAMS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-const CUSTOM_PROVIDER_USER_AGENT: &str = "claw-client/0.1";
+const CUSTOM_PROVIDER_USER_AGENT: &str = "claw-client/2.0";
+const CUSTOM_PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const AUTO_VISIBLE_OUTPUT_TIMEOUT: Duration = Duration::from_secs(45);
+const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -758,6 +760,31 @@ impl CustomResponseOutcome {
     fn has_visible_result(&self) -> bool {
         self.has_text || self.has_tool_use
     }
+
+    fn has_any_progress(&self) -> bool {
+        self.has_text || self.has_thinking || self.has_tool_use
+    }
+}
+
+fn next_stream_chunk_timeout(
+    enforce_visible_output_timeout: bool,
+    outcome: &CustomResponseOutcome,
+) -> Duration {
+    if enforce_visible_output_timeout && !outcome.has_any_progress() {
+        AUTO_VISIBLE_OUTPUT_TIMEOUT
+    } else {
+        STREAM_CHUNK_IDLE_TIMEOUT
+    }
+}
+
+fn should_abort_auto_stream_for_no_progress(
+    enforce_visible_output_timeout: bool,
+    outcome: &CustomResponseOutcome,
+    elapsed: Duration,
+) -> bool {
+    enforce_visible_output_timeout
+        && !outcome.has_any_progress()
+        && elapsed >= AUTO_VISIBLE_OUTPUT_TIMEOUT
 }
 
 fn flush_oai_tools(state: &mut OaiParseState) -> Vec<MiniMaxStreamEvent> {
@@ -1179,9 +1206,15 @@ async fn stream_custom_request(
         &input.api_key,
     );
 
-    let response = request
-        .send()
+    let initial_timeout = next_stream_chunk_timeout(enforce_visible_output_timeout, outcome);
+    let response = tokio::time::timeout(initial_timeout, request.send())
         .await
+        .map_err(|_| {
+            AppError::Other(format!(
+                "Custom provider stream timed out waiting for response headers after {}s",
+                initial_timeout.as_secs()
+            ))
+        })?
         .map_err(|e| AppError::Other(format!("Custom provider request failed: {e}")))?;
     if !response.status().is_success() {
         let status = response.status();
@@ -1197,18 +1230,22 @@ async fn stream_custom_request(
     let mut oai_state = OaiParseState::default();
 
     loop {
-        let chunk_result = if enforce_visible_output_timeout {
-            tokio::time::timeout(AUTO_VISIBLE_OUTPUT_TIMEOUT, response.chunk())
-                .await
-                .map_err(|_| {
+        let chunk_timeout = next_stream_chunk_timeout(enforce_visible_output_timeout, outcome);
+        let chunk_result = tokio::time::timeout(chunk_timeout, response.chunk())
+            .await
+            .map_err(|_| {
+                if enforce_visible_output_timeout && !outcome.has_any_progress() {
                     AppError::Other(
                         "Custom provider stream produced no chunks before fallback timeout"
                             .to_string(),
                     )
-                })?
-        } else {
-            response.chunk().await
-        };
+                } else {
+                    AppError::Other(format!(
+                        "Custom provider stream idle timeout after {}s without chunks",
+                        chunk_timeout.as_secs()
+                    ))
+                }
+            })?;
         let Some(chunk) = chunk_result
             .map_err(|e| AppError::Other(format!("Custom provider stream read failed: {e}")))?
         else {
@@ -1234,15 +1271,25 @@ async fn stream_custom_request(
             if observe_and_send_events(on_event, events, outcome, emit_done, false)? {
                 return Ok(());
             }
-            if enforce_visible_output_timeout
-                && !outcome.has_visible_result()
-                && started_at.elapsed() >= AUTO_VISIBLE_OUTPUT_TIMEOUT
-            {
+            if should_abort_auto_stream_for_no_progress(
+                enforce_visible_output_timeout,
+                outcome,
+                started_at.elapsed(),
+            ) {
                 return Err(AppError::Other(
-                    "Custom provider stream produced no visible output before fallback timeout"
+                    "Custom provider stream produced no progress before fallback timeout"
                         .to_string(),
                 ));
             }
+        }
+        if should_abort_auto_stream_for_no_progress(
+            enforce_visible_output_timeout,
+            outcome,
+            started_at.elapsed(),
+        ) {
+            return Err(AppError::Other(
+                "Custom provider stream produced no progress before fallback timeout".to_string(),
+            ));
         }
     }
 
@@ -1410,8 +1457,9 @@ async fn stream_custom_inner(
     }
 
     let base_url = validate_custom_base_url(&input.base_url)?;
+    // 不设置总时长 timeout（避免推理模型长输出 >120s 被中途掐断），改为建连超时 + 逐块空闲超时
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
+        .connect_timeout(CUSTOM_PROVIDER_CONNECT_TIMEOUT)
         .build()
         .map_err(|e| AppError::Other(format!("Custom provider client build failed: {e}")))?;
 
@@ -2314,5 +2362,119 @@ data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","
             sanitize_error(message, "sk-test-secret"),
             "upstream rejected [secret]"
         );
+    }
+
+    #[test]
+    fn custom_provider_user_agent_is_v2_and_applied_to_headers() {
+        assert_eq!(CUSTOM_PROVIDER_USER_AGENT, "claw-client/2.0");
+
+        let openai_req = apply_openai_auth_headers(
+            reqwest::Client::new().post("https://example.com/v1/chat/completions"),
+            "sk-test",
+        )
+        .build()
+        .unwrap();
+        assert_eq!(
+            openai_req.headers().get("user-agent").unwrap(),
+            "claw-client/2.0"
+        );
+
+        let anthropic_req = apply_anthropic_auth_headers(
+            reqwest::Client::new().post("https://example.com/v1/messages"),
+            "sk-test",
+        )
+        .build()
+        .unwrap();
+        assert_eq!(
+            anthropic_req.headers().get("user-agent").unwrap(),
+            "claw-client/2.0"
+        );
+    }
+
+    #[test]
+    fn custom_response_outcome_tracks_any_progress_separately_from_visible_result() {
+        let empty = CustomResponseOutcome::default();
+        assert!(!empty.has_any_progress());
+        assert!(!empty.has_visible_result());
+
+        let thinking_only = CustomResponseOutcome {
+            has_thinking: true,
+            ..Default::default()
+        };
+        assert!(thinking_only.has_any_progress());
+        assert!(!thinking_only.has_visible_result());
+
+        let text_only = CustomResponseOutcome {
+            has_text: true,
+            ..Default::default()
+        };
+        assert!(text_only.has_any_progress());
+        assert!(text_only.has_visible_result());
+
+        let tool_only = CustomResponseOutcome {
+            has_tool_use: true,
+            ..Default::default()
+        };
+        assert!(tool_only.has_any_progress());
+        assert!(tool_only.has_visible_result());
+    }
+
+    #[test]
+    fn stream_timeouts_protect_active_reasoning_streams_and_abort_stalled_auto_streams() {
+        let empty = CustomResponseOutcome::default();
+        let thinking = CustomResponseOutcome {
+            has_thinking: true,
+            ..Default::default()
+        };
+        let text = CustomResponseOutcome {
+            has_text: true,
+            ..Default::default()
+        };
+
+        // Stream mode always uses 90s per-chunk idle timeout
+        assert_eq!(
+            next_stream_chunk_timeout(false, &empty),
+            STREAM_CHUNK_IDLE_TIMEOUT
+        );
+        // Auto mode uses 45s before any delta, then upgrades to 90s once thinking/text/tool_use arrives
+        assert_eq!(
+            next_stream_chunk_timeout(true, &empty),
+            AUTO_VISIBLE_OUTPUT_TIMEOUT
+        );
+        assert_eq!(
+            next_stream_chunk_timeout(true, &thinking),
+            STREAM_CHUNK_IDLE_TIMEOUT
+        );
+        assert_eq!(
+            next_stream_chunk_timeout(true, &text),
+            STREAM_CHUNK_IDLE_TIMEOUT
+        );
+
+        // Auto mode aborts only when no progress has arrived after 45s; active thinking is never killed
+        assert!(!should_abort_auto_stream_for_no_progress(
+            true,
+            &empty,
+            Duration::from_secs(44)
+        ));
+        assert!(should_abort_auto_stream_for_no_progress(
+            true,
+            &empty,
+            Duration::from_secs(45)
+        ));
+        assert!(!should_abort_auto_stream_for_no_progress(
+            true,
+            &thinking,
+            Duration::from_secs(180)
+        ));
+        assert!(!should_abort_auto_stream_for_no_progress(
+            true,
+            &text,
+            Duration::from_secs(180)
+        ));
+        assert!(!should_abort_auto_stream_for_no_progress(
+            false,
+            &empty,
+            Duration::from_secs(180)
+        ));
     }
 }

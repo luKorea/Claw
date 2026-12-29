@@ -11,7 +11,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { type AvailableUpdate, checkForUpdate } from '@/lib/updater';
 
 const BRAND_ICON_SRC = '/brand/final/claw-ui-mark.svg';
-const FALLBACK_APP_VERSION = '2.0.0';
+const FALLBACK_APP_VERSION = '2.0.1';
 
 interface AboutTabProps {
   onUpdateAvailable?: (update: AvailableUpdate) => void;

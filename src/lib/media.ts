@@ -12,6 +12,7 @@ import {
   getBrowserCustomProvider,
 } from '@/lib/browser-fallback';
 import { shouldUseBrowserFallback, tauriInvoke } from '@/lib/tauri-bridge';
+import { useSettingsStore } from '@/stores/settings';
 import type {
   GenerateImageInput,
   GenerateVideoInput,
@@ -722,6 +723,35 @@ function extractBrowserVideoUrls(body: unknown): string[] {
   return urls;
 }
 
+const NON_RETRYABLE_BROWSER_VIDEO_STATUS = new Set([401, 402, 403, 429]);
+const RETRYABLE_BROWSER_VIDEO_STATUS = new Set([
+  400, 404, 405, 422, 500, 501, 502, 503,
+]);
+const BROWSER_VIDEO_AUTH_OR_BILLING_RE =
+  /insufficient|balance|quota|invalid_api_key|unauthorized|rate_limit|余额不足|额度不足|密钥无效/i;
+
+function shouldTryNextBrowserVideoEndpoint(status: number, errMsg: string): boolean {
+  if (NON_RETRYABLE_BROWSER_VIDEO_STATUS.has(status)) return false;
+  if (BROWSER_VIDEO_AUTH_OR_BILLING_RE.test(errMsg)) return false;
+  return RETRYABLE_BROWSER_VIDEO_STATUS.has(status);
+}
+
+function attachMediaBaseUrlOverride<
+  T extends { provider: string; baseUrlOverride?: string },
+>(input: T): T {
+  const explicit = input.baseUrlOverride?.trim();
+  if (explicit) {
+    return explicit === input.baseUrlOverride
+      ? input
+      : { ...input, baseUrlOverride: explicit };
+  }
+  const override = useSettingsStore
+    .getState()
+    .providerBaseUrlOverrides[input.provider]?.trim();
+  if (!override) return input;
+  return { ...input, baseUrlOverride: override };
+}
+
 /** 仅供单元测试重置浏览器预览演示状态。 */
 export function resetBrowserMediaDemoStateForTest(): void {
   demoMediaItems = null;
@@ -876,7 +906,9 @@ export async function generateImage(input: GenerateImageInput): Promise<MediaGen
     return cloneItem(created);
   }
 
-  return tauriInvoke<MediaGeneration>('generate_image', { input });
+  return tauriInvoke<MediaGeneration>('generate_image', {
+    input: attachMediaBaseUrlOverride(input),
+  });
 }
 
 /** 提交异步 AI 生视频任务（支持文生视频与首尾帧图生视频）。 */
@@ -981,7 +1013,10 @@ export async function generateVideo(input: GenerateVideoInput): Promise<MediaGen
             break;
           }
           lastErr = extractBrowserRemoteError(jsonBody, resp.status);
-          if (i + 1 < endpoints.length && [404, 405, 501].includes(resp.status)) {
+          if (
+            i + 1 < endpoints.length &&
+            shouldTryNextBrowserVideoEndpoint(resp.status, lastErr)
+          ) {
             continue;
           }
           break;
@@ -1037,7 +1072,9 @@ export async function generateVideo(input: GenerateVideoInput): Promise<MediaGen
     return cloneItem(created);
   }
 
-  return tauriInvoke<MediaGeneration>('generate_video', { input });
+  return tauriInvoke<MediaGeneration>('generate_video', {
+    input: attachMediaBaseUrlOverride(input),
+  });
 }
 
 /** 轮询异步视频任务状态；浏览器预览模式对真实自定义中转执行远端轮询，其余按 25% -> 65% -> 100% 仿真推进。 */

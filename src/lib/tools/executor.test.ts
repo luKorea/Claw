@@ -9,6 +9,7 @@ import {
   makeMcpRuntimeToolName,
   mergeToolDefinitions,
   mcpToolToDefinition,
+  resolveWorkspacePath,
 } from '@/lib/tools/executor';
 
 const mockedInvoke = vi.mocked(invoke);
@@ -278,6 +279,137 @@ describe('lib/tools/executor', () => {
       expect(mockedInvoke).toHaveBeenCalledWith('read_text_file', {
         path: '/a',
         maxBytes: undefined,
+      });
+    });
+  });
+
+  describe('工作区相对路径解析 (resolveWorkspacePath)', () => {
+    it('按 workspaceRoot 解析相对路径，并保持绝对路径/home/Windows 盘符不变', () => {
+      expect(resolveWorkspacePath('.', '/Users/dev/project/', true)).toBe(
+        '/Users/dev/project',
+      );
+      expect(resolveWorkspacePath('./', '/Users/dev/project', true)).toBe(
+        '/Users/dev/project',
+      );
+      expect(resolveWorkspacePath('', '/Users/dev/project/', true)).toBe(
+        '/Users/dev/project',
+      );
+      expect(resolveWorkspacePath(undefined, '/Users/dev/project', true)).toBe(
+        '/Users/dev/project',
+      );
+      expect(resolveWorkspacePath('', '/Users/dev/project', false)).toBe('');
+      expect(resolveWorkspacePath('./src/App.tsx', '/Users/dev/project/')).toBe(
+        '/Users/dev/project/src/App.tsx',
+      );
+      expect(resolveWorkspacePath('package.json', '/Users/dev/project///')).toBe(
+        '/Users/dev/project/package.json',
+      );
+      expect(resolveWorkspacePath('/etc/hosts', '/Users/dev/project')).toBe('/etc/hosts');
+      expect(resolveWorkspacePath('~/notes.md', '/Users/dev/project')).toBe('~/notes.md');
+      expect(resolveWorkspacePath('$HOME/notes.md', '/Users/dev/project')).toBe(
+        '$HOME/notes.md',
+      );
+      expect(resolveWorkspacePath('C:\\Users\\a.txt', '/Users/dev/project')).toBe(
+        'C:\\Users\\a.txt',
+      );
+      expect(resolveWorkspacePath('D:/work/a.txt', '/Users/dev/project')).toBe(
+        'D:/work/a.txt',
+      );
+      expect(resolveWorkspacePath('src/App.tsx', undefined)).toBe('src/App.tsx');
+    });
+
+    it('list_dir / read_file / write_file / edit_file 在传入 workspaceRoot 时自动解析相对路径', async () => {
+      mockedInvoke.mockResolvedValueOnce({ path: '/Users/dev/proj', entries: [] });
+      await executeBuiltinTool(
+        'list_dir',
+        { path: '.' },
+        { workspaceRoot: '/Users/dev/proj/' },
+      );
+      expect(mockedInvoke).toHaveBeenLastCalledWith('list_dir', {
+        path: '/Users/dev/proj',
+      });
+
+      mockedInvoke.mockResolvedValueOnce({ path: '/Users/dev/proj', entries: [] });
+      await executeBuiltinTool(
+        'list_dir',
+        {},
+        { workspaceRoot: '/Users/dev/proj' },
+      );
+      expect(mockedInvoke).toHaveBeenLastCalledWith('list_dir', {
+        path: '/Users/dev/proj',
+      });
+
+      mockedInvoke.mockResolvedValueOnce({
+        path: '/Users/dev/proj/package.json',
+        content: '{}',
+        size: 2,
+      });
+      await executeBuiltinTool(
+        'read_file',
+        { path: './package.json' },
+        { workspaceRoot: '/Users/dev/proj' },
+      );
+      expect(mockedInvoke).toHaveBeenLastCalledWith('read_text_file', {
+        path: '/Users/dev/proj/package.json',
+        maxBytes: undefined,
+      });
+
+      mockedInvoke.mockResolvedValueOnce({
+        path: '/Users/dev/proj/src/new.ts',
+        bytes_written: 10,
+      });
+      await executeBuiltinTool(
+        'write_file',
+        { path: 'src/new.ts', content: 'export {};' },
+        { workspaceRoot: '/Users/dev/proj/' },
+      );
+      expect(mockedInvoke).toHaveBeenLastCalledWith('write_text_file', {
+        path: '/Users/dev/proj/src/new.ts',
+        content: 'export {};',
+      });
+
+      mockedInvoke.mockResolvedValueOnce({
+        path: '/Users/dev/proj/src/App.tsx',
+        checkpointId: 'cp_1',
+        diff: '',
+        replacements: 1,
+      });
+      await executeBuiltinTool(
+        'edit_file',
+        { path: 'src/App.tsx', target: 'a', replacement: 'b' },
+        { workspaceRoot: '/Users/dev/proj/' },
+      );
+      expect(mockedInvoke).toHaveBeenLastCalledWith('edit_file_patch', {
+        input: expect.objectContaining({
+          path: '/Users/dev/proj/src/App.tsx',
+          workspaceRoot: '/Users/dev/proj/',
+        }),
+      });
+
+      mockedInvoke.mockResolvedValueOnce({ rootPath: '/Users/dev/proj/src', matches: [], truncated: false });
+      await executeBuiltinTool(
+        'grep_search',
+        { pattern: 'hello', root_path: 'src' },
+        { workspaceRoot: '/Users/dev/proj/' },
+      );
+      expect(mockedInvoke).toHaveBeenLastCalledWith('grep_search', {
+        input: expect.objectContaining({
+          pattern: 'hello',
+          rootPath: '/Users/dev/proj/src',
+        }),
+      });
+
+      mockedInvoke.mockResolvedValueOnce({ rootPath: '/Users/dev/proj', files: [], truncated: false });
+      await executeBuiltinTool(
+        'find_files',
+        { pattern: '*.ts', root_path: '.' },
+        { workspaceRoot: '/Users/dev/proj/' },
+      );
+      expect(mockedInvoke).toHaveBeenLastCalledWith('find_files', {
+        input: expect.objectContaining({
+          pattern: '*.ts',
+          rootPath: '/Users/dev/proj',
+        }),
       });
     });
   });

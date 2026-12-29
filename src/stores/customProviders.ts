@@ -7,6 +7,7 @@ import {
   listCustomProviders as listCustomProviderConfigs,
   updateCustomProvider as updateCustomProviderConfig,
 } from '@/lib/customProviders';
+import { useSettingsStore } from '@/stores/settings';
 import {
   isCustomModelId,
   isCustomProviderId,
@@ -175,6 +176,7 @@ function mergePatch(provider: CustomProvider, patch: CustomProviderPatch): Custo
 }
 
 export function customProviderToModelInfos(provider: CustomProvider): ModelInfo[] {
+  const groupLabel = `${provider.name} · 自定义`;
   return provider.modelIds.map((modelId) => ({
     id: makeCustomModelId(provider.id, modelId),
     provider: provider.id,
@@ -182,7 +184,7 @@ export function customProviderToModelInfos(provider: CustomProvider): ModelInfo[
       provider.modelIds.length === 1 ? provider.name : `${provider.name} · ${modelId}`,
     family: provider.protocol,
     supportsThinking: provider.supportsThinking,
-    groupLabel: '自定义',
+    groupLabel,
   }));
 }
 
@@ -340,9 +342,10 @@ export function getCustomProvider(id: string): CustomProvider | null {
 }
 
 export function listEnabledCustomProviders(): CustomProvider[] {
+  const disabled = new Set(useSettingsStore.getState().disabledProviders);
   return useCustomProvidersStore
     .getState()
-    .providers.filter((provider) => provider.enabled);
+    .providers.filter((provider) => provider.enabled && !disabled.has(provider.id));
 }
 
 export interface ResolvedCustomModel {
@@ -353,12 +356,22 @@ export interface ResolvedCustomModel {
 }
 
 export function resolveCustomModelSelection(id: string): ResolvedCustomModel | null {
+  const { disabledProviders, providerCustomModels } = useSettingsStore.getState();
+
   if (isCustomModelId(id)) {
     const parsed = parseCustomModelId(id);
     if (!parsed) return null;
     const provider = getCustomProvider(parsed.providerId);
-    if (!provider || !provider.enabled) return null;
-    if (!provider.modelIds.includes(parsed.rawModelId)) return null;
+    if (!provider || !provider.enabled || disabledProviders.includes(provider.id)) {
+      return null;
+    }
+    const extraModelIds = providerCustomModels[provider.id] ?? [];
+    if (
+      !provider.modelIds.includes(parsed.rawModelId) &&
+      !extraModelIds.includes(parsed.rawModelId)
+    ) {
+      return null;
+    }
     return {
       provider,
       providerId: provider.id,
@@ -369,12 +382,20 @@ export function resolveCustomModelSelection(id: string): ResolvedCustomModel | n
 
   if (isCustomProviderId(id)) {
     const provider = getCustomProvider(id);
-    if (!provider || !provider.enabled) return null;
+    if (!provider || !provider.enabled || disabledProviders.includes(provider.id)) {
+      return null;
+    }
+    const fallbackModelId =
+      provider.selectedModelId ||
+      provider.modelIds[0] ||
+      (providerCustomModels[provider.id] ?? [])[0] ||
+      '';
+    if (!fallbackModelId) return null;
     return {
       provider,
       providerId: provider.id,
-      rawModelId: provider.selectedModelId,
-      modelId: makeCustomModelId(provider.id, provider.selectedModelId),
+      rawModelId: fallbackModelId,
+      modelId: makeCustomModelId(provider.id, fallbackModelId),
     };
   }
 
@@ -382,14 +403,36 @@ export function resolveCustomModelSelection(id: string): ResolvedCustomModel | n
 }
 
 export function getFirstEnabledCustomModel(): ResolvedCustomModel | null {
-  const provider = listEnabledCustomProviders().find(
-    (item) => item.modelIds.length > 0 && item.selectedModelId,
-  );
-  if (!provider) return null;
-  return {
-    provider,
-    providerId: provider.id,
-    rawModelId: provider.selectedModelId,
-    modelId: makeCustomModelId(provider.id, provider.selectedModelId),
-  };
+  const { providerCustomModels, providerHiddenModels } =
+    useSettingsStore.getState();
+
+  for (const provider of listEnabledCustomProviders()) {
+    const extraModelIds = providerCustomModels[provider.id] ?? [];
+    const candidateIds = Array.from(new Set([...provider.modelIds, ...extraModelIds]));
+    if (candidateIds.length === 0) continue;
+
+    const hidden = new Set(providerHiddenModels[provider.id] ?? []);
+    const isVisible = (rawId: string): boolean =>
+      !hidden.has(rawId) && !hidden.has(makeCustomModelId(provider.id, rawId));
+
+    const preferred =
+      provider.selectedModelId &&
+      candidateIds.includes(provider.selectedModelId) &&
+      isVisible(provider.selectedModelId)
+        ? provider.selectedModelId
+        : candidateIds.find(isVisible) ??
+          (provider.selectedModelId && candidateIds.includes(provider.selectedModelId)
+            ? provider.selectedModelId
+            : candidateIds[0]);
+
+    if (!preferred) continue;
+    return {
+      provider,
+      providerId: provider.id,
+      rawModelId: preferred,
+      modelId: makeCustomModelId(provider.id, preferred),
+    };
+  }
+
+  return null;
 }

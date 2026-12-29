@@ -17,20 +17,20 @@ import { useAvailableModels } from '@/hooks/useAvailableModels';
 import { BROWSER_DEMO_API_KEY } from '@/lib/browser-fallback';
 import { runChatTurn } from '@/lib/chat-engine';
 import { getApiKey } from '@/lib/keyring';
+import {
+  filterEnabledStaticProviders,
+  formatModelDisplayLabel,
+  formatProviderChatError,
+  resolveRuntimeTarget,
+  type ResolvedRuntimeTarget,
+} from '@/lib/model-routing';
 import { shouldUseBrowserFallback } from '@/lib/tauri-bridge';
 import { cn, now, uuid } from '@/lib/utils';
 import { promoteSpotlightToMain, toggleSpotlightWindow } from '@/lib/workstation';
-import { resolveCustomModelSelection } from '@/stores/customProviders';
 import { useSettingsStore } from '@/stores/settings';
 import { useWorkstationStore } from '@/stores/workstation';
 import type { ChatMessage } from '@/types/claude';
-import {
-  getModelInfo,
-  getProviderOfModel,
-  isCustomModelId,
-  isCustomProviderId,
-  type ProviderId,
-} from '@/types/providers';
+import { ALL_PROVIDER_IDS, type StaticProviderId } from '@/types/providers';
 
 import { Markdown } from '@/components/chat/Markdown';
 import { Button } from '@/components/ui/button';
@@ -81,40 +81,28 @@ export interface SpotlightAppProps {
 
 type SpotlightRouteMode = 'quick' | 'translate';
 
-interface ResolvedSpotlightTarget {
-  displayId: string;
-  model: string;
-  provider: ProviderId;
-}
-
-function resolveModelAndProvider(
+function resolveSpotlightTarget(
   preferredModels: readonly string[],
-): ResolvedSpotlightTarget | null {
-  const candidates = preferredModels
-    .map((m) => m.trim())
-    .filter(Boolean);
+  configuredStaticProviders: ReadonlySet<StaticProviderId>,
+  hasConfiguredCustomProvider: boolean,
+): ResolvedRuntimeTarget | null {
+  const candidates = preferredModels.map((m) => m.trim()).filter(Boolean);
+  const eligibleStatic =
+    configuredStaticProviders.size > 0 || hasConfiguredCustomProvider
+      ? configuredStaticProviders
+      : filterEnabledStaticProviders(ALL_PROVIDER_IDS);
+
   for (const candidate of candidates) {
-    if (isCustomModelId(candidate) || isCustomProviderId(candidate)) {
-      const resolved = resolveCustomModelSelection(candidate);
-      if (resolved) {
-        return {
-          displayId: resolved.modelId,
-          model: resolved.rawModelId,
-          provider: resolved.providerId,
-        };
-      }
-      continue;
-    }
-    const staticProvider = getProviderOfModel(candidate);
-    if (staticProvider) {
-      return {
-        displayId: candidate,
-        model: candidate,
-        provider: staticProvider,
-      };
-    }
+    const resolved = resolveRuntimeTarget(candidate, eligibleStatic);
+    if (!resolved) continue;
+    const isExactMatch =
+      resolved.conversationModel === candidate ||
+      resolved.requestModel === candidate ||
+      resolved.provider === candidate;
+    if (isExactMatch) return resolved;
   }
-  return null;
+
+  return resolveRuntimeTarget(candidates[0], eligibleStatic);
 }
 
 /**
@@ -124,7 +112,8 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
   const defaultModel = useSettingsStore((s) => s.defaultModel);
   const quickModel = useSettingsStore((s) => s.quickModel);
   const translationModel = useSettingsStore((s) => s.translationModel);
-  const { firstModelId, getModelLabel } = useAvailableModels();
+  const { configuredProviders, firstModelId, getModelLabel, hasAvailableModels } =
+    useAvailableModels();
 
   const [prompt, setPrompt] = useState('');
   const [routeMode, setRouteMode] = useState<SpotlightRouteMode>('quick');
@@ -140,35 +129,44 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
 
   const quickTarget = useMemo(
     () =>
-      resolveModelAndProvider(
+      resolveSpotlightTarget(
         [quickModel, defaultModel, firstModelId].filter((m): m is string =>
           Boolean(m),
         ),
+        configuredProviders,
+        hasAvailableModels,
       ),
-    [quickModel, defaultModel, firstModelId],
+    [quickModel, defaultModel, firstModelId, configuredProviders, hasAvailableModels],
   );
 
   const translateTarget = useMemo(
     () =>
-      resolveModelAndProvider(
+      resolveSpotlightTarget(
         [translationModel, quickModel, defaultModel, firstModelId].filter(
           (m): m is string => Boolean(m),
         ),
+        configuredProviders,
+        hasAvailableModels,
       ),
-    [translationModel, quickModel, defaultModel, firstModelId],
+    [
+      translationModel,
+      quickModel,
+      defaultModel,
+      firstModelId,
+      configuredProviders,
+      hasAvailableModels,
+    ],
   );
 
   const activeTarget = routeMode === 'translate' ? translateTarget : quickTarget;
 
   const activeModelLabel = useMemo(() => {
     if (!activeTarget) {
-      return getModelInfo(defaultModel)?.label ?? getModelLabel(defaultModel);
+      return formatModelDisplayLabel(defaultModel);
     }
-    const byDisplay = getModelLabel(activeTarget.displayId);
-    if (byDisplay !== activeTarget.displayId) return byDisplay;
-    const staticInfo = getModelInfo(activeTarget.model);
-    if (staticInfo) return staticInfo.label;
-    return getModelLabel(activeTarget.model);
+    const byDisplay = getModelLabel(activeTarget.conversationModel);
+    if (byDisplay && byDisplay !== activeTarget.conversationModel) return byDisplay;
+    return formatModelDisplayLabel(activeTarget.conversationModel);
   }, [activeTarget, defaultModel, getModelLabel]);
 
   useEffect(() => {
@@ -208,12 +206,12 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
       setError(null);
       setStreaming(true);
 
-      const target = mode === 'translate' ? translateTarget : quickTarget;
-      const resolved = target ?? {
-        displayId: defaultModel,
-        model: defaultModel,
-        provider: 'anthropic' as ProviderId,
-      };
+      const resolved = mode === 'translate' ? translateTarget : quickTarget;
+      if (!resolved) {
+        setError('请先配置并启用至少一个模型服务商');
+        setStreaming(false);
+        return;
+      }
 
       try {
         let apiKey: string;
@@ -237,7 +235,7 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
         const stream = runChatTurn({
           provider: resolved.provider,
           apiKey,
-          model: resolved.model,
+          model: resolved.requestModel,
           system:
             '你是 Claw Spotlight 快速助手。直接、精准、结构化作答，优先给出结论与可执行信息，避免寒暄。',
           thinking: null,
@@ -254,14 +252,26 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
           if (ev.type === 'text_delta') {
             setReply((prev) => prev + ev.text);
           } else if (ev.type === 'error') {
-            setError(ev.message);
+            setError(
+              formatProviderChatError(
+                ev.message,
+                resolved.provider,
+                resolved.requestModel,
+              ),
+            );
             break;
           }
         }
       } catch (err) {
         if (!controller.signal.aborted) {
           const msg = err instanceof Error ? err.message : String(err);
-          setError(msg || '请求失败，请检查模型 API Key 配置');
+          setError(
+            formatProviderChatError(
+              msg || '请求失败，请检查模型 API Key 配置',
+              resolved.provider,
+              resolved.requestModel,
+            ),
+          );
         }
       } finally {
         if (abortRef.current === controller) {
@@ -270,7 +280,7 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
         }
       }
     },
-    [defaultModel, quickTarget, routeMode, translateTarget],
+    [quickTarget, routeMode, translateTarget],
   );
 
   const handleChipClick = useCallback(

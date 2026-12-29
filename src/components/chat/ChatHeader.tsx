@@ -26,8 +26,9 @@ import { useSettingsStore } from '@/stores/settings';
 import { useWorkspacesStore } from '@/stores/workspaces';
 import { useWorkstationStore } from '@/stores/workstation';
 import { formatCompactTokens, getContextUsageSummary } from '@/lib/compaction';
+import { formatModelDisplayLabel } from '@/lib/model-routing';
 import { cn } from '@/lib/utils';
-import type { ModelInfo } from '@/types/providers';
+import { isCustomProviderId, type ModelInfo } from '@/types/providers';
 import type { ApprovalMode } from '@/types/workstation';
 
 import { Button } from '@/components/ui/button';
@@ -85,7 +86,7 @@ function filterGroupedModels(
     Object.entries(grouped).map(([group, models]) => [
       group,
       models.filter((model) =>
-        `${model.label} ${model.id} ${model.provider}`
+        `${model.label} ${model.id} ${model.provider} ${model.groupLabel} ${group}`
           .toLocaleLowerCase()
           .includes(query),
       ),
@@ -626,6 +627,20 @@ export function ChatHeader({
   );
 }
 
+function formatModelPickerTooltip(
+  selectedLabel: string,
+  selectedModelInfo: ModelInfo | null,
+): string {
+  if (!selectedLabel) return '选择模型';
+  if (!selectedModelInfo) return selectedLabel;
+  const group = selectedModelInfo.groupLabel.trim();
+  if (!group) return selectedLabel;
+  if (selectedLabel.includes('·')) {
+    return `${selectedLabel}（${group}）`;
+  }
+  return `${group} · ${selectedLabel}`;
+}
+
 function HeaderModelPicker({
   onOpenProviderSettings,
 }: {
@@ -633,6 +648,7 @@ function HeaderModelPicker({
 }) {
   const {
     grouped,
+    flat,
     hasAvailableModels,
     invalidModelId,
     selectedLabel,
@@ -641,6 +657,34 @@ function HeaderModelPicker({
   } = useModelSelection();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
+
+  const selectedModelInfo = useMemo(
+    () =>
+      selectedModelId
+        ? flat.find((model) => model.id === selectedModelId) ?? null
+        : null,
+    [flat, selectedModelId],
+  );
+
+  const displaySelectedLabel = useMemo(() => {
+    if (!selectedModelId) return '选择模型';
+    if (selectedLabel && selectedLabel !== selectedModelId) {
+      return selectedLabel;
+    }
+    return formatModelDisplayLabel(selectedModelId);
+  }, [selectedLabel, selectedModelId]);
+
+  const invalidDisplayLabel = useMemo(
+    () => (invalidModelId ? formatModelDisplayLabel(invalidModelId) : null),
+    [invalidModelId],
+  );
+
+  const triggerTooltip = invalidDisplayLabel
+    ? `当前会话模型不可用：${invalidDisplayLabel}`
+    : formatModelPickerTooltip(
+        selectedModelId ? displaySelectedLabel : '',
+        selectedModelInfo,
+      );
 
   const filteredGrouped = useMemo(
     () => filterGroupedModels(grouped, query),
@@ -663,11 +707,7 @@ function HeaderModelPicker({
           type="button"
           data-testid="header-model-picker"
           aria-label="切换模型"
-          title={
-            invalidModelId
-              ? `当前会话模型不可用：${invalidModelId}`
-              : selectedLabel || '选择模型'
-          }
+          title={triggerTooltip}
           className={cn(
             'claw-press group inline-flex h-8 min-w-[116px] max-w-[210px] items-center gap-1.5 rounded-lg px-2 text-left text-sm font-semibold tracking-tight transition-all duration-180 ease-[cubic-bezier(0.16,1,0.3,1)]',
             open ? 'bg-muted/75 text-foreground' : 'text-foreground hover:bg-muted/70',
@@ -684,9 +724,7 @@ function HeaderModelPicker({
                   : 'bg-muted-foreground/40',
             )}
           />
-          <span className="min-w-0 flex-1 truncate">
-            {selectedModelId ? selectedLabel : '选择模型'}
-          </span>
+          <span className="min-w-0 flex-1 truncate">{displaySelectedLabel}</span>
           <ChevronDownIcon
             className={cn(
               'size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] group-data-[state=open]:rotate-180',
@@ -709,9 +747,9 @@ function HeaderModelPicker({
           />
         </div>
 
-        {invalidModelId && (
+        {invalidDisplayLabel && (
           <div className="mb-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
-            当前会话模型不可用：{invalidModelId}
+            当前会话模型不可用：{invalidDisplayLabel}
           </div>
         )}
 
@@ -724,33 +762,47 @@ function HeaderModelPicker({
               {Object.entries(filteredGrouped).map(([group, models]) =>
                 models.length > 0 ? (
                   <div key={group} className="space-y-0.5">
-                    <div className="px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                      {group}
+                    <div className="flex items-center justify-between gap-2 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                      <span className="truncate">{group}</span>
+                      <span className="shrink-0 text-[10px] font-normal text-muted-foreground/75">
+                        {models.every((m) => isCustomProviderId(m.provider))
+                          ? '自定义平台'
+                          : '内置平台'}
+                      </span>
                     </div>
-                    {models.map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        className={cn(
-                          'flex h-8 w-full min-w-0 items-center gap-2 rounded-md px-2 text-left text-xs transition-colors hover:bg-accent hover:text-accent-foreground',
-                          item.id === selectedModelId &&
-                            'bg-accent font-medium text-accent-foreground',
-                        )}
-                        onClick={() => handleSelect(item.id)}
-                      >
-                        <span className="min-w-0 flex-1 truncate" title={item.label}>
-                          {item.label}
-                        </span>
-                        {item.supportsThinking && (
-                          <span className="shrink-0 rounded bg-primary/12 px-1.5 py-0.5 text-[10px] font-normal text-accent-foreground ring-1 ring-primary/20 dark:bg-primary/18 dark:text-accent-foreground dark:ring-primary/30">
-                            思考
-                          </span>
-                        )}
-                        {item.id === selectedModelId && (
-                          <CheckIcon className="size-3.5 shrink-0 text-primary" />
-                        )}
-                      </button>
-                    ))}
+                    {models.map((item) => {
+                      const isCustom = isCustomProviderId(item.provider);
+                      const showProviderTag = !isCustom && item.label === item.id;
+                      const rowTooltip = formatModelPickerTooltip(item.label, item);
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          title={rowTooltip}
+                          className={cn(
+                            'flex h-8 w-full min-w-0 items-center gap-2 rounded-md px-2 text-left text-xs transition-colors hover:bg-accent hover:text-accent-foreground',
+                            item.id === selectedModelId &&
+                              'bg-accent font-medium text-accent-foreground',
+                          )}
+                          onClick={() => handleSelect(item.id)}
+                        >
+                          <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                          {showProviderTag && (
+                            <span className="shrink-0 rounded border border-border/70 bg-muted/70 px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground">
+                              {item.groupLabel}
+                            </span>
+                          )}
+                          {item.supportsThinking && (
+                            <span className="shrink-0 rounded bg-primary/12 px-1.5 py-0.5 text-[10px] font-normal text-accent-foreground ring-1 ring-primary/20 dark:bg-primary/18 dark:text-accent-foreground dark:ring-primary/30">
+                              思考
+                            </span>
+                          )}
+                          {item.id === selectedModelId && (
+                            <CheckIcon className="size-3.5 shrink-0 text-primary" />
+                          )}
+                        </button>
+                      );
+                    })}
                   </div>
                 ) : null,
               )}
