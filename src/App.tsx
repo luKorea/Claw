@@ -21,7 +21,10 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { useSettings } from '@/hooks/useSettings';
 import { useConversations } from '@/hooks/useConversations';
 import { useWorkstationBootstrap } from '@/hooks/useWorkstationBootstrap';
+import { executeAutomationTask } from '@/lib/automation-runner';
 import { resolveRuntimeTarget } from '@/lib/model-routing';
+import { isTauriRuntime } from '@/lib/tauri-bridge';
+import { setCloseToTray } from '@/lib/workstation';
 import { useCustomProvidersStore } from '@/stores/customProviders';
 import {
   applyDisplayPreferences,
@@ -61,6 +64,13 @@ function isCompactThreePaneViewport(): boolean {
 
 export default function App() {
   const theme = useSettingsStore((s) => s.theme);
+  const closeToTray = useSettingsStore((s) => s.closeToTray);
+
+  // 桌面端启动与变更时同步“关闭主窗口最小化到托盘”策略到 Rust 窗口监听
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void setCloseToTray(closeToTray).catch(() => {});
+  }, [closeToTray]);
 
   // 首次启动先应用当前主题、配色预设、自定义 CSS、字号与消息密度，再订阅后续变化；避免旧 class / data 属性残留。
   useEffect(() => {
@@ -142,7 +152,7 @@ export default function App() {
 }
 
 function WorkstationShell() {
-  useWorkstationBootstrap();
+  useWorkstationBootstrap({ onExecuteAutomation: executeAutomationTask });
 
   const [promptedUpdate, setPromptedUpdate] = useState<AvailableUpdate | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(

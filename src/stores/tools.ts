@@ -1,6 +1,8 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 
+import { useSettingsStore } from '@/stores/settings';
+
 export const DEFAULT_DISABLED_TOOLS = ['write_file'] as const;
 const STORAGE_VERSION = 2;
 
@@ -30,13 +32,20 @@ export const useToolsStore = create<ToolsState>()(
     (set) => ({
       disabled: [...DEFAULT_DISABLED_TOOLS],
 
-      setDisabled: (name, disabled) =>
+      setDisabled: (name, disabled) => {
         set((s) => {
           const next = new Set(s.disabled);
           if (disabled) next.add(name);
           else next.delete(name);
           return { disabled: Array.from(next) };
-        }),
+        });
+        if (name === 'web_fetch') {
+          const settingsState = useSettingsStore.getState();
+          if (settingsState.webFetchEnabled !== !disabled) {
+            settingsState.setWebFetchEnabled(!disabled);
+          }
+        }
+      },
     }),
     {
       name: 'claw.tools.v1',

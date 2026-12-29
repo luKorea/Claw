@@ -1,6 +1,7 @@
 use serde::Deserialize;
 
 use crate::error::{AppError, AppResult};
+use crate::util::{normalize_openai_api_key, sanitize_secret};
 
 /// 支持 /v1/models 列表的 provider(v1.2 Bug 3.2)。
 /// Anthropic 不在列表中 — 它没有公开的 models endpoint,前端走硬编码白名单。
@@ -58,6 +59,7 @@ pub fn parse_oai_models_response(body: &str) -> AppResult<Vec<String>> {
 pub async fn list_provider_models(provider: String, api_key: String) -> AppResult<Vec<String>> {
     let base = validate_listable_provider(&provider)?;
     let url = format!("{}/models", base);
+    let normalized_key = normalize_openai_api_key(&api_key);
     log::info!("[models] GET {}", url);
 
     let client = reqwest::Client::builder()
@@ -67,24 +69,32 @@ pub async fn list_provider_models(provider: String, api_key: String) -> AppResul
 
     let resp = client
         .get(&url)
-        .bearer_auth(&api_key)
+        .bearer_auth(&normalized_key)
         .send()
         .await
-        .map_err(|e| AppError::Other(format!("/v1/models 请求失败: {e}")))?;
+        .map_err(|e| {
+            AppError::Other(sanitize_secret(
+                &format!("/v1/models 请求失败: {e}"),
+                &api_key,
+            ))
+        })?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        return Err(AppError::Other(format!(
-            "/v1/models 响应 {status}: {}",
-            text.chars().take(200).collect::<String>()
+        let snippet: String = text.chars().take(200).collect();
+        return Err(AppError::Other(sanitize_secret(
+            &format!("/v1/models 响应 {status}: {snippet}"),
+            &api_key,
         )));
     }
 
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| AppError::Other(format!("/v1/models 读 body 失败: {e}")))?;
+    let body = resp.text().await.map_err(|e| {
+        AppError::Other(sanitize_secret(
+            &format!("/v1/models 读 body 失败: {e}"),
+            &api_key,
+        ))
+    })?;
     parse_oai_models_response(&body)
 }
 

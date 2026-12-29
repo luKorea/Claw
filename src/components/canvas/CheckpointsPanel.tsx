@@ -26,6 +26,7 @@ import {
 import { UnifiedDiffView } from '@/components/canvas/UnifiedDiffView';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { Spinner } from '@/components/ui/spinner';
 import { cn } from '@/lib/utils';
 import { getGitDiff } from '@/lib/workstation';
@@ -70,6 +71,7 @@ export function CheckpointsPanel({ initialMode = 'checkpoints' }: CheckpointsPan
   const [gitDiffLoading, setGitDiffLoading] = useState(false);
   const [gitDiffError, setGitDiffError] = useState<string | null>(null);
   const [copiedGitDiff, setCopiedGitDiff] = useState(false);
+  const [pendingRevertCp, setPendingRevertCp] = useState<FileCheckpoint | null>(null);
   const modeRefs = useRef<Record<DiffSubMode, HTMLButtonElement | null>>({
     checkpoints: null,
     git: null,
@@ -378,7 +380,7 @@ export function CheckpointsPanel({ initialMode = 'checkpoints' }: CheckpointsPan
                       size="sm"
                       variant={cp.reverted ? 'outline' : 'secondary'}
                       disabled={cp.reverted || isReverting}
-                      onClick={() => void handleRevert(cp)}
+                      onClick={() => setPendingRevertCp(cp)}
                       className={cn(
                         'claw-press h-7 shrink-0 gap-1 px-2.5 text-xs transition-colors duration-180',
                         !cp.reverted &&
@@ -441,6 +443,27 @@ export function CheckpointsPanel({ initialMode = 'checkpoints' }: CheckpointsPan
           )}
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(pendingRevertCp)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setPendingRevertCp(null);
+        }}
+        title={`回滚文件「${pendingRevertCp ? splitFilePath(pendingRevertCp.filePath).fileName : ''}」`}
+        description={
+          pendingRevertCp?.existedBefore
+            ? `将用修改前的快照覆写磁盘文件（${pendingRevertCp.filePath}），此操作会覆盖后续未提交的本地修改。`
+            : `将删除本次由 Agent 新建的文件（${pendingRevertCp?.filePath ?? ''}），此操作不可撤销。`
+        }
+        confirmText="确认回滚"
+        destructive
+        onConfirm={async () => {
+          if (!pendingRevertCp) return;
+          const target = pendingRevertCp;
+          setPendingRevertCp(null);
+          await handleRevert(target);
+        }}
+      />
     </div>
   );
 }

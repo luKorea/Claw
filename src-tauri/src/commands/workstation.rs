@@ -3,11 +3,11 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, UNIX_EPOCH};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use cron::Schedule;
 use ignore::WalkBuilder;
 use serde::{Deserialize, Deserializer, Serialize};
-use sqlx::SqlitePool;
+use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
@@ -15,6 +15,7 @@ use crate::commands::conversation::build_fts5_query;
 use crate::commands::tool::{extract_text_from_path, get_git_status_for_path, GitStatusResult};
 use crate::db::{self, is_cjk_char, normalize_for_fts};
 use crate::error::{AppError, AppResult};
+use crate::util::is_sensitive_system_path;
 
 const EMBEDDING_DIMS: usize = 128;
 const KB_CHUNK_CHARS: usize = 900;
@@ -285,6 +286,7 @@ pub async fn load_workspace_context_in_pool(
         ("AGENTS.md", root.join("AGENTS.md")),
         ("CLAUDE.md", root.join("CLAUDE.md")),
         (".claw/rules.md", root.join(".claw").join("rules.md")),
+        (".cursorrules", root.join(".cursorrules")),
     ];
 
     let mut rules_files = Vec::new();
@@ -310,7 +312,7 @@ pub async fn load_workspace_context_in_pool(
     } else {
         GitStatusResult {
             is_repo: false,
-            branch: String::new(),
+            branch: None,
             dirty_count: 0,
             entries: Vec::new(),
         }
@@ -698,6 +700,27 @@ fn slugify_skill_name(name: &str) -> String {
     }
 }
 
+fn strip_leading_frontmatter(body: &str) -> &str {
+    let trimmed = body.trim_start();
+    let after_open = trimmed
+        .strip_prefix("---\n")
+        .or_else(|| trimmed.strip_prefix("---\r\n"));
+    if let Some(rest) = after_open {
+        for needle in ["\n---\n", "\n---\r\n", "\r\n---\n", "\r\n---\r\n"] {
+            if let Some(idx) = rest.find(needle) {
+                return rest[idx + needle.len()..].trim();
+            }
+        }
+        if let Some(idx) = rest.find("\n---") {
+            let after = &rest[idx + 4..];
+            if after.trim().is_empty() {
+                return "";
+            }
+        }
+    }
+    body.trim()
+}
+
 pub(crate) fn save_skill_to_root(
     base_dir: &Path,
     source: &str,
@@ -716,11 +739,10 @@ pub(crate) fn save_skill_to_root(
 
     let safe_name = name_trimmed.replace('\n', " ");
     let safe_desc = description.trim().replace('\n', " ");
+    let clean_body = strip_leading_frontmatter(body);
     let md = format!(
         "---\nname: {}\ndescription: {}\n---\n\n{}\n",
-        safe_name,
-        safe_desc,
-        body.trim()
+        safe_name, safe_desc, clean_body
     );
     std::fs::write(&skill_file, md)?;
     let canonical = skill_file.canonicalize().unwrap_or(skill_file);
@@ -733,6 +755,75 @@ pub(crate) fn save_skill_to_root(
         path: canonical.to_string_lossy().to_string(),
         updated_at: file_mtime_ms(&canonical),
     })
+}
+
+fn is_allowed_skill_delete_path(canonical: &Path, home_dir: Option<&Path>) -> bool {
+    if is_sensitive_system_path(canonical) {
+        return false;
+    }
+    let Some(file_name) = canonical.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !file_name.eq_ignore_ascii_case("SKILL.md") {
+        return false;
+    }
+    // Skill path layout: <skills_root>/<skill_slug>/SKILL.md
+    let Some(skill_dir) = canonical.parent() else {
+        return false;
+    };
+    let Some(skills_root) = skill_dir.parent() else {
+        return false;
+    };
+
+    if let Some(home) = home_dir {
+        let canon_home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+        for rel in [
+            canon_home.join(".agents").join("skills"),
+            canon_home.join(".claw").join("skills"),
+            canon_home.join(".claude").join("skills"),
+        ] {
+            let canon_rel = rel.canonicalize().unwrap_or(rel);
+            if skills_root == canon_rel {
+                return true;
+            }
+        }
+    }
+
+    // Also allow workspace-local `<workspace>/.claw/skills/<slug>/SKILL.md`
+    let skills_root_name = skills_root.file_name().and_then(|n| n.to_str());
+    let dot_claw_name = skills_root
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str());
+    skills_root_name == Some("skills") && dot_claw_name == Some(".claw")
+}
+
+pub(crate) fn delete_local_skill_with_home(path: &str, home_dir: Option<&Path>) -> AppResult<()> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("Skill 路径不能为空".into()));
+    }
+    let canonical = PathBuf::from(trimmed)
+        .canonicalize()
+        .map_err(|e| AppError::InvalidInput(format!("Skill 文件路径无效: {e}")))?;
+    if !canonical.is_file() {
+        return Err(AppError::InvalidInput("目标不是文件".into()));
+    }
+    if !is_allowed_skill_delete_path(&canonical, home_dir) {
+        return Err(AppError::InvalidInput(format!(
+            "安全限制：仅允许删除受管 Skills 目录下的 SKILL.md ({})",
+            canonical.display()
+        )));
+    }
+    std::fs::remove_file(&canonical)?;
+    if let Some(parent) = canonical.parent() {
+        if let Ok(mut rd) = std::fs::read_dir(parent) {
+            if rd.next().is_none() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -757,6 +848,9 @@ pub async fn read_skill_content(path: String) -> AppResult<String> {
     let p = PathBuf::from(path.trim())
         .canonicalize()
         .map_err(|e| AppError::InvalidInput(format!("Skill 文件路径无效: {e}")))?;
+    if is_sensitive_system_path(&p) {
+        return Err(AppError::InvalidInput("拒绝读取受保护的系统或敏感路径".into()));
+    }
     let file_name = p
         .file_name()
         .and_then(|n| n.to_str())
@@ -770,6 +864,13 @@ pub async fn read_skill_content(path: String) -> AppResult<String> {
     }
     let content = tokio::fs::read_to_string(&p).await?;
     Ok(content)
+}
+
+#[tauri::command]
+pub async fn delete_local_skill(path: String) -> AppResult<()> {
+    tokio::task::spawn_blocking(move || delete_local_skill_with_home(&path, dirs::home_dir().as_deref()))
+        .await
+        .map_err(|e| AppError::Other(format!("delete_local_skill failed: {e}")))?
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -1153,11 +1254,15 @@ fn expand_ingest_files(paths: &[String]) -> Vec<PathBuf> {
         let p = PathBuf::from(raw.trim());
         if p.is_file() {
             let canon = p.canonicalize().unwrap_or(p);
-            if seen.insert(canon.clone()) {
+            if !is_sensitive_system_path(&canon) && seen.insert(canon.clone()) {
                 files.push(canon);
             }
         } else if p.is_dir() {
-            let mut wb = WalkBuilder::new(&p);
+            let canon_dir = p.canonicalize().unwrap_or_else(|_| p.clone());
+            if is_sensitive_system_path(&canon_dir) {
+                continue;
+            }
+            let mut wb = WalkBuilder::new(&canon_dir);
             wb.git_ignore(true).max_filesize(Some(10 * 1024 * 1024));
             for entry in wb.build().flatten() {
                 if files.len() >= 200 {
@@ -1192,7 +1297,7 @@ fn expand_ingest_files(paths: &[String]) -> Vec<PathBuf> {
                             | "html"
                     ) {
                         let canon = ep.canonicalize().unwrap_or_else(|_| ep.to_path_buf());
-                        if seen.insert(canon.clone()) {
+                        if !is_sensitive_system_path(&canon) && seen.insert(canon.clone()) {
                             files.push(canon);
                         }
                     }
@@ -1319,27 +1424,36 @@ pub async fn search_knowledge_base_in_pool(
         return Ok(Vec::new());
     }
     let k = top_k.unwrap_or(6).clamp(1, 50);
-    let kb_filter: HashSet<&str> = kb_ids.iter().map(String::as_str).collect();
-    let filter_active = !kb_filter.is_empty();
+    let kb_list: Vec<String> = kb_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let filter_active = !kb_list.is_empty();
 
-    // 1. FTS5 BM25 检索分数（优先 AND 精确合取，不足时补充 OR 词项召回）
+    // 1. FTS5 BM25 检索分数（SQL 层先按 kb_id IN (...) 过滤再 LIMIT，防止跨库截断）
     let mut bm25_scores: HashMap<String, f64> = HashMap::new();
     if let Some(fts_query) = build_fts5_query(trimmed) {
-        if let Ok(rows) = sqlx::query_as::<_, (String, String, f64)>(
-            "SELECT chunk_id, kb_id, bm25(kb_chunks_fts) AS rank
-             FROM kb_chunks_fts
-             WHERE kb_chunks_fts MATCH ?1
-             ORDER BY rank
-             LIMIT 100",
-        )
-        .bind(&fts_query)
-        .fetch_all(pool)
-        .await
+        let mut fts_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+            "SELECT chunk_id, kb_id, bm25(kb_chunks_fts) AS rank FROM kb_chunks_fts WHERE kb_chunks_fts MATCH ",
+        );
+        fts_qb.push_bind(&fts_query);
+        if filter_active {
+            fts_qb.push(" AND kb_id IN (");
+            let mut sep = fts_qb.separated(", ");
+            for id in &kb_list {
+                sep.push_bind(id);
+            }
+            sep.push_unseparated(")");
+        }
+        fts_qb.push(" ORDER BY rank LIMIT 100");
+
+        if let Ok(rows) = fts_qb
+            .build_query_as::<(String, String, f64)>()
+            .fetch_all(pool)
+            .await
         {
-            for (pos, (chunk_id, kb_id, rank)) in rows.into_iter().enumerate() {
-                if filter_active && !kb_filter.contains(kb_id.as_str()) {
-                    continue;
-                }
+            for (pos, (chunk_id, _kb_id, rank)) in rows.into_iter().enumerate() {
                 let mag = (-rank).max(0.0);
                 let norm_score =
                     (0.65 / (1.0 + pos as f64 * 0.25)) + 0.35 * (mag / (1.0 + mag));
@@ -1350,21 +1464,26 @@ pub async fn search_knowledge_base_in_pool(
         // 若严格 AND 命中较少，补充 OR 查询提升多词自然语言问句的召回率
         if bm25_scores.len() < k && fts_query.contains(" AND ") {
             let or_query = fts_query.replace(" AND ", " OR ");
-            if let Ok(rows) = sqlx::query_as::<_, (String, String, f64)>(
-                "SELECT chunk_id, kb_id, bm25(kb_chunks_fts) AS rank
-                 FROM kb_chunks_fts
-                 WHERE kb_chunks_fts MATCH ?1
-                 ORDER BY rank
-                 LIMIT 100",
-            )
-            .bind(&or_query)
-            .fetch_all(pool)
-            .await
+            let mut or_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+                "SELECT chunk_id, kb_id, bm25(kb_chunks_fts) AS rank FROM kb_chunks_fts WHERE kb_chunks_fts MATCH ",
+            );
+            or_qb.push_bind(&or_query);
+            if filter_active {
+                or_qb.push(" AND kb_id IN (");
+                let mut sep = or_qb.separated(", ");
+                for id in &kb_list {
+                    sep.push_bind(id);
+                }
+                sep.push_unseparated(")");
+            }
+            or_qb.push(" ORDER BY rank LIMIT 100");
+
+            if let Ok(rows) = or_qb
+                .build_query_as::<(String, String, f64)>()
+                .fetch_all(pool)
+                .await
             {
-                for (pos, (chunk_id, kb_id, rank)) in rows.into_iter().enumerate() {
-                    if filter_active && !kb_filter.contains(kb_id.as_str()) {
-                        continue;
-                    }
+                for (pos, (chunk_id, _kb_id, rank)) in rows.into_iter().enumerate() {
                     let mag = (-rank).max(0.0);
                     let norm_score =
                         0.7 * ((0.55 / (1.0 + pos as f64 * 0.25)) + 0.45 * (mag / (1.0 + mag)));
@@ -1381,19 +1500,26 @@ pub async fn search_knowledge_base_in_pool(
         }
     }
 
-    // 2. 加载候选分块执行混合余弦向量 + BM25 + 精确子串打分
-    let rows = sqlx::query_as::<
-        _,
-        (String, String, String, String, String, i64, String, Option<String>),
-    >(
+    // 2. 加载候选分块执行混合余弦向量 + BM25 + 精确子串打分（SQL 层先 WHERE c.kb_id IN (...) 再 LIMIT）
+    let mut chunk_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
         "SELECT c.id, c.kb_id, c.document_id, d.title, d.source_path, c.chunk_index, c.content, c.embedding
          FROM kb_chunks c
-         INNER JOIN kb_documents d ON d.id = c.document_id
-         ORDER BY c.created_at DESC
-         LIMIT 2000",
-    )
-    .fetch_all(pool)
-    .await?;
+         INNER JOIN kb_documents d ON d.id = c.document_id",
+    );
+    if filter_active {
+        chunk_qb.push(" WHERE c.kb_id IN (");
+        let mut sep = chunk_qb.separated(", ");
+        for id in &kb_list {
+            sep.push_bind(id);
+        }
+        sep.push_unseparated(")");
+    }
+    chunk_qb.push(" ORDER BY c.created_at DESC LIMIT 2000");
+
+    let rows = chunk_qb
+        .build_query_as::<(String, String, String, String, String, i64, String, Option<String>)>()
+        .fetch_all(pool)
+        .await?;
 
     let query_emb = compute_local_embedding(trimmed);
     let lower_query = trimmed.to_lowercase();
@@ -1402,9 +1528,6 @@ pub async fn search_knowledge_base_in_pool(
     for (chunk_id, kb_id, document_id, document_title, source_path, chunk_index, content, emb_raw) in
         rows
     {
-        if filter_active && !kb_filter.contains(kb_id.as_str()) {
-            continue;
-        }
         let bm25 = bm25_scores.get(&chunk_id).copied().unwrap_or(0.0);
         let vec_sim = emb_raw
             .as_deref()
@@ -1568,6 +1691,7 @@ pub struct MemoryEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_conversation_id: Option<String>,
     pub enabled: bool,
+    pub pinned: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -1586,6 +1710,8 @@ pub struct MemoryInput {
     pub source_conversation_id: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1602,6 +1728,8 @@ pub struct MemoryUpdateInput {
     pub content: Option<String>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
 }
 
 type MemoryRow = (
@@ -1611,6 +1739,7 @@ type MemoryRow = (
     String,
     String,
     Option<String>,
+    i64,
     i64,
     i64,
     i64,
@@ -1625,8 +1754,9 @@ fn memory_from_row(row: MemoryRow) -> MemoryEntry {
         content: row.4,
         source_conversation_id: row.5,
         enabled: row.6 != 0,
-        created_at: row.7,
-        updated_at: row.8,
+        pinned: row.7 != 0,
+        created_at: row.8,
+        updated_at: row.9,
     }
 }
 
@@ -1644,35 +1774,34 @@ fn sanitize_memory_category(raw: &str) -> String {
     }
 }
 
-#[tauri::command(rename_all = "camelCase")]
-pub async fn list_memories(workspace_id: Option<String>) -> AppResult<Vec<MemoryEntry>> {
-    let pool = db::pool()?;
+pub async fn list_memories_in_pool(
+    pool: &SqlitePool,
+    workspace_id: Option<String>,
+) -> AppResult<Vec<MemoryEntry>> {
     let rows = if let Some(ws_id) = workspace_id.filter(|s| !s.trim().is_empty()) {
         sqlx::query_as::<_, MemoryRow>(
-            "SELECT id, scope, workspace_id, category, content, source_conversation_id, enabled, created_at, updated_at
+            "SELECT id, scope, workspace_id, category, content, source_conversation_id, enabled, pinned, created_at, updated_at
              FROM memories
              WHERE scope = 'global' OR workspace_id = ?1
-             ORDER BY updated_at DESC",
+             ORDER BY pinned DESC, updated_at DESC",
         )
         .bind(ws_id)
-        .fetch_all(&pool)
+        .fetch_all(pool)
         .await?
     } else {
         sqlx::query_as::<_, MemoryRow>(
-            "SELECT id, scope, workspace_id, category, content, source_conversation_id, enabled, created_at, updated_at
+            "SELECT id, scope, workspace_id, category, content, source_conversation_id, enabled, pinned, created_at, updated_at
              FROM memories
-             ORDER BY updated_at DESC",
+             ORDER BY pinned DESC, updated_at DESC",
         )
-        .fetch_all(&pool)
+        .fetch_all(pool)
         .await?
     };
 
     Ok(rows.into_iter().map(memory_from_row).collect())
 }
 
-#[tauri::command]
-pub async fn save_memory(input: MemoryInput) -> AppResult<MemoryEntry> {
-    let pool = db::pool()?;
+pub async fn save_memory_in_pool(pool: &SqlitePool, input: MemoryInput) -> AppResult<MemoryEntry> {
     let content = input.content.trim().to_string();
     if content.is_empty() {
         return Err(AppError::InvalidInput("记忆内容不能为空".into()));
@@ -1684,8 +1813,8 @@ pub async fn save_memory(input: MemoryInput) -> AppResult<MemoryEntry> {
 
     sqlx::query(
         "INSERT INTO memories
-         (id, scope, workspace_id, category, content, source_conversation_id, enabled, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         (id, scope, workspace_id, category, content, source_conversation_id, enabled, pinned, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
     )
     .bind(&id)
     .bind(&scope)
@@ -1694,9 +1823,10 @@ pub async fn save_memory(input: MemoryInput) -> AppResult<MemoryEntry> {
     .bind(&content)
     .bind(&input.source_conversation_id)
     .bind(if input.enabled { 1_i64 } else { 0_i64 })
+    .bind(if input.pinned { 1_i64 } else { 0_i64 })
     .bind(now)
     .bind(now)
-    .execute(&pool)
+    .execute(pool)
     .await?;
 
     Ok(MemoryEntry {
@@ -1707,16 +1837,57 @@ pub async fn save_memory(input: MemoryInput) -> AppResult<MemoryEntry> {
         content,
         source_conversation_id: input.source_conversation_id,
         enabled: input.enabled,
+        pinned: input.pinned,
         created_at: now,
         updated_at: now,
     })
+}
+
+pub async fn toggle_memory_pin_in_pool(
+    pool: &SqlitePool,
+    id: &str,
+    pinned: bool,
+) -> AppResult<MemoryEntry> {
+    let row = sqlx::query_as::<_, MemoryRow>(
+        "SELECT id, scope, workspace_id, category, content, source_conversation_id, enabled, pinned, created_at, updated_at
+         FROM memories WHERE id = ?1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("memory {id}")))?;
+
+    let mut mem = memory_from_row(row);
+    mem.pinned = pinned;
+    mem.updated_at = now_ms();
+
+    sqlx::query("UPDATE memories SET pinned = ?2, updated_at = ?3 WHERE id = ?1")
+        .bind(&mem.id)
+        .bind(if mem.pinned { 1_i64 } else { 0_i64 })
+        .bind(mem.updated_at)
+        .execute(pool)
+        .await?;
+
+    Ok(mem)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn list_memories(workspace_id: Option<String>) -> AppResult<Vec<MemoryEntry>> {
+    let pool = db::pool()?;
+    list_memories_in_pool(&pool, workspace_id).await
+}
+
+#[tauri::command]
+pub async fn save_memory(input: MemoryInput) -> AppResult<MemoryEntry> {
+    let pool = db::pool()?;
+    save_memory_in_pool(&pool, input).await
 }
 
 #[tauri::command]
 pub async fn update_memory(input: MemoryUpdateInput) -> AppResult<MemoryEntry> {
     let pool = db::pool()?;
     let row = sqlx::query_as::<_, MemoryRow>(
-        "SELECT id, scope, workspace_id, category, content, source_conversation_id, enabled, created_at, updated_at
+        "SELECT id, scope, workspace_id, category, content, source_conversation_id, enabled, pinned, created_at, updated_at
          FROM memories WHERE id = ?1",
     )
     .bind(&input.id)
@@ -1744,11 +1915,14 @@ pub async fn update_memory(input: MemoryUpdateInput) -> AppResult<MemoryEntry> {
     if let Some(enabled) = input.enabled {
         mem.enabled = enabled;
     }
+    if let Some(pinned) = input.pinned {
+        mem.pinned = pinned;
+    }
     mem.updated_at = now_ms();
 
     sqlx::query(
         "UPDATE memories
-         SET scope = ?2, workspace_id = ?3, category = ?4, content = ?5, enabled = ?6, updated_at = ?7
+         SET scope = ?2, workspace_id = ?3, category = ?4, content = ?5, enabled = ?6, pinned = ?7, updated_at = ?8
          WHERE id = ?1",
     )
     .bind(&mem.id)
@@ -1757,11 +1931,18 @@ pub async fn update_memory(input: MemoryUpdateInput) -> AppResult<MemoryEntry> {
     .bind(&mem.category)
     .bind(&mem.content)
     .bind(if mem.enabled { 1_i64 } else { 0_i64 })
+    .bind(if mem.pinned { 1_i64 } else { 0_i64 })
     .bind(mem.updated_at)
     .execute(&pool)
     .await?;
 
     Ok(mem)
+}
+
+#[tauri::command]
+pub async fn toggle_memory_pin(id: String, pinned: bool) -> AppResult<MemoryEntry> {
+    let pool = db::pool()?;
+    toggle_memory_pin_in_pool(&pool, &id, pinned).await
 }
 
 #[tauri::command]
@@ -1904,7 +2085,7 @@ fn automation_from_row(row: AutomationRow) -> AutomationTask {
     }
 }
 
-/// 解析 5 字段标准 Cron（如 `"0 9 * * 1-5"`）或 6/7 字段 Cron，计算下一次触发时间戳（ms）。
+/// 解析 5 字段标准 Cron（如 `"0 9 * * 1-5"`）或 6/7 字段 Cron，按本机时区（`chrono::Local`）计算下一次触发时间戳（ms）。
 pub(crate) fn compute_next_run_ms(cron_expr: &str, after_ms: i64) -> AppResult<i64> {
     let trimmed = cron_expr.trim();
     let fields: Vec<&str> = trimmed.split_whitespace().collect();
@@ -1920,9 +2101,11 @@ pub(crate) fn compute_next_run_ms(cron_expr: &str, after_ms: i64) -> AppResult<i
 
     let schedule = Schedule::from_str(&normalized)
         .map_err(|e| AppError::InvalidInput(format!("无效的 Cron 表达式 ({trimmed}): {e}")))?;
-    let base = DateTime::<Utc>::from_timestamp_millis(after_ms).unwrap_or_else(Utc::now);
+    let base_local = DateTime::<Utc>::from_timestamp_millis(after_ms)
+        .map(|dt| dt.with_timezone(&Local))
+        .unwrap_or_else(Local::now);
     let next = schedule
-        .after(&base)
+        .after(&base_local)
         .next()
         .ok_or_else(|| AppError::InvalidInput("Cron 表达式无后续触发时间".into()))?;
     Ok(next.timestamp_millis())
@@ -2280,6 +2463,25 @@ mod tests {
         assert!(!hits.is_empty());
         assert_eq!(hits[0].document_title, "architecture.md");
         assert!(hits[0].score > 0.2);
+
+        // Verify SQL-level kb_id filtering isolates knowledge bases cleanly
+        let kb_other = create_knowledge_base_in_pool(
+            &pool,
+            "其他知识库".to_string(),
+            "无关内容".to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+        let other_hits = search_knowledge_base_in_pool(
+            &pool,
+            std::slice::from_ref(&kb_other.id),
+            "Streamable HTTP",
+            Some(5),
+        )
+        .await
+        .unwrap();
+        assert!(other_hits.is_empty());
     }
 
     #[test]
@@ -2325,6 +2527,7 @@ mod tests {
         fs::write(dir.path().join("AGENTS.md"), "# Workspace Rules\nUse strict TS.").unwrap();
         fs::create_dir_all(dir.path().join(".claw")).unwrap();
         fs::write(dir.path().join(".claw/rules.md"), "Always run cargo test.").unwrap();
+        fs::write(dir.path().join(".cursorrules"), "Follow project style.").unwrap();
 
         let ws = create_workspace_in_pool(
             &pool,
@@ -2342,8 +2545,99 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ctx.workspace.name, "Claw Repo");
-        assert_eq!(ctx.rules_files.len(), 2);
+        assert_eq!(ctx.rules_files.len(), 3);
         assert_eq!(ctx.rules_files[0].name, "AGENTS.md");
         assert_eq!(ctx.rules_files[1].name, ".claw/rules.md");
+        assert_eq!(ctx.rules_files[2].name, ".cursorrules");
+        assert!(!ctx.git_status.is_repo);
+        assert!(ctx.git_status.branch.is_none());
+    }
+
+    #[test]
+    fn save_skill_deduplicates_frontmatter_and_delete_local_skill_removes_empty_dir() {
+        let dir = tempdir().unwrap();
+        let skills_root = dir.path().join(".claw").join("skills");
+
+        let saved = save_skill_to_root(
+            &skills_root,
+            "workspace",
+            "Code Review",
+            "Strict review rules",
+            "---\nname: Duplicate\ndescription: Old\n---\n\n# Real Body\nCheck everything.",
+        )
+        .unwrap();
+
+        let content = fs::read_to_string(&saved.path).unwrap();
+        assert_eq!(content.matches("\n---\n").count(), 1);
+        assert!(content.starts_with("---\nname: Code Review\n"));
+        assert!(content.contains("# Real Body"));
+        assert!(!content.contains("Duplicate"));
+
+        // Reject arbitrary non-skill path
+        let outside = dir.path().join("outside.md");
+        fs::write(&outside, "x").unwrap();
+        assert!(delete_local_skill_with_home(outside.to_str().unwrap(), Some(dir.path())).is_err());
+
+        // Delete managed workspace skill cleanly and prune empty dir
+        let skill_dir = Path::new(&saved.path).parent().unwrap().to_path_buf();
+        delete_local_skill_with_home(&saved.path, Some(dir.path())).unwrap();
+        assert!(!Path::new(&saved.path).exists());
+        assert!(!skill_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn memory_pin_persists_and_sorts_pinned_first() {
+        let pool = fresh_pool().await;
+        let m1 = save_memory_in_pool(
+            &pool,
+            MemoryInput {
+                scope: "global".to_string(),
+                workspace_id: None,
+                category: "fact".to_string(),
+                content: "First memory".to_string(),
+                source_conversation_id: None,
+                enabled: true,
+                pinned: false,
+            },
+        )
+        .await
+        .unwrap();
+        let m2 = save_memory_in_pool(
+            &pool,
+            MemoryInput {
+                scope: "global".to_string(),
+                workspace_id: None,
+                category: "fact".to_string(),
+                content: "Second memory".to_string(),
+                source_conversation_id: None,
+                enabled: true,
+                pinned: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!m1.pinned);
+        assert!(!m2.pinned);
+
+        let toggled = toggle_memory_pin_in_pool(&pool, &m1.id, true)
+            .await
+            .unwrap();
+        assert!(toggled.pinned);
+
+        let listed = list_memories_in_pool(&pool, None).await.unwrap();
+        assert_eq!(listed[0].id, m1.id);
+        assert!(listed[0].pinned);
+    }
+
+    #[test]
+    fn cron_parser_evaluates_in_local_timezone() {
+        use chrono::Timelike;
+        let now_local = Local::now();
+        let next_ms = compute_next_run_ms("0 9 * * *", now_local.timestamp_millis()).unwrap();
+        let next_local = DateTime::<Utc>::from_timestamp_millis(next_ms)
+            .unwrap()
+            .with_timezone(&Local);
+        assert_eq!(next_local.hour(), 9);
+        assert_eq!(next_local.minute(), 0);
     }
 }

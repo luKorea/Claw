@@ -5,6 +5,7 @@ import {
   CheckIcon,
   ChevronDownIcon,
   CopyIcon,
+  RotateCcwIcon,
   SearchIcon,
   SquareIcon,
   XIcon,
@@ -176,6 +177,7 @@ export interface ArenaColumnProps {
   onChangeModel: (columnId: string, optionId: string) => void;
   onRemove: (columnId: string) => void;
   onCancel: (columnId: string) => void;
+  onRetry?: (columnId: string) => void;
   onPromote: (columnId: string) => void;
 }
 
@@ -197,6 +199,7 @@ export function ArenaColumn({
   onChangeModel,
   onRemove,
   onCancel,
+  onRetry,
   onPromote,
 }: ArenaColumnProps) {
   const [liveElapsedMs, setLiveElapsedMs] = useState<number>(0);
@@ -235,7 +238,7 @@ export function ArenaColumn({
   const canPromote =
     column.status !== 'streaming' &&
     column.status !== 'idle' &&
-    (column.text.trim().length > 0 || column.thinking.trim().length > 0);
+    column.text.trim().length > 0;
 
   const handleCopy = async () => {
     if (!column.text) return;
@@ -465,7 +468,8 @@ export function ArenaColumn({
           <ThinkingBlock
             text={column.thinking}
             streaming={column.status === 'streaming'}
-            defaultOpen={column.status === 'streaming' && !column.text}
+            hasAnswer={Boolean(column.text)}
+            compact
           />
         )}
 
@@ -479,9 +483,28 @@ export function ArenaColumn({
         )}
 
         {column.status === 'error' && (
-          <div className="claw-panel-enter mt-2 flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-2.5 text-xs text-destructive">
-            <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0" />
-            <span className="break-words">{column.error || '请求执行失败'}</span>
+          <div className="claw-panel-enter mt-2 flex flex-col gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-2.5 text-xs text-destructive">
+            <div className="flex items-start gap-2">
+              <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0" />
+              <span className="min-w-0 flex-1 break-words">
+                {column.error || '请求执行失败'}
+              </span>
+            </div>
+            {onRetry && (
+              <div className="flex justify-end">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  aria-label={`单列重试 ${modelLabel}`}
+                  className="claw-press h-7 gap-1 border-destructive/30 bg-background/85 px-2.5 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+                  onClick={() => onRetry(column.id)}
+                >
+                  <RotateCcwIcon className="size-3" />
+                  <span>单列重试</span>
+                </Button>
+              </div>
+            )}
           </div>
         )}
 
@@ -496,7 +519,7 @@ export function ArenaColumn({
       {canPromote && (
         <div className="claw-panel-enter flex shrink-0 items-center justify-between gap-2 border-t border-border/50 bg-surface-subtle/25 px-2.5 py-1.5 transition-colors duration-200 @[320px]:px-3.5">
           {isWinner ? (
-            <span className="claw-panel-enter inline-flex min-w-0 items-center gap-1 truncate text-[11px] font-medium text-accent-foreground">
+            <span className="claw-panel-enter inline-flex min-w-0 flex-1 items-center gap-1 truncate text-[11px] font-medium text-accent-foreground">
               <CheckIcon className="size-3.5 shrink-0 text-primary" />
               <span className="truncate">已采纳至主对话</span>
             </span>
@@ -512,6 +535,7 @@ export function ArenaColumn({
             variant={isWinner ? 'outline' : 'ghost'}
             disabled={promoting}
             aria-label="选定此回复，转入主对话"
+            title="选定此回复，转入主对话"
             onClick={() => onPromote(column.id)}
             className={cn(
               'claw-press h-7 shrink-0 gap-1 rounded-lg px-2 text-xs font-medium whitespace-nowrap transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] @[320px]:px-2.5',
@@ -523,9 +547,23 @@ export function ArenaColumn({
             {promoting ? (
               <Spinner size="sm" />
             ) : (
-              <ArrowUpRightIcon className="size-3.5" />
+              <ArrowUpRightIcon className="size-3.5 shrink-0" />
             )}
-            <span>选定此回复，转入主对话</span>
+            {totalColumns >= 3 ? (
+              <>
+                <span className="hidden @[400px]:inline">选定此回复，转入主对话</span>
+                <span className="@[400px]:hidden">
+                  {isWinner ? '已采纳' : '采纳转入'}
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="hidden @[340px]:inline">选定此回复，转入主对话</span>
+                <span className="@[340px]:hidden">
+                  {isWinner ? '已采纳' : '采纳转入'}
+                </span>
+              </>
+            )}
           </Button>
         </div>
       )}

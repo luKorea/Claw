@@ -199,31 +199,89 @@ const MESSAGE_SELECT: &str =
             model, usage, attachments, created_at
      FROM messages";
 
-async fn index_message_fts(
-    pool: &SqlitePool,
-    message_id: &str,
-    conversation_id: &str,
-    role: &str,
-    content: &str,
-    thinking: Option<&str>,
-) -> AppResult<()> {
-    let plain = extract_message_plain_text(content, thinking);
+pub async fn save_message_in_pool(pool: &SqlitePool, input: NewMessage) -> AppResult<Message> {
+    let now = Utc::now().timestamp_millis();
+    let plain = extract_message_plain_text(&input.content, input.thinking.as_deref());
     let indexed = normalize_for_fts(&plain);
-    let _ = sqlx::query("DELETE FROM messages_fts WHERE message_id = ?1")
-        .bind(message_id)
-        .execute(pool)
-        .await;
-    let _ = sqlx::query(
+
+    let mut tx = pool.begin().await?;
+
+    // 原子 UPSERT：避免前端先 delete 再 insert 的竞态丢消息，且更新 tool_results/content 时保留原 created_at
+    sqlx::query(
+        "INSERT INTO messages
+         (id, conversation_id, parent_id, role, content, thinking, tool_calls, tool_results, model, usage, attachments, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT(id) DO UPDATE SET
+          parent_id = excluded.parent_id,
+          role = excluded.role,
+          content = excluded.content,
+          thinking = excluded.thinking,
+          tool_calls = excluded.tool_calls,
+          tool_results = excluded.tool_results,
+          model = excluded.model,
+          usage = excluded.usage,
+          attachments = excluded.attachments",
+    )
+    .bind(&input.id)
+    .bind(&input.conversation_id)
+    .bind(&input.parent_id)
+    .bind(&input.role)
+    .bind(&input.content)
+    .bind(&input.thinking)
+    .bind(&input.tool_calls)
+    .bind(&input.tool_results)
+    .bind(&input.model)
+    .bind(&input.usage)
+    .bind(&input.attachments)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    let stored_created_at: i64 =
+        sqlx::query_scalar("SELECT created_at FROM messages WHERE id = ?1")
+            .bind(&input.id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    // touch 会话 updated_at
+    sqlx::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
+        .bind(now)
+        .bind(&input.conversation_id)
+        .execute(&mut *tx)
+        .await?;
+
+    // 同一事务内原子更新 FTS5 索引
+    sqlx::query("DELETE FROM messages_fts WHERE message_id = ?1")
+        .bind(&input.id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
         "INSERT INTO messages_fts (message_id, conversation_id, role, body)
          VALUES (?1, ?2, ?3, ?4)",
     )
-    .bind(message_id)
-    .bind(conversation_id)
-    .bind(role)
+    .bind(&input.id)
+    .bind(&input.conversation_id)
+    .bind(&input.role)
     .bind(indexed)
-    .execute(pool)
-    .await;
-    Ok(())
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(Message {
+        id: input.id,
+        conversation_id: input.conversation_id,
+        parent_id: input.parent_id,
+        role: input.role,
+        content: input.content,
+        thinking: input.thinking,
+        tool_calls: input.tool_calls,
+        tool_results: input.tool_results,
+        model: input.model,
+        usage: input.usage,
+        attachments: input.attachments,
+        created_at: stored_created_at,
+    })
 }
 
 /// 将用户查询转换为安全的 FTS5 MATCH 表达式。
@@ -300,62 +358,6 @@ fn read_u64_any(obj: &Value, keys: &[&str]) -> i64 {
         }
     }
     0
-}
-
-pub async fn save_message_in_pool(pool: &SqlitePool, input: NewMessage) -> AppResult<Message> {
-    let now = Utc::now().timestamp_millis();
-
-    sqlx::query(
-        "INSERT INTO messages
-         (id, conversation_id, parent_id, role, content, thinking, tool_calls, tool_results, model, usage, attachments, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-    )
-    .bind(&input.id)
-    .bind(&input.conversation_id)
-    .bind(&input.parent_id)
-    .bind(&input.role)
-    .bind(&input.content)
-    .bind(&input.thinking)
-    .bind(&input.tool_calls)
-    .bind(&input.tool_results)
-    .bind(&input.model)
-    .bind(&input.usage)
-    .bind(&input.attachments)
-    .bind(now)
-    .execute(pool)
-    .await?;
-
-    // touch 会话 updated_at
-    sqlx::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
-        .bind(now)
-        .bind(&input.conversation_id)
-        .execute(pool)
-        .await?;
-
-    index_message_fts(
-        pool,
-        &input.id,
-        &input.conversation_id,
-        &input.role,
-        &input.content,
-        input.thinking.as_deref(),
-    )
-    .await?;
-
-    Ok(Message {
-        id: input.id,
-        conversation_id: input.conversation_id,
-        parent_id: input.parent_id,
-        role: input.role,
-        content: input.content,
-        thinking: input.thinking,
-        tool_calls: input.tool_calls,
-        tool_results: input.tool_results,
-        model: input.model,
-        usage: input.usage,
-        attachments: input.attachments,
-        created_at: now,
-    })
 }
 
 pub async fn search_messages_in_pool(
@@ -451,21 +453,37 @@ pub async fn get_usage_analytics_in_pool(
     pool: &SqlitePool,
     days: Option<i64>,
 ) -> AppResult<UsageAnalytics> {
-    let window_days = days.unwrap_or(30).clamp(1, 365);
-    let cutoff_ms = (Utc::now() - Duration::days(window_days)).timestamp_millis();
-
-    let rows = sqlx::query_as::<_, (Option<String>, String, i64)>(
-        "SELECT COALESCE(m.model, c.model) AS model, m.usage, m.created_at
-         FROM messages m
-         LEFT JOIN conversations c ON c.id = m.conversation_id
-         WHERE m.role = 'assistant'
-           AND m.usage IS NOT NULL
-           AND m.created_at >= ?1
-         ORDER BY m.created_at ASC",
-    )
-    .bind(cutoff_ms)
-    .fetch_all(pool)
-    .await?;
+    let rows = match days {
+        Some(raw_days) => {
+            let window_days = raw_days.clamp(1, 3650);
+            let cutoff_ms = (Utc::now() - Duration::days(window_days)).timestamp_millis();
+            sqlx::query_as::<_, (Option<String>, String, i64)>(
+                "SELECT COALESCE(m.model, c.model) AS model, m.usage, m.created_at
+                 FROM messages m
+                 LEFT JOIN conversations c ON c.id = m.conversation_id
+                 WHERE m.role = 'assistant'
+                   AND m.usage IS NOT NULL
+                   AND m.created_at >= ?1
+                 ORDER BY m.created_at ASC",
+            )
+            .bind(cutoff_ms)
+            .fetch_all(pool)
+            .await?
+        }
+        None => {
+            // days == None 查询全量历史用量，不截断 30 天
+            sqlx::query_as::<_, (Option<String>, String, i64)>(
+                "SELECT COALESCE(m.model, c.model) AS model, m.usage, m.created_at
+                 FROM messages m
+                 LEFT JOIN conversations c ON c.id = m.conversation_id
+                 WHERE m.role = 'assistant'
+                   AND m.usage IS NOT NULL
+                 ORDER BY m.created_at ASC",
+            )
+            .fetch_all(pool)
+            .await?
+        }
+    };
 
     let mut total_input_tokens: i64 = 0;
     let mut total_output_tokens: i64 = 0;
@@ -942,5 +960,84 @@ mod tests {
         assert_eq!(analytics.by_model[1].model, "claude-sonnet-4-6");
         assert_eq!(analytics.by_model[1].cache_read_tokens, 300);
         assert_eq!(analytics.by_model[1].requests, 2);
+    }
+
+    #[tokio::test]
+    async fn save_message_is_atomic_upsert_and_usage_analytics_none_queries_all_history() {
+        let (pool, _dir) = fresh_pool().await;
+        insert_conversation(&pool, "c1").await;
+
+        let first = save_message_in_pool(
+            &pool,
+            NewMessage {
+                id: "m_upsert".to_string(),
+                conversation_id: "c1".to_string(),
+                parent_id: None,
+                role: "assistant".to_string(),
+                content: r#"[{"type":"text","text":"初始草稿"}]"#.to_string(),
+                thinking: None,
+                tool_calls: Some(r#"[{"id":"tu_1","name":"read_file"}]"#.to_string()),
+                tool_results: None,
+                model: Some("claude-sonnet-4-6".to_string()),
+                usage: None,
+                attachments: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Update same message ID with tool_results and updated text
+        let updated = save_message_in_pool(
+            &pool,
+            NewMessage {
+                id: "m_upsert".to_string(),
+                conversation_id: "c1".to_string(),
+                parent_id: None,
+                role: "assistant".to_string(),
+                content: r#"[{"type":"text","text":"工具执行已完成"}]"#.to_string(),
+                thinking: None,
+                tool_calls: Some(r#"[{"id":"tu_1","name":"read_file"}]"#.to_string()),
+                tool_results: Some(r#"[{"tool_use_id":"tu_1","content":"ok"}]"#.to_string()),
+                model: Some("claude-sonnet-4-6".to_string()),
+                usage: Some(r#"{"input_tokens":100,"output_tokens":50}"#.to_string()),
+                attachments: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(updated.created_at, first.created_at);
+        let stored: (Option<String>,) =
+            sqlx::query_as("SELECT tool_results FROM messages WHERE id = 'm_upsert'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(stored.0.as_deref().unwrap().contains("tu_1"));
+
+        // FTS5 should match updated text without duplicate rows
+        let hits = search_messages_in_pool(&pool, "工具执行已完成", Some(10))
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_id, "m_upsert");
+
+        // Insert a 120-day-old usage message to prove days == None does not truncate at 30 days
+        let old_ts = (Utc::now() - Duration::days(120)).timestamp_millis();
+        sqlx::query(
+            "INSERT INTO messages (id, conversation_id, role, content, model, usage, created_at)
+             VALUES ('m_old_usage', 'c1', 'assistant', '[]', 'gpt-5', '{\"input_tokens\":900,\"output_tokens\":100}', ?1)",
+        )
+        .bind(old_ts)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let last_30 = get_usage_analytics_in_pool(&pool, Some(30)).await.unwrap();
+        assert_eq!(last_30.total_input_tokens, 100);
+
+        let all_time = get_usage_analytics_in_pool(&pool, None).await.unwrap();
+        assert_eq!(all_time.total_input_tokens, 1000);
+        assert_eq!(all_time.total_output_tokens, 150);
+        assert_eq!(all_time.total_requests, 2);
     }
 }

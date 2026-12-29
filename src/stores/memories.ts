@@ -4,9 +4,18 @@ import {
   deleteMemory as deleteMemoryApi,
   listMemories,
   saveMemory as saveMemoryApi,
+  toggleMemoryPin as toggleMemoryPinApi,
   updateMemory as updateMemoryApi,
 } from '@/lib/workstation';
 import type { MemoryEntry, MemoryInput, MemoryUpdateInput } from '@/types/workstation';
+
+function sortMemoriesPinnedFirst(list: readonly MemoryEntry[]): MemoryEntry[] {
+  return [...list].sort((a, b) => {
+    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinDiff !== 0) return pinDiff;
+    return b.updatedAt - a.updatedAt;
+  });
+}
 
 export interface MemoriesState {
   memories: MemoryEntry[];
@@ -19,6 +28,7 @@ export interface MemoriesState {
   upsertLocal: (entry: MemoryEntry) => void;
   updateMemory: (input: MemoryUpdateInput) => Promise<MemoryEntry>;
   toggleMemory: (id: string) => Promise<void>;
+  togglePin: (id: string, pinned: boolean) => Promise<void>;
   deleteMemory: (id: string) => Promise<void>;
 }
 
@@ -32,7 +42,7 @@ export const useMemoriesStore = create<MemoriesState>((set, get) => ({
     if (!options?.force && get().hydrated && workspaceId === undefined) return;
     set({ loading: true, error: null });
     try {
-      const memories = await listMemories(workspaceId);
+      const memories = sortMemoriesPinnedFirst(await listMemories(workspaceId));
       set({ memories, hydrated: true, loading: false, error: null });
     } catch (err) {
       set({
@@ -45,7 +55,10 @@ export const useMemoriesStore = create<MemoriesState>((set, get) => ({
   saveMemory: async (input) => {
     const entry = await saveMemoryApi(input);
     set((s) => ({
-      memories: [entry, ...s.memories.filter((m) => m.id !== entry.id)],
+      memories: sortMemoriesPinnedFirst([
+        entry,
+        ...s.memories.filter((m) => m.id !== entry.id),
+      ]),
       hydrated: true,
       error: null,
     }));
@@ -54,13 +67,18 @@ export const useMemoriesStore = create<MemoriesState>((set, get) => ({
 
   upsertLocal: (entry) =>
     set((s) => ({
-      memories: [entry, ...s.memories.filter((m) => m.id !== entry.id)],
+      memories: sortMemoriesPinnedFirst([
+        entry,
+        ...s.memories.filter((m) => m.id !== entry.id),
+      ]),
     })),
 
   updateMemory: async (input) => {
     const updated = await updateMemoryApi(input);
     set((s) => ({
-      memories: s.memories.map((m) => (m.id === updated.id ? updated : m)),
+      memories: sortMemoriesPinnedFirst(
+        s.memories.map((m) => (m.id === updated.id ? updated : m)),
+      ),
       error: null,
     }));
     return updated;
@@ -72,6 +90,16 @@ export const useMemoriesStore = create<MemoriesState>((set, get) => ({
     await get().updateMemory({ id, enabled: !current.enabled });
   },
 
+  togglePin: async (id, pinned) => {
+    const updated = await toggleMemoryPinApi(id, pinned);
+    set((s) => ({
+      memories: sortMemoriesPinnedFirst(
+        s.memories.map((m) => (m.id === updated.id ? updated : m)),
+      ),
+      error: null,
+    }));
+  },
+
   deleteMemory: async (id) => {
     await deleteMemoryApi(id);
     set((s) => ({
@@ -81,15 +109,17 @@ export const useMemoriesStore = create<MemoriesState>((set, get) => ({
   },
 }));
 
-/** 获取适用于当前工作区的已启用记忆列表（全局 + 匹配工作区）。 */
+/** 获取适用于当前工作区的已启用记忆列表（全局 + 匹配工作区，置顶记忆优先排序）。 */
 export function getActiveMemories(workspaceId?: string | null): MemoryEntry[] {
-  return useMemoriesStore
-    .getState()
-    .memories.filter(
-      (m) =>
-        m.enabled &&
-        (m.scope === 'global' || (workspaceId && m.workspaceId === workspaceId)),
-    );
+  return sortMemoriesPinnedFirst(
+    useMemoriesStore
+      .getState()
+      .memories.filter(
+        (m) =>
+          m.enabled &&
+          (m.scope === 'global' || (workspaceId && m.workspaceId === workspaceId)),
+      ),
+  );
 }
 
 export function resetMemoriesStoreForTest(): void {

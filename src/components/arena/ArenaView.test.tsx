@@ -1,10 +1,11 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ArenaView } from '@/components/arena/ArenaView';
 import { useAvailableModels } from '@/hooks/useAvailableModels';
 import { resetArenaStoreForTest, useArenaStore } from '@/stores/arena';
 import { resetCustomProvidersStoreForTest } from '@/stores/customProviders';
+import { useSettingsStore } from '@/stores/settings';
 import { resetWorkstationStoreForTest, useWorkstationStore } from '@/stores/workstation';
 
 vi.mock('@/hooks/useAvailableModels', () => ({
@@ -19,6 +20,7 @@ describe('ArenaView', () => {
     resetArenaStoreForTest();
     resetWorkstationStoreForTest();
     resetCustomProvidersStoreForTest();
+    useSettingsStore.setState({ sendShortcut: 'enter' });
 
     mockedUseAvailableModels.mockReturnValue({
       grouped: {
@@ -32,9 +34,9 @@ describe('ArenaView', () => {
             groupLabel: 'Anthropic',
           },
           {
-            id: 'claude-opus-4-8',
+            id: 'claude-opus-4-6',
             provider: 'anthropic',
-            label: 'Claude Opus 4.8',
+            label: 'Claude Opus 4.6',
             family: 'opus',
             supportsThinking: true,
             groupLabel: 'Anthropic',
@@ -71,9 +73,9 @@ describe('ArenaView', () => {
           groupLabel: 'Anthropic',
         },
         {
-          id: 'claude-opus-4-8',
+          id: 'claude-opus-4-6',
           provider: 'anthropic',
-          label: 'Claude Opus 4.8',
+          label: 'Claude Opus 4.6',
           family: 'opus',
           supportsThinking: true,
           groupLabel: 'Anthropic',
@@ -160,11 +162,11 @@ describe('ArenaView', () => {
     fireEvent.click(col1Picker);
     const searchInput = await screen.findByLabelText('搜索模型');
     fireEvent.change(searchInput, { target: { value: 'Opus' } });
-    fireEvent.click(screen.getByRole('button', { name: /Claude Opus 4\.8/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Claude Opus 4\.6/i }));
 
     await waitFor(() => {
       expect(screen.getByRole('button', { name: '选择第 1 列模型' })).toHaveTextContent(
-        'Claude Opus 4.8',
+        'Claude Opus 4.6',
       );
     });
 
@@ -258,7 +260,8 @@ describe('ArenaView', () => {
     expect(screen.getAllByText('360 tok').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('最快')).toBeInTheDocument();
     expect(screen.getByText('更省')).toBeInTheDocument();
-    expect(screen.getByText('思考过程')).toBeInTheDocument();
+    expect(screen.getByTestId('thinking-summary-label')).toHaveTextContent(/已深度思考/);
+    expect(screen.getByTestId('thinking-block')).toHaveAttribute('data-state', 'closed');
 
     const promoteButtons = screen.getAllByRole('button', {
       name: /选定此回复，转入主对话/i,
@@ -273,21 +276,25 @@ describe('ArenaView', () => {
     });
   });
 
-  it('流式运行中展示全部停止与单列停止按钮，并正确展示错误态', () => {
+  it('流式运行中展示全部停止与单列停止按钮，错误态支持单列重试并遵循全局 sendShortcut 设置', async () => {
     const cancelAllSpy = vi.fn();
     const cancelColumnSpy = vi.fn();
+    const retryColumnSpy = vi.fn(async () => {});
+    const runAllSpy = vi.fn(async () => {});
     useArenaStore.setState({
       prompt: '并发测试',
       running: true,
       cancelAll: cancelAllSpy,
       cancelColumn: cancelColumnSpy,
+      retryColumn: retryColumnSpy,
+      runAll: runAllSpy,
       columns: [
         {
           id: 'col_stream',
           model: 'claude-sonnet-4-6',
           status: 'streaming',
-          text: '正在输出中…',
-          thinking: '',
+          text: '',
+          thinking: '正在推演架构细节',
           usage: null,
           durationMs: null,
           estimatedCostUsd: null,
@@ -309,12 +316,32 @@ describe('ArenaView', () => {
 
     render(<ArenaView />);
 
+    // 流式思考期（无正文）自动展开 ThinkingBlock
+    expect(screen.getByTestId('thinking-block')).toHaveAttribute('data-state', 'open');
     expect(screen.getByText('API Key 未配置')).toBeInTheDocument();
+
+    // 单列报错提供「单列重试」按钮并调用 retryColumn
+    fireEvent.click(screen.getByRole('button', { name: '单列重试 GPT-5' }));
+    expect(retryColumnSpy).toHaveBeenCalledWith('col_err');
 
     fireEvent.click(screen.getByRole('button', { name: '停止 Claude Sonnet 4.6' }));
     expect(cancelColumnSpy).toHaveBeenCalledWith('col_stream');
 
     fireEvent.click(screen.getByRole('button', { name: /全部停止/i }));
     expect(cancelAllSpy).toHaveBeenCalledTimes(1);
+
+    // 切换全局 sendShortcut 为 mod+enter 时：单按 Enter 不发送，⌘+Enter 才发送
+    act(() => {
+      useSettingsStore.setState({ sendShortcut: 'mod+enter' });
+      useArenaStore.setState({ running: false, prompt: '快捷键测试' });
+    });
+    const textarea = screen.getByLabelText('Arena 共享提示词');
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    expect(runAllSpy).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(textarea, { key: 'Enter', metaKey: true });
+    await waitFor(() => {
+      expect(runAllSpy).toHaveBeenCalledWith('快捷键测试', { thinkingBudget: null });
+    });
   });
 });

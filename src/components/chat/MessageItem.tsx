@@ -28,9 +28,10 @@ import {
 } from 'lucide-react';
 
 import { useChat } from '@/hooks/useChat';
+import { formatCompactTokens } from '@/lib/compaction';
 import { formatModelDisplayLabel } from '@/lib/model-routing';
 import { calculateMessageUsageCostUsd, formatUsd } from '@/lib/pricing';
-import { formatCompactTokens } from '@/lib/compaction';
+import { splitInlineThinkTags } from '@/lib/think-tag-parser';
 import { cn } from '@/lib/utils';
 import { useArtifactsStore } from '@/stores/artifacts';
 import { getSiblingInfo, useChatStore } from '@/stores/chat';
@@ -43,6 +44,14 @@ import { ThinkingBlock } from './ThinkingBlock';
 
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Spinner } from '@/components/ui/spinner';
 import { Textarea } from '@/components/ui/textarea';
 
 interface Props {
@@ -115,7 +124,8 @@ function getArtifactIcon(kind: ArtifactKind) {
  * 单条消息渲染组件 (Claw 2.0 统一静谧画布编辑流)
  *
  * - 用户消息：右对齐柔和胶囊气泡，去除多余头像/昵称噪点。
- * - 助手消息：直接铺陈在统一 `bg-background` 画布上，克制小巧图标 + 静默模型标头 + 悬停操作与右对齐等宽用量统计。
+ * - 助手消息：直接铺陈在统一 `bg-background` 画布上，兼容原生 thinking block 与正文内联 `<think>`，
+ *   窄屏 `<520px` 自动取消左缩进释放正文/表格/代码阅读宽度。
  */
 export const MessageItem = memo(function MessageItem({ message }: Props) {
   const isUser = message.role === 'user';
@@ -174,20 +184,37 @@ export const MessageItem = memo(function MessageItem({ message }: Props) {
   }, [message]);
 
   const rawFullText = textBlocks.map((b) => b.text).join('');
-  const { contextTags, displayText } = useMemo(
-    () =>
-      isUser
-        ? extractDisplayUserContent(rawFullText)
-        : { contextTags: [], displayText: rawFullText },
-    [isUser, rawFullText],
-  );
-  const fullThinking = thinkingBlocks.map((b) => b.thinking).join('');
+  const nativeThinking = thinkingBlocks.map((b) => b.thinking).join('');
+
+  const { contextTags, displayText, fullThinking } = useMemo(() => {
+    if (isUser) {
+      const parsed = extractDisplayUserContent(rawFullText);
+      return {
+        contextTags: parsed.contextTags,
+        displayText: parsed.displayText,
+        fullThinking: '',
+      };
+    }
+
+    // 兜底拆分内联 <think>...</think> 标签（兼容 Ollama / 中转站将思考混入正文的情况）
+    const inlineSplit = splitInlineThinkTags(rawFullText);
+    const mergedThinking = [nativeThinking.trim(), inlineSplit.thinking.trim()]
+      .filter(Boolean)
+      .join('\n\n');
+
+    return {
+      contextTags: [] as ParsedUserContextTag[],
+      displayText: inlineSplit.text,
+      fullThinking: mergedThinking,
+    };
+  }, [isUser, nativeThinking, rawFullText]);
+
+  const hasAnswer = Boolean(displayText.trim()) || toolUseBlocks.length > 0;
   const thinkingOnly =
     !isUser &&
     !message.streaming &&
     Boolean(fullThinking) &&
-    !displayText &&
-    toolUseBlocks.length === 0;
+    !hasAnswer;
 
   const nonImageAttachments = useMemo(
     () => (message.attachments ?? []).filter((a) => a.kind !== 'image'),
@@ -238,19 +265,37 @@ export const MessageItem = memo(function MessageItem({ message }: Props) {
     openRightCanvas('artifacts');
   };
 
-  const imageLightbox = lightboxImage && (
-    <div
-      role="dialog"
-      aria-label="图片放大预览"
-      className="claw-panel-enter fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6 backdrop-blur-xs"
-      onClick={() => setLightboxImage(null)}
+  const imageLightbox = (
+    <Dialog
+      open={Boolean(lightboxImage)}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) setLightboxImage(null);
+      }}
     >
-      <img
-        src={lightboxImage.src}
-        alt={lightboxImage.name ?? '预览'}
-        className="claw-media-swap max-h-[85vh] max-w-[90vw] rounded-xl border border-white/15 object-contain shadow-2xl"
-      />
-    </div>
+      <DialogContent
+        aria-label="图片放大预览"
+        className="max-h-[92vh] w-auto max-w-[92vw] gap-2 border-white/15 bg-zinc-950/95 p-3 text-white shadow-2xl sm:max-w-[92vw]"
+      >
+        <DialogHeader className="sr-only">
+          <DialogTitle>{lightboxImage?.name ?? '图片放大预览'}</DialogTitle>
+          <DialogDescription>按 Esc 或点击关闭按钮退出图片预览。</DialogDescription>
+        </DialogHeader>
+        {lightboxImage && (
+          <div className="flex flex-col items-center gap-2">
+            <img
+              src={lightboxImage.src}
+              alt={lightboxImage.name ?? '预览'}
+              className="claw-media-swap max-h-[80vh] max-w-[86vw] rounded-lg object-contain"
+            />
+            {lightboxImage.name && (
+              <p className="max-w-[80vw] truncate text-xs text-zinc-300">
+                {lightboxImage.name}
+              </p>
+            )}
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
   );
 
   if (isUser) {
@@ -282,7 +327,7 @@ export const MessageItem = memo(function MessageItem({ message }: Props) {
                   onClick={() =>
                     setLightboxImage({ src: img.data_url, name: img.name })
                   }
-                  className="group/img relative overflow-hidden rounded-lg border bg-background transition-opacity hover:opacity-95"
+                  className="group/img relative cursor-pointer overflow-hidden rounded-lg border bg-background transition-opacity hover:opacity-95"
                   title={img.name ? `预览图片：${img.name}` : '点击放大预览'}
                 >
                   <img
@@ -457,8 +502,8 @@ export const MessageItem = memo(function MessageItem({ message }: Props) {
         )}
       </div>
 
-      {/* 全宽编辑流内容区 */}
-      <div className="min-w-0 space-y-3 pl-7.5">
+      {/* 全宽编辑流内容区（<520px 窄屏去掉 pl-7.5 左缩进释放阅读宽度） */}
+      <div className="min-w-0 space-y-3 pl-0 @[520px]:pl-7.5">
         {imageBlocks.length > 0 && (
           <div className="flex flex-wrap gap-2">
             {imageBlocks.map((img, idx) => (
@@ -468,7 +513,7 @@ export const MessageItem = memo(function MessageItem({ message }: Props) {
                 onClick={() =>
                   setLightboxImage({ src: img.data_url, name: img.name })
                 }
-                className="group/img relative overflow-hidden rounded-lg border bg-surface-subtle transition-opacity hover:opacity-95"
+                className="group/img relative cursor-pointer overflow-hidden rounded-lg border bg-surface-subtle transition-opacity hover:opacity-95"
                 title={img.name ? `预览图片：${img.name}` : '点击放大预览'}
               >
                 <img
@@ -485,6 +530,7 @@ export const MessageItem = memo(function MessageItem({ message }: Props) {
           <ThinkingBlock
             text={fullThinking}
             streaming={message.streaming}
+            hasAnswer={hasAnswer}
             defaultOpen={thinkingOnly}
           />
         )}
@@ -556,7 +602,7 @@ export const MessageItem = memo(function MessageItem({ message }: Props) {
           </div>
         )}
 
-        {/* 静默底栏：分支切换 + 悬停操作 + 右对齐等宽 Token/成本 */}
+        {/* 静默底栏：分支切换 + 操作栏 + 右对齐等宽 Token/成本 */}
         {!message.streaming && (
           <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px] text-muted-foreground">
             {siblingInfo.total > 1 && (
@@ -594,7 +640,7 @@ export const MessageItem = memo(function MessageItem({ message }: Props) {
               </div>
             )}
 
-            <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/message:opacity-100 focus-within:opacity-100">
+            <div className="flex items-center gap-0.5 opacity-60 transition-opacity group-hover/message:opacity-100 focus-within:opacity-100">
               <button
                 type="button"
                 aria-label="复制 Markdown"
@@ -675,6 +721,51 @@ function summarizeDiffLines(diff: string): { added: number; removed: number } {
   return { added, removed };
 }
 
+function InlineCopyMicroButton({
+  text,
+  label,
+}: {
+  text: string;
+  label: string;
+}) {
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!copied) return;
+    const t = setTimeout(() => setCopied(false), 1400);
+    return () => clearTimeout(t);
+  }, [copied]);
+
+  return (
+    <button
+      type="button"
+      aria-label={copied ? `已${label}` : label}
+      title={label}
+      onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(text);
+          setCopied(true);
+        } catch {
+          // ignore
+        }
+      }}
+      className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+    >
+      {copied ? (
+        <>
+          <CheckIcon className="size-3 text-emerald-500" />
+          <span>已复制</span>
+        </>
+      ) : (
+        <>
+          <CopyIcon className="size-3" />
+          <span>复制</span>
+        </>
+      )}
+    </button>
+  );
+}
+
 function ToolUseCard({
   name,
   input,
@@ -698,6 +789,7 @@ function ToolUseCard({
     () => (result ? parseJsonSafe(result.content) : null),
     [result],
   );
+  const serializedInput = useMemo(() => JSON.stringify(input, null, 2), [input]);
 
   const isShell = name === 'run_shell';
   const isEdit = name === 'edit_file' || name === 'write_file';
@@ -739,6 +831,21 @@ function ToolUseCard({
       ? parsedResult.exitCode
       : null;
 
+  const shellCopyText = useMemo(() => {
+    if (!isShell || !parsedResult) return '';
+    const parts: string[] = [];
+    if (typeof inputRecord.command === 'string' && inputRecord.command) {
+      parts.push(`$ ${inputRecord.command}`);
+    }
+    if (typeof parsedResult.stdout === 'string' && parsedResult.stdout) {
+      parts.push(parsedResult.stdout);
+    }
+    if (typeof parsedResult.stderr === 'string' && parsedResult.stderr) {
+      parts.push(parsedResult.stderr);
+    }
+    return parts.join('\n');
+  }, [inputRecord.command, isShell, parsedResult]);
+
   const ToolIcon = getToolIcon(name, Boolean(toolIdentity.ownerLabel));
 
   return (
@@ -753,8 +860,9 @@ function ToolUseCard({
       <div className="flex items-center gap-1 pr-1.5">
         <button
           type="button"
+          aria-expanded={open}
           onClick={() => setOpen((v) => !v)}
-          className="flex min-w-0 flex-1 items-center gap-1.5 px-2.5 py-2 text-left transition-colors duration-150 hover:bg-muted/50"
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 px-2.5 py-2 text-left transition-colors duration-150 hover:bg-muted/50"
         >
           <ChevronRightIcon
             className={cn(
@@ -810,7 +918,8 @@ function ToolUseCard({
             <XCircleIcon className="ml-auto size-3.5 shrink-0 text-destructive" />
           )}
           {!result && (
-            <span className="ml-auto shrink-0 text-[10px] text-muted-foreground">
+            <span className="ml-auto inline-flex shrink-0 items-center gap-1 text-[10px] text-muted-foreground">
+              <Spinner size="sm" className="size-3" />
               执行中…
             </span>
           )}
@@ -845,55 +954,71 @@ function ToolUseCard({
         )}
       </div>
 
-      {open && (
-        <div className="claw-panel-enter border-t bg-background/70 px-3 py-2 text-xs">
-          {isShell && parsedResult ? (
-            <div className="space-y-1.5">
-              <div className="max-w-full overflow-hidden rounded-md border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-100">
-                <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-emerald-400">
-                  $ {String(inputRecord.command ?? '')}
+      <div
+        className="claw-accordion"
+        data-open={open ? 'true' : 'false'}
+        aria-hidden={!open || undefined}
+      >
+        <div className="claw-accordion-inner">
+          <div className="border-t bg-background/70 px-3 py-2 text-xs">
+            {isShell && parsedResult ? (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                  <span>终端输出</span>
+                  {shellCopyText && (
+                    <InlineCopyMicroButton text={shellCopyText} label="复制终端输出" />
+                  )}
                 </div>
-                {typeof parsedResult.stdout === 'string' && parsedResult.stdout && (
-                  <pre className="mt-1 max-h-60 overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-zinc-200">
-                    {truncateForDisplay(parsedResult.stdout, 3000)}
-                  </pre>
-                )}
-                {typeof parsedResult.stderr === 'string' && parsedResult.stderr && (
-                  <pre className="mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-rose-400">
-                    {truncateForDisplay(parsedResult.stderr, 2000)}
-                  </pre>
-                )}
-              </div>
-            </div>
-          ) : (
-            <>
-              <div className="mb-1 text-muted-foreground">参数：</div>
-              <pre className="max-w-full overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded bg-muted/40 p-2 font-mono text-[11px]">
-                <code className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                  {JSON.stringify(input, null, 2)}
-                </code>
-              </pre>
-              {result && (
-                <>
-                  <div className="mt-2 mb-1 text-muted-foreground">
-                    {result.is_error ? '错误：' : '结果：'}
+                <div className="max-w-full overflow-hidden rounded-md border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-100">
+                  <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-emerald-400">
+                    $ {String(inputRecord.command ?? '')}
                   </div>
-                  <pre
-                    className={cn(
-                      'max-h-72 max-w-full overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded p-2 font-mono text-[11px]',
-                      result.is_error ? 'bg-destructive/10' : 'bg-muted/40',
-                    )}
-                  >
-                    <code className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                      {truncateForDisplay(result.content, 4000)}
-                    </code>
-                  </pre>
-                </>
-              )}
-            </>
-          )}
+                  {typeof parsedResult.stdout === 'string' && parsedResult.stdout && (
+                    <pre className="mt-1 max-h-60 overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-zinc-200">
+                      {truncateForDisplay(parsedResult.stdout, 3000)}
+                    </pre>
+                  )}
+                  {typeof parsedResult.stderr === 'string' && parsedResult.stderr && (
+                    <pre className="mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-rose-400">
+                      {truncateForDisplay(parsedResult.stderr, 2000)}
+                    </pre>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="mb-1 flex items-center justify-between text-muted-foreground">
+                  <span>参数：</span>
+                  <InlineCopyMicroButton text={serializedInput} label="复制工具参数" />
+                </div>
+                <pre className="max-w-full overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded bg-muted/40 p-2 font-mono text-[11px]">
+                  <code className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                    {serializedInput}
+                  </code>
+                </pre>
+                {result && (
+                  <>
+                    <div className="mt-2 mb-1 flex items-center justify-between text-muted-foreground">
+                      <span>{result.is_error ? '错误：' : '结果：'}</span>
+                      <InlineCopyMicroButton text={result.content} label="复制工具输出" />
+                    </div>
+                    <pre
+                      className={cn(
+                        'max-h-72 max-w-full overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded p-2 font-mono text-[11px]',
+                        result.is_error ? 'bg-destructive/10' : 'bg-muted/40',
+                      )}
+                    >
+                      <code className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                        {truncateForDisplay(result.content, 4000)}
+                      </code>
+                    </pre>
+                  </>
+                )}
+              </>
+            )}
+          </div>
         </div>
-      )}
+      </div>
     </div>
   );
 }

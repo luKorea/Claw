@@ -18,6 +18,7 @@ import {
   PaperclipIcon,
   PlugIcon,
   SlashIcon,
+  SparklesIcon,
   SquareIcon,
   WrenchIcon,
   XIcon,
@@ -29,7 +30,9 @@ import { useConversations } from '@/hooks/useConversations';
 import { usePrompts } from '@/hooks/usePrompts';
 import { useTimeoutMessage } from '@/hooks/useTimeoutMessage';
 import { formatCompactTokens } from '@/lib/compaction';
+import { saveTextFileWithDialog } from '@/lib/file-export';
 import { listMcpResources, readMcpResource } from '@/lib/mcp';
+import { resolveModelSupportsThinking } from '@/lib/model-routing';
 import { isTauriRuntime, tauriInvoke } from '@/lib/tauri-bridge';
 import { cn, uuid } from '@/lib/utils';
 import {
@@ -40,7 +43,6 @@ import {
 } from '@/lib/workstation';
 import { useArenaStore } from '@/stores/arena';
 import { useChatStore } from '@/stores/chat';
-import { resolveCustomModelSelection } from '@/stores/customProviders';
 import { useKnowledgeStore } from '@/stores/knowledge';
 import { useMcpServersStore } from '@/stores/mcpServers';
 import { useMediaStore } from '@/stores/media';
@@ -48,7 +50,6 @@ import { useSettingsStore } from '@/stores/settings';
 import { useSkillsStore } from '@/stores/skills';
 import { useWorkspacesStore } from '@/stores/workspaces';
 import { useWorkstationStore } from '@/stores/workstation';
-import { getModelInfo } from '@/types/providers';
 import type {
   ApprovalMode,
   Attachment,
@@ -128,6 +129,28 @@ function inferAttachmentKind(fileName: string, mimeType: string): AttachmentKind
   return 'file';
 }
 
+function inferImageMimeFromPath(filePath: string): string {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  return 'image/png';
+}
+
+function estimateBase64Bytes(dataUrl: string): number {
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx < 0) return 0;
+  const payload = dataUrl.slice(commaIdx + 1);
+  return Math.max(0, Math.floor((payload.length * 3) / 4));
+}
+
+function basenameOfPath(filePath: string): string {
+  const normalized = filePath.replace(/[\\/]+$/, '');
+  const parts = normalized.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || 'attachment';
+}
+
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -186,11 +209,27 @@ function detectAtTrigger(value: string): { query: string; startIndex: number } |
   return { query, startIndex };
 }
 
-function exportConversationMarkdown(title: string): boolean {
+function hasOpenOverlayDialogOrPopover(): boolean {
+  const ws = useWorkstationStore.getState();
+  if (ws.commandPaletteOpen || ws.spotlightPreviewOpen) return true;
+  if (typeof document === 'undefined') return false;
+  return Boolean(
+    document.querySelector(
+      '[role="dialog"], [role="alertdialog"], [data-state="open"][data-slot="popover-content"], [data-state="open"][data-slot="dropdown-menu-content"], [data-state="open"][data-slot="select-content"]',
+    ),
+  );
+}
+
+async function exportConversationMarkdown(
+  title: string,
+): Promise<'saved' | 'cancelled' | 'empty'> {
   const messages = useChatStore.getState().messages;
-  if (messages.length === 0) return false;
+  if (messages.length === 0) return 'empty';
   const sections = messages.map((msg) => {
-    const header = msg.role === 'user' ? '## User' : `## Assistant${msg.model ? ` (${msg.model})` : ''}`;
+    const header =
+      msg.role === 'user'
+        ? '## User'
+        : `## Assistant${msg.model ? ` (${msg.model})` : ''}`;
     const body = msg.content
       .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
       .map((b) => b.text)
@@ -198,32 +237,33 @@ function exportConversationMarkdown(title: string): boolean {
     return `${header}\n\n${body}`;
   });
   const md = `# ${title}\n\n${sections.join('\n\n---\n\n')}\n`;
+  const safeName = title.replace(/[\\/:*?"<>|]/g, '_').trim() || 'claw-chat';
 
-  try {
-    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `${title.replace(/[\\/:*?"<>|]/g, '_') || 'claw-chat'}.md`;
-    anchor.click();
-    URL.revokeObjectURL(url);
-    return true;
-  } catch {
-    return false;
-  }
+  const saved = await saveTextFileWithDialog({
+    defaultPath: `${safeName}.md`,
+    content: md,
+    filters: [{ name: 'Markdown', extensions: ['md'] }],
+  });
+  return saved ? 'saved' : 'cancelled';
 }
 
 /**
  * 旗舰 2-Tier 命令输入台（Claude Desktop × Cherry Studio 融合形态）
  *
- * - 上层：多模态附件缩略图 / `@` 引用胶囊 + 充裕输入文本区。
- * - 下层（同卡片内集成）：左侧 `📎` / `@` / `/` / `深度思考+预算` / `AI 生图` / `AI 生视频`，
- *   右侧 `提示词预设` / `工作区与技能状态微点` / 主色发送或停止按钮。
+ * - 流式期间不禁用输入区，允许用户提前撰写下一条追问，仅禁用发送键并展示停止键；
+ * - 提交后立即重置输入框高度，发送首步失败时自动回滚草稿与附件；
+ * - 欢迎页（无会话）同样可选择提示词预设并在首条发送时生效；
+ * - Tauri 桌面端通过 `read_image_as_data_url` 与文档同批读取，杜绝二次弹窗。
  */
 export function MessageInput({ onSend, className }: Props) {
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [mentions, setMentions] = useState<ContextMention[]>([]);
+  const [pendingPreset, setPendingPreset] = useState<{
+    id: string;
+    name: string;
+    content: string;
+  } | null>(null);
   const [dragging, setDragging] = useState(false);
   const [mcpResources, setMcpResources] = useState<McpResource[]>([]);
   const [popoverIndex, setPopoverIndex] = useState(0);
@@ -235,6 +275,8 @@ export function MessageInput({ onSend, className }: Props) {
   const [toast, showToast] = useTimeoutMessage(2600);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const popoverOptionRefs = useRef<Record<number, HTMLButtonElement | null>>({});
+  const shouldScrollPopoverRef = useRef(false);
 
   const { send, cancel, compactConversation, isStreaming, error } = useChat();
   const { current, createNew, update: updateConv } = useConversations();
@@ -243,6 +285,7 @@ export function MessageInput({ onSend, className }: Props) {
   const defaultModel = useSettingsStore((s) => s.defaultModel);
   const defaultThinkingEnabled = useSettingsStore((s) => s.defaultThinkingEnabled);
   const defaultThinkingBudget = useSettingsStore((s) => s.defaultThinkingBudget);
+  const defaultApprovalMode = useSettingsStore((s) => s.defaultApprovalMode);
   const setDefaultThinkingEnabled = useSettingsStore((s) => s.setDefaultThinkingEnabled);
   const setDefaultThinkingBudget = useSettingsStore((s) => s.setDefaultThinkingBudget);
   const sendShortcut = useSettingsStore((s) => s.sendShortcut);
@@ -269,14 +312,10 @@ export function MessageInput({ onSend, className }: Props) {
     workspaces.find((w) => w.id === (current?.workspace_id ?? activeWorkspaceId)) ??
     null;
   const approvalMode: ApprovalMode =
-    current?.approval_mode ?? activeWorkspace?.approvalMode ?? 'ask';
+    current?.approval_mode ?? activeWorkspace?.approvalMode ?? defaultApprovalMode;
 
   const activeModel = current?.model ?? defaultModel;
-  const customSelection = resolveCustomModelSelection(activeModel);
-  const supportsThinking =
-    customSelection?.provider.supportsThinking ??
-    getModelInfo(activeModel)?.supportsThinking ??
-    false;
+  const supportsThinking = resolveModelSupportsThinking(activeModel);
 
   const thinkingEnabled =
     current?.thinking_enabled !== undefined
@@ -288,6 +327,13 @@ export function MessageInput({ onSend, className }: Props) {
   useEffect(() => {
     setBudgetDraft(thinkingBudget);
   }, [current?.id, thinkingBudget]);
+
+  // 切换到已有会话后清理欢迎页待生效预设
+  useEffect(() => {
+    if (current?.id) {
+      setPendingPreset(null);
+    }
+  }, [current?.id]);
 
   useEffect(() => {
     void refreshPrompts();
@@ -596,6 +642,7 @@ export function MessageInput({ onSend, className }: Props) {
           setText('');
           setAttachments([]);
           setMentions([]);
+          setPendingPreset(null);
           await createNew({
             workspaceId: activeWorkspaceId,
           });
@@ -609,10 +656,14 @@ export function MessageInput({ onSend, className }: Props) {
         description: '导出当前完整对话为本地 Markdown 文件',
         badge: '导出',
         icon: DownloadIcon,
-        onExecute: () => {
+        onExecute: async () => {
           setText('');
-          const ok = exportConversationMarkdown(current?.title ?? 'claw-chat');
-          showToast(ok ? '已导出 Markdown 文件' : '当前会话暂无可导出消息');
+          const status = await exportConversationMarkdown(current?.title ?? 'claw-chat');
+          if (status === 'saved') {
+            showToast('已导出 Markdown 文件');
+          } else if (status === 'empty') {
+            showToast('当前会话暂无可导出消息');
+          }
         },
       },
     ];
@@ -665,7 +716,31 @@ export function MessageInput({ onSend, className }: Props) {
 
   useEffect(() => {
     setPopoverIndex(0);
+    popoverOptionRefs.current = {};
   }, [text, activePopoverCount]);
+
+  useEffect(() => {
+    if (!shouldScrollPopoverRef.current) return;
+    shouldScrollPopoverRef.current = false;
+    popoverOptionRefs.current[popoverIndex]?.scrollIntoView?.({
+      block: 'nearest',
+    });
+  }, [popoverIndex]);
+
+  const adjustHeight = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const lineHeight = 22;
+    const maxHeight = lineHeight * MAX_ROWS + 16;
+    el.style.height = `${Math.min(el.scrollHeight, maxHeight)}px`;
+  }, []);
+
+  const resetTextareaHeight = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = '';
+  }, []);
 
   const appendFiles = useCallback(
     async (files: FileList | File[]) => {
@@ -687,7 +762,7 @@ export function MessageInput({ onSend, className }: Props) {
           title: '选择附件（文档、代码或图片）',
           filters: [
             {
-              name: '文档与代码',
+              name: '文档、代码与图片',
               extensions: [
                 'pdf',
                 'docx',
@@ -707,6 +782,7 @@ export function MessageInput({ onSend, className }: Props) {
                 'jpg',
                 'jpeg',
                 'webp',
+                'gif',
               ],
             },
           ],
@@ -719,27 +795,52 @@ export function MessageInput({ onSend, className }: Props) {
         if (paths.length === 0) return;
 
         const next: Attachment[] = [];
+        let failedCount = 0;
+
         for (const p of paths) {
-          const extKind = inferAttachmentKind(p, '');
-          if (extKind === 'image') {
-            fileInputRef.current?.click();
-            return;
+          try {
+            const extKind = inferAttachmentKind(p, '');
+            if (extKind === 'image') {
+              const dataUrl = await tauriInvoke<string>('read_image_as_data_url', {
+                path: p,
+              });
+              const name = basenameOfPath(p);
+              next.push({
+                id: `att_${uuid().slice(0, 8)}`,
+                kind: 'image',
+                name,
+                mimeType: inferImageMimeFromPath(p),
+                sizeBytes: estimateBase64Bytes(dataUrl),
+                path: p,
+                dataUrl,
+              });
+            } else {
+              const extracted = await extractAttachmentText(p);
+              next.push({
+                id: `att_${uuid().slice(0, 8)}`,
+                kind: inferAttachmentKind(extracted.name, extracted.mimeType),
+                name: extracted.name,
+                mimeType: extracted.mimeType,
+                sizeBytes: extracted.sizeBytes,
+                path: extracted.path,
+                extractedText: extracted.extractedText,
+                truncated: extracted.truncated,
+              });
+            }
+          } catch {
+            failedCount += 1;
           }
-          const extracted = await extractAttachmentText(p);
-          next.push({
-            id: `att_${uuid().slice(0, 8)}`,
-            kind: inferAttachmentKind(extracted.name, extracted.mimeType),
-            name: extracted.name,
-            mimeType: extracted.mimeType,
-            sizeBytes: extracted.sizeBytes,
-            path: extracted.path,
-            extractedText: extracted.extractedText,
-            truncated: extracted.truncated,
-          });
         }
+
         if (next.length > 0) {
           setAttachments((prev) => [...prev, ...next]);
-          showToast(`已解析并添加 ${next.length} 个本地附件`);
+          showToast(
+            failedCount > 0
+              ? `已添加 ${next.length} 个附件（${failedCount} 个读取失败）`
+              : `已添加 ${next.length} 个本地附件`,
+          );
+        } else if (failedCount > 0) {
+          showToast('所选附件读取失败，请检查文件格式与大小');
         }
         return;
       } catch {
@@ -806,22 +907,30 @@ export function MessageInput({ onSend, className }: Props) {
       const rest = restParts.join(' ');
       if (cmd === '/arena') {
         setText('');
+        resetTextareaHeight();
         if (rest) useArenaStore.getState().setPrompt(rest);
         setActiveNavView('arena');
         return;
       }
       if (cmd === '/clear') {
         setText('');
+        resetTextareaHeight();
         setAttachments([]);
         setMentions([]);
+        setPendingPreset(null);
         await createNew({ workspaceId: activeWorkspaceId });
         showToast('已创建新会话');
         return;
       }
       if (cmd === '/export') {
         setText('');
-        const ok = exportConversationMarkdown(current?.title ?? 'claw-chat');
-        showToast(ok ? '已导出 Markdown 文件' : '当前会话暂无可导出消息');
+        resetTextareaHeight();
+        const status = await exportConversationMarkdown(current?.title ?? 'claw-chat');
+        if (status === 'saved') {
+          showToast('已导出 Markdown 文件');
+        } else if (status === 'empty') {
+          showToast('当前会话暂无可导出消息');
+        }
         return;
       }
       if (cmd.startsWith('/skill:')) {
@@ -829,31 +938,48 @@ export function MessageInput({ onSend, className }: Props) {
         if (skillName) {
           toggleSkill(skillName);
           setText('');
+          resetTextareaHeight();
           showToast(`已切换 Skill：${skillName}`);
           return;
         }
       }
     }
 
+    const outgoingRawText = text;
     const outgoingAttachments = attachments;
     const outgoingMentions = mentions;
+    const outgoingPendingPreset = pendingPreset;
+
     setText('');
+    resetTextareaHeight();
     setAttachments([]);
     setMentions([]);
+    setPendingPreset(null);
 
     try {
       await send({
         text: value,
-        system: current?.system_prompt ?? null,
+        system: current?.system_prompt ?? outgoingPendingPreset?.content ?? null,
         attachments: outgoingAttachments.length > 0 ? outgoingAttachments : undefined,
         mentions: outgoingMentions.length > 0 ? outgoingMentions : undefined,
       });
       onSend?.();
     } catch (e) {
+      // 发送首步抛错（如缺 Key / 模型配置无效）时完整回滚草稿、附件、引用与预设，不丢失用户输入
+      setText((prev) => (prev ? prev : outgoingRawText));
+      setAttachments((prev) => (prev.length > 0 ? prev : outgoingAttachments));
+      setMentions((prev) => (prev.length > 0 ? prev : outgoingMentions));
+      if (outgoingPendingPreset) {
+        setPendingPreset((prev) => prev ?? outgoingPendingPreset);
+      }
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => adjustHeight());
+      }
       console.warn('send failed', e);
     }
   }, [
     activeWorkspaceId,
+    adjustHeight,
     attachments,
     createNew,
     current?.system_prompt,
@@ -861,6 +987,8 @@ export function MessageInput({ onSend, className }: Props) {
     isStreaming,
     mentions,
     onSend,
+    pendingPreset,
+    resetTextareaHeight,
     send,
     setActiveNavView,
     showToast,
@@ -871,8 +999,18 @@ export function MessageInput({ onSend, className }: Props) {
   const applyPreset = useCallback(
     async (presetId: string) => {
       const preset = prompts.find((p) => p.id === presetId);
-      if (!preset || !current) {
-        showToast('无法应用预设（无当前会话）');
+      if (!preset) {
+        showToast('未找到对应预设');
+        return;
+      }
+      if (!current) {
+        setPendingPreset({
+          id: preset.id,
+          name: preset.name,
+          content: preset.content,
+        });
+        showToast(`已选用预设：${preset.name}（将在发送首条消息时生效）`);
+        textareaRef.current?.focus();
         return;
       }
       try {
@@ -890,10 +1028,12 @@ export function MessageInput({ onSend, className }: Props) {
     'mod+enter',
     (e) => {
       e.preventDefault();
-      void submit();
+      if (!isStreaming) {
+        void submit();
+      }
     },
     { enableOnFormTags: ['TEXTAREA'] },
-    [submit],
+    [submit, isStreaming],
   );
 
   useHotkeys(
@@ -903,21 +1043,29 @@ export function MessageInput({ onSend, className }: Props) {
         setUrlInputOpen(false);
         return;
       }
+      if (budgetOpen) {
+        setBudgetOpen(false);
+        return;
+      }
+      if (activePopoverCount > 0) return;
+      if (hasOpenOverlayDialogOrPopover()) return;
       if (isStreaming) cancel();
     },
     { enableOnFormTags: ['TEXTAREA'] },
-    [isStreaming, cancel, urlInputOpen],
+    [isStreaming, cancel, urlInputOpen, budgetOpen, activePopoverCount],
   );
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (activePopoverCount > 0 && !e.nativeEvent.isComposing) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
+        shouldScrollPopoverRef.current = true;
         setPopoverIndex((prev) => (prev + 1) % activePopoverCount);
         return;
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
+        shouldScrollPopoverRef.current = true;
         setPopoverIndex(
           (prev) => (prev - 1 + activePopoverCount) % activePopoverCount,
         );
@@ -952,7 +1100,9 @@ export function MessageInput({ onSend, className }: Props) {
       !e.nativeEvent.isComposing
     ) {
       e.preventDefault();
-      void submit();
+      if (!isStreaming) {
+        void submit();
+      }
     }
   };
 
@@ -971,15 +1121,6 @@ export function MessageInput({ onSend, className }: Props) {
       void appendFiles(pastedImages);
     }
   };
-
-  const adjustHeight = useCallback(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    const lineHeight = 22;
-    const maxHeight = lineHeight * MAX_ROWS + 16;
-    el.style.height = `${Math.min(el.scrollHeight, maxHeight)}px`;
-  }, []);
 
   const canSend = Boolean(text.trim() || attachments.length > 0);
   const hasContextSignal = Boolean(activeWorkspace || selectedSkillNames.length > 0);
@@ -1021,6 +1162,9 @@ export function MessageInput({ onSend, className }: Props) {
                   return (
                     <button
                       key={item.id}
+                      ref={(el) => {
+                        popoverOptionRefs.current[idx] = el;
+                      }}
                       type="button"
                       onMouseEnter={() => setPopoverIndex(idx)}
                       onClick={() => void item.onPick()}
@@ -1073,6 +1217,9 @@ export function MessageInput({ onSend, className }: Props) {
                   return (
                     <button
                       key={item.id}
+                      ref={(el) => {
+                        popoverOptionRefs.current[idx] = el;
+                      }}
                       type="button"
                       onMouseEnter={() => setPopoverIndex(idx)}
                       onClick={() => {
@@ -1154,7 +1301,11 @@ export function MessageInput({ onSend, className }: Props) {
             e.preventDefault();
             setDragging(true);
           }}
-          onDragLeave={() => setDragging(false)}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDragging(false);
+            }
+          }}
           onDrop={(e) => {
             e.preventDefault();
             setDragging(false);
@@ -1177,11 +1328,29 @@ export function MessageInput({ onSend, className }: Props) {
 
           {/* Tier 1: 上层附件胶囊 + 宽敞文本输入框 */}
           <div className="px-3 pt-2.5 pb-1 @[520px]:px-3.5 @[520px]:pt-3 @[520px]:pb-1.5">
-            {(attachments.length > 0 || mentions.length > 0) && (
+            {(attachments.length > 0 || mentions.length > 0 || pendingPreset) && (
               <div
                 data-testid="composer-chips"
                 className="mb-2 flex flex-wrap items-center gap-1.5"
               >
+                {pendingPreset && (
+                  <span
+                    data-testid="composer-pending-preset"
+                    className="inline-flex items-center gap-1 rounded-md bg-primary/12 px-2 py-0.5 text-[11px] font-medium text-accent-foreground ring-1 ring-primary/20 dark:bg-primary/18 dark:ring-primary/30"
+                  >
+                    <SparklesIcon className="size-3 shrink-0" />
+                    <span>预设：{pendingPreset.name}</span>
+                    <button
+                      type="button"
+                      aria-label={`移除预设 ${pendingPreset.name}`}
+                      onClick={() => setPendingPreset(null)}
+                      className="rounded hover:bg-primary/15"
+                    >
+                      <XIcon className="size-3" />
+                    </button>
+                  </span>
+                )}
+
                 {mentions.map((mention) => (
                   <span
                     key={mention.id}
@@ -1242,10 +1411,13 @@ export function MessageInput({ onSend, className }: Props) {
               }}
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
-              placeholder="向 Claw 提问，粘贴图片/文件，输入 @ 引用上下文或 / 触发技能…"
+              placeholder={
+                isStreaming
+                  ? '回复生成中，可提前输入下一条追问…'
+                  : '向 Claw 提问，粘贴图片/文件，输入 @ 引用上下文或 / 触发技能…'
+              }
               rows={2}
               className="min-h-[46px] w-full resize-none border-0 bg-transparent px-0.5 py-0.5 text-sm leading-6 shadow-none placeholder:text-muted-foreground focus-visible:ring-0"
-              disabled={isStreaming}
             />
           </div>
 
@@ -1469,7 +1641,7 @@ export function MessageInput({ onSend, className }: Props) {
 
               <PresetDropdown
                 presets={prompts}
-                disabled={isStreaming || !current}
+                disabled={isStreaming}
                 onApply={(id) => void applyPreset(id)}
               />
 

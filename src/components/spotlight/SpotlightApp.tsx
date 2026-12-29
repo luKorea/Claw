@@ -2,12 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRightIcon,
   CheckIcon,
+  ChevronDownIcon,
   ClipboardIcon,
   Code2Icon,
   CopyIcon,
   CornerDownLeftIcon,
   LanguagesIcon,
   ListChecksIcon,
+  RefreshCwIcon,
   SquareIcon,
   Trash2Icon,
   XIcon,
@@ -34,6 +36,7 @@ import { ALL_PROVIDER_IDS, type StaticProviderId } from '@/types/providers';
 
 import { Markdown } from '@/components/chat/Markdown';
 import { Button } from '@/components/ui/button';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Spinner } from '@/components/ui/spinner';
 
 const BRAND_ICON_SRC = '/brand/final/claw-ui-mark.svg';
@@ -107,25 +110,49 @@ function resolveSpotlightTarget(
 
 /**
  * Raycast 风格的 OS Spotlight 快速问答浮窗（支持独立 `?mode=spotlight` 窗口与主应用内浮层双形态）。
+ *
+ * - 支持多行 `<textarea>` 粘贴（Enter 发送 / Shift+Enter 换行）；
+ * - 内置快捷模型切换器、流式智能滚底与失败一键重试；
+ * - 严格区分主窗口浮层态与独立窗口态，彻底消除 Tauri 双重事件派发，并精准携带实际响应模型升格至主对话。
  */
 export function SpotlightApp({ onClose }: SpotlightAppProps) {
   const defaultModel = useSettingsStore((s) => s.defaultModel);
+  const defaultThinkingEnabled = useSettingsStore((s) => s.defaultThinkingEnabled);
   const quickModel = useSettingsStore((s) => s.quickModel);
   const translationModel = useSettingsStore((s) => s.translationModel);
-  const { configuredProviders, firstModelId, getModelLabel, hasAvailableModels } =
-    useAvailableModels();
+  const {
+    flat: availableModels,
+    configuredProviders,
+    firstModelId,
+    getModelLabel,
+    hasAvailableModels,
+  } = useAvailableModels();
 
   const [prompt, setPrompt] = useState('');
   const [routeMode, setRouteMode] = useState<SpotlightRouteMode>('quick');
+  const [manualModelId, setManualModelId] = useState<string | null>(null);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [lastSubmittedPrompt, setLastSubmittedPrompt] = useState('');
+  const [lastRespondedModel, setLastRespondedModel] = useState<string | null>(null);
   const [reply, setReply] = useState('');
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [promoting, setPromoting] = useState(false);
 
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const responseScrollRef = useRef<HTMLDivElement | null>(null);
+  const isStickyBottomRef = useRef(true);
   const abortRef = useRef<AbortController | null>(null);
+
+  const manualTarget = useMemo(() => {
+    if (!manualModelId) return null;
+    return resolveSpotlightTarget(
+      [manualModelId],
+      configuredProviders,
+      hasAvailableModels,
+    );
+  }, [manualModelId, configuredProviders, hasAvailableModels]);
 
   const quickTarget = useMemo(
     () =>
@@ -158,7 +185,8 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
     ],
   );
 
-  const activeTarget = routeMode === 'translate' ? translateTarget : quickTarget;
+  const activeTarget =
+    manualTarget ?? (routeMode === 'translate' ? translateTarget : quickTarget);
 
   const activeModelLabel = useMemo(() => {
     if (!activeTarget) {
@@ -169,12 +197,27 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
     return formatModelDisplayLabel(activeTarget.conversationModel);
   }, [activeTarget, defaultModel, getModelLabel]);
 
+  const adjustInputHeight = useCallback(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+  }, []);
+
   useEffect(() => {
     inputRef.current?.focus();
     return () => {
       abortRef.current?.abort();
     };
   }, []);
+
+  // 流式响应区智能自动滚底
+  useEffect(() => {
+    if (!isStickyBottomRef.current) return;
+    const el = responseScrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [reply, streaming, error]);
 
   const handleDismiss = useCallback(() => {
     abortRef.current?.abort();
@@ -199,6 +242,7 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
+      isStickyBottomRef.current = true;
 
       setRouteMode(mode);
       setLastSubmittedPrompt(trimmed);
@@ -206,12 +250,15 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
       setError(null);
       setStreaming(true);
 
-      const resolved = mode === 'translate' ? translateTarget : quickTarget;
+      const resolved =
+        manualTarget ?? (mode === 'translate' ? translateTarget : quickTarget);
       if (!resolved) {
         setError('请先配置并启用至少一个模型服务商');
         setStreaming(false);
         return;
       }
+
+      setLastRespondedModel(resolved.conversationModel);
 
       try {
         let apiKey: string;
@@ -280,7 +327,7 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
         }
       }
     },
-    [quickTarget, routeMode, translateTarget],
+    [manualTarget, quickTarget, routeMode, translateTarget],
   );
 
   const handleChipClick = useCallback(
@@ -328,25 +375,52 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
     setPromoting(true);
     try {
       stopStreaming();
-      await promoteSpotlightToMain(effectivePrompt, reply.trim() || null).catch(() => {});
+      const targetModel =
+        lastRespondedModel ?? activeTarget?.conversationModel ?? null;
+      const trimmedReply = reply.trim() || null;
+
       if (onClose) {
+        // 应用内浮层模式：直接写入主窗口 store，不再重复发 Tauri 事件避免双重派发创建双会话
         const ws = useWorkstationStore.getState();
         ws.setPendingSpotlightPrompt({
           prompt: effectivePrompt,
-          reply: reply.trim() || null,
+          reply: trimmedReply,
+          model: targetModel,
+          thinkingEnabled: defaultThinkingEnabled,
         });
         ws.setActiveNavView('chat');
         ws.setSpotlightPreviewOpen(false);
         onClose();
+      } else {
+        // 独立 Spotlight 窗口模式：通过 Rust IPC 将问答升格并唤醒主窗口
+        await promoteSpotlightToMain(
+          effectivePrompt,
+          trimmedReply,
+          targetModel,
+          defaultThinkingEnabled,
+        ).catch(() => {});
       }
     } finally {
       setPromoting(false);
     }
-  }, [lastSubmittedPrompt, onClose, prompt, reply, stopStreaming]);
+  }, [
+    activeTarget?.conversationModel,
+    defaultThinkingEnabled,
+    lastRespondedModel,
+    lastSubmittedPrompt,
+    onClose,
+    prompt,
+    reply,
+    stopStreaming,
+  ]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (modelPickerOpen) {
+          setModelPickerOpen(false);
+          return;
+        }
         event.preventDefault();
         handleDismiss();
         return;
@@ -358,7 +432,7 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleDismiss, handlePromote]);
+  }, [handleDismiss, handlePromote, modelPickerOpen]);
 
   const handleCopyReply = async () => {
     if (!reply) return;
@@ -371,7 +445,25 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
     }
   };
 
+  const handleResponseScroll = () => {
+    const el = responseScrollRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isStickyBottomRef.current = distance <= 36;
+  };
+
+  const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+      e.preventDefault();
+      if (!streaming && prompt.trim()) {
+        void submitPrompt(prompt);
+      }
+    }
+  };
+
   const canPromote = Boolean((lastSubmittedPrompt || prompt).trim() || reply.trim());
+  const retryTargetPrompt = (lastSubmittedPrompt || prompt).trim();
 
   const panel = (
     <div
@@ -385,15 +477,15 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
       {/* 顶部主色细光条（内缩以保证 rounded-2xl 顶角锐利无毛边） */}
       <div aria-hidden="true" className="mx-4 h-0.5 shrink-0 rounded-full bg-primary/70" />
 
-      {/* 主输入栏 */}
+      {/* 主输入栏（支持多行粘贴：Enter 发送 / Shift+Enter 换行） */}
       <form
-        className="flex shrink-0 items-center gap-2 border-b px-3.5 py-3 sm:gap-3 sm:px-4 sm:py-3.5"
+        className="flex shrink-0 items-start gap-2 border-b px-3.5 py-3 sm:gap-3 sm:px-4 sm:py-3.5"
         onSubmit={(e) => {
           e.preventDefault();
           void submitPrompt(prompt);
         }}
       >
-        <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-background dark:border-white/12 dark:bg-neutral-900">
+        <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-background dark:border-white/12 dark:bg-neutral-900">
           <img
             src={BRAND_ICON_SRC}
             alt="Claw"
@@ -402,13 +494,14 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
           />
         </div>
 
-        <input
+        <textarea
           ref={inputRef}
-          type="text"
+          rows={1}
           value={prompt}
           onChange={(e) => {
             const nextValue = e.target.value;
             setPrompt(nextValue);
+            adjustInputHeight();
             if (
               routeMode === 'translate' &&
               !nextValue.trimStart().startsWith(TRANSLATE_CHIP_PREFIX)
@@ -416,58 +509,121 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
               setRouteMode('quick');
             }
           }}
-          placeholder="向 Claw 快速提问、翻译、审查代码或粘贴内容…"
+          onKeyDown={handleTextareaKeyDown}
+          placeholder="向 Claw 快速提问、粘贴多行代码或翻译… (Shift+Enter 换行)"
           aria-label="Spotlight 快速提问输入"
-          className="min-w-0 flex-1 truncate bg-transparent text-[13px] text-foreground outline-none placeholder:text-muted-foreground sm:text-sm"
+          className="max-h-[120px] min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1.5 text-[13px] leading-5 text-foreground outline-none placeholder:text-muted-foreground sm:text-sm"
         />
 
-        <span
-          title={
-            routeMode === 'translate'
-              ? `翻译路由模型：${activeModelLabel}`
-              : `快问路由模型：${activeModelLabel}`
-          }
-          className="inline-flex max-w-28 shrink-0 items-center gap-1 rounded-md border bg-muted/50 px-2 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors duration-150 sm:max-w-40"
-        >
-          {routeMode === 'translate' && (
-            <LanguagesIcon className="size-3 shrink-0 text-primary/80" />
-          )}
-          <span className="min-w-0 truncate">{activeModelLabel}</span>
-        </span>
+        <div className="mt-0.5 flex shrink-0 items-center gap-1.5">
+          {/* 快捷切换模型 Popover */}
+          <Popover open={modelPickerOpen} onOpenChange={setModelPickerOpen}>
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                data-testid="spotlight-model-picker"
+                aria-label={`当前快问模型：${activeModelLabel}`}
+                title={
+                  manualModelId
+                    ? `手动指定模型：${activeModelLabel}`
+                    : routeMode === 'translate'
+                      ? `翻译路由模型：${activeModelLabel}`
+                      : `快问路由模型：${activeModelLabel}`
+                }
+                className="claw-press inline-flex h-7 max-w-32 shrink-0 cursor-pointer items-center gap-1 rounded-md border bg-muted/50 px-2 font-mono text-[10.5px] text-muted-foreground transition-colors duration-150 hover:border-primary/40 hover:text-foreground sm:max-w-44"
+              >
+                {routeMode === 'translate' && !manualModelId && (
+                  <LanguagesIcon className="size-3 shrink-0 text-primary/80" />
+                )}
+                <span className="min-w-0 truncate">{activeModelLabel}</span>
+                <ChevronDownIcon className="size-3 shrink-0 opacity-70" />
+              </button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-64 p-1.5">
+              <div className="px-2 py-1 text-[11px] font-semibold text-muted-foreground">
+                临时切换快问模型
+              </div>
+              <div className="max-h-56 space-y-0.5 overflow-y-auto">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setManualModelId(null);
+                    setModelPickerOpen(false);
+                  }}
+                  className={cn(
+                    'flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors',
+                    manualModelId === null
+                      ? 'bg-accent font-medium text-accent-foreground'
+                      : 'hover:bg-muted/70',
+                  )}
+                >
+                  <span className="truncate">自动路由（默认/快问模型）</span>
+                  {manualModelId === null && (
+                    <CheckIcon className="size-3.5 shrink-0 text-primary" />
+                  )}
+                </button>
+                {availableModels.map((model) => {
+                  const selected = manualModelId === model.id;
+                  return (
+                    <button
+                      key={model.id}
+                      type="button"
+                      onClick={() => {
+                        setManualModelId(model.id);
+                        setModelPickerOpen(false);
+                      }}
+                      className={cn(
+                        'flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors',
+                        selected
+                          ? 'bg-accent font-medium text-accent-foreground'
+                          : 'hover:bg-muted/70',
+                      )}
+                    >
+                      <span className="min-w-0 flex-1 truncate">{model.label}</span>
+                      {selected && (
+                        <CheckIcon className="size-3.5 shrink-0 text-primary" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </PopoverContent>
+          </Popover>
 
-        {streaming ? (
+          {streaming ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-8 shrink-0 gap-1 whitespace-nowrap px-2.5 text-xs"
+              onClick={stopStreaming}
+            >
+              <SquareIcon className="size-3 fill-current" />
+              停止
+            </Button>
+          ) : (
+            <Button
+              type="submit"
+              size="sm"
+              className="h-8 shrink-0 gap-1 whitespace-nowrap px-2.5 text-xs sm:px-3"
+              disabled={!prompt.trim()}
+            >
+              <CornerDownLeftIcon className="size-3.5" />
+              发送
+            </Button>
+          )}
+
           <Button
             type="button"
-            size="sm"
-            variant="outline"
-            className="h-8 shrink-0 gap-1 whitespace-nowrap px-2.5 text-xs"
-            onClick={stopStreaming}
+            variant="ghost"
+            size="icon-sm"
+            aria-label="关闭 Spotlight"
+            className="shrink-0"
+            onClick={handleDismiss}
           >
-            <SquareIcon className="size-3 fill-current" />
-            停止
+            <XIcon className="size-4 text-muted-foreground" />
           </Button>
-        ) : (
-          <Button
-            type="submit"
-            size="sm"
-            className="h-8 shrink-0 gap-1 whitespace-nowrap px-2.5 text-xs sm:px-3"
-            disabled={!prompt.trim()}
-          >
-            <CornerDownLeftIcon className="size-3.5" />
-            发送
-          </Button>
-        )}
-
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          aria-label="关闭 Spotlight"
-          className="shrink-0"
-          onClick={handleDismiss}
-        >
-          <XIcon className="size-4 text-muted-foreground" />
-        </Button>
+        </div>
       </form>
 
       {/* 4 枚即时动作芯片 */}
@@ -488,12 +644,29 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
         })}
       </div>
 
-      {/* 紧凑流式响应区 */}
+      {/* 紧凑流式响应区（支持智能贴底滚动与失败一键重试） */}
       {(reply || streaming || error) && (
-        <div className="claw-panel-enter max-h-80 min-h-0 flex-1 overflow-y-auto px-4 py-3.5">
+        <div
+          ref={responseScrollRef}
+          onScroll={handleResponseScroll}
+          className="claw-panel-enter max-h-80 min-h-0 flex-1 overflow-y-auto px-4 py-3.5"
+        >
           {error && (
-            <div className="claw-panel-enter rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-              {error}
+            <div className="claw-panel-enter mb-2.5 flex items-start justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              <span className="min-w-0 flex-1 break-words">{error}</span>
+              {retryTargetPrompt && !streaming && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  data-testid="spotlight-retry-button"
+                  className="h-6 shrink-0 gap-1 border-destructive/30 bg-background px-2 text-[11px] text-destructive hover:bg-destructive/10"
+                  onClick={() => void submitPrompt(retryTargetPrompt)}
+                >
+                  <RefreshCwIcon className="size-3" />
+                  重试
+                </Button>
+              )}
             </div>
           )}
 
@@ -562,6 +735,12 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
               Enter
             </kbd>{' '}
             提问
+          </span>
+          <span className="whitespace-nowrap">
+            <kbd className="rounded border bg-background px-1.5 py-0.5 font-mono text-[10px]">
+              ⇧↵
+            </kbd>{' '}
+            换行
           </span>
           <span className="whitespace-nowrap">
             <kbd className="rounded border bg-background px-1.5 py-0.5 font-mono text-[10px]">

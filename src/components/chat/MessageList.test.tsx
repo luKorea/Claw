@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/hooks/useChat', () => ({
@@ -21,21 +21,25 @@ import {
 const mockedUseChat = vi.mocked(useChat);
 const mockedUseModelSelection = vi.mocked(useModelSelection);
 
-describe('MessageList ChatErrorBanner recovery UX', () => {
+describe('MessageList ChatErrorBanner & smart scroll UX', () => {
   const selectModel = vi.fn();
+  const send = vi.fn();
+  const regenerate = vi.fn();
 
   beforeEach(() => {
     selectModel.mockReset();
+    send.mockReset();
+    regenerate.mockReset();
     resetWorkstationStoreForTest();
     useChatStore.getState().clear();
     Element.prototype.scrollIntoView = vi.fn();
 
     mockedUseChat.mockReturnValue({
-      send: vi.fn(),
+      send,
       cancel: vi.fn(),
       compactConversation: vi.fn(),
       editAndFork: vi.fn(),
-      regenerate: vi.fn(),
+      regenerate,
       switchBranch: vi.fn(),
       isStreaming: false,
       error: null,
@@ -82,12 +86,21 @@ describe('MessageList ChatErrorBanner recovery UX', () => {
     } as unknown as ReturnType<typeof useModelSelection>);
   });
 
-  it('402 余额不足错误展示清晰诊断卡片、优先推荐自定义平台一键切换、支持跳转模型服务与关闭', () => {
+  it('402 余额不足错误展示清晰诊断卡片、支持一键重试、切换模型自动清错、跳转模型服务与关闭', async () => {
     useChatStore.setState({
+      messages: [
+        {
+          id: 'u1',
+          parentId: null,
+          role: 'user',
+          content: [{ type: 'text', text: '帮我分析这段代码' }],
+          createdAt: 1,
+        },
+      ],
       error: '[DeepSeek · api.deepseek.com] HTTP 402: Insufficient Balance',
     });
 
-    render(<MessageList />);
+    const { rerender } = render(<MessageList />);
 
     const banner = screen.getByTestId('chat-error-banner');
     expect(banner).toHaveTextContent('当前模型服务商账户余额不足 (402)');
@@ -96,18 +109,39 @@ describe('MessageList ChatErrorBanner recovery UX', () => {
     );
     expect(banner).toHaveTextContent('Insufficient Balance');
 
-    // 静态平台失败时优先推荐自定义服务商模型
-    const switchBtn = screen.getByTestId('chat-error-switch-model');
-    expect(switchBtn).toHaveTextContent('切换至 LLM · deepseek-v4-pro');
-    fireEvent.click(switchBtn);
-    expect(selectModel).toHaveBeenCalledWith('custom-model:llm:deepseek-v4-pro');
-
     // 前往模型服务
     fireEvent.click(screen.getByTestId('chat-error-open-settings'));
     expect(useWorkstationStore.getState().activeNavView).toBe('settings');
     expect(useWorkstationStore.getState().activeSettingsSection).toBe('providers');
 
+    // 静态平台失败时优先推荐自定义服务商模型，点击切换同时清除错误条
+    const switchBtn = screen.getByTestId('chat-error-switch-model');
+    expect(switchBtn).toHaveTextContent('切换至 LLM · deepseek-v4-pro');
+    fireEvent.click(switchBtn);
+    expect(selectModel).toHaveBeenCalledWith('custom-model:llm:deepseek-v4-pro');
+    expect(useChatStore.getState().error).toBeNull();
+
+    // 重新触发错误 -> 点击「重试上一条消息」清错并重发最后一条用户消息
+    useChatStore.setState({
+      error: '[DeepSeek · api.deepseek.com] HTTP 402: Insufficient Balance',
+    });
+    rerender(<MessageList />);
+    fireEvent.click(screen.getByTestId('chat-error-retry'));
+    expect(useChatStore.getState().error).toBeNull();
+    await waitFor(() => {
+      expect(send).toHaveBeenCalledWith(
+        expect.objectContaining({
+          text: '帮我分析这段代码',
+          parentId: null,
+        }),
+      );
+    });
+
     // 关闭错误提示
+    useChatStore.setState({
+      error: '[DeepSeek · api.deepseek.com] HTTP 402: Insufficient Balance',
+    });
+    rerender(<MessageList />);
     fireEvent.click(screen.getByTestId('chat-error-dismiss'));
     expect(useChatStore.getState().error).toBeNull();
   });
@@ -162,5 +196,36 @@ describe('MessageList ChatErrorBanner recovery UX', () => {
         '切换至 Claude Sonnet 4.6',
       );
     }
+  });
+
+  it('Viewport 向上滚动超过 48px 解锁贴底并显示悬浮「回到底部」按钮，点击后恢复贴底', () => {
+    useChatStore.setState({
+      isStreaming: true,
+      messages: [
+        {
+          id: 'u1',
+          role: 'user',
+          content: [{ type: 'text', text: '长回复测试' }],
+          createdAt: 1,
+        },
+      ],
+    });
+
+    const { container } = render(<MessageList />);
+    const viewport = container.querySelector('[data-radix-scroll-area-viewport]') as HTMLDivElement;
+    expect(viewport).not.toBeNull();
+
+    Object.defineProperty(viewport, 'scrollHeight', { configurable: true, value: 1200 });
+    Object.defineProperty(viewport, 'clientHeight', { configurable: true, value: 400 });
+    viewport.scrollTop = 500; // distance = 300 > 48
+
+    fireEvent.scroll(viewport);
+
+    const jumpBtn = screen.getByTestId('jump-to-bottom');
+    expect(jumpBtn).toBeInTheDocument();
+    expect(jumpBtn).toHaveTextContent('回到底部');
+
+    fireEvent.click(jumpBtn);
+    expect(screen.queryByTestId('jump-to-bottom')).not.toBeInTheDocument();
   });
 });

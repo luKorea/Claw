@@ -118,7 +118,7 @@ export interface ModelInfo {
 }
 
 const ANTHROPIC_MODELS: ModelInfo[] = [
-  { id: 'claude-opus-4-8', provider: 'anthropic', label: 'Claude Opus 4.8', family: 'opus', supportsThinking: true, supportsVision: true, maxContextTokens: 200_000, groupLabel: 'Anthropic' },
+  { id: 'claude-opus-4-6', provider: 'anthropic', label: 'Claude Opus 4.6', family: 'opus', supportsThinking: true, supportsVision: true, maxContextTokens: 200_000, groupLabel: 'Anthropic' },
   { id: 'claude-sonnet-4-6', provider: 'anthropic', label: 'Claude Sonnet 4.6', family: 'sonnet', supportsThinking: true, supportsVision: true, maxContextTokens: 200_000, groupLabel: 'Anthropic' },
   { id: 'claude-haiku-4-5-20251001', provider: 'anthropic', label: 'Claude Haiku 4.5', family: 'haiku', supportsThinking: false, supportsVision: true, maxContextTokens: 200_000, groupLabel: 'Anthropic' },
 ];
@@ -139,8 +139,8 @@ const MINIMAXI_MODELS: ModelInfo[] = [
   { id: 'MiniMax-M2.7', provider: 'minimaxi', label: 'MiniMax M2.7', family: 'm2', supportsThinking: true, supportsVision: true, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
   { id: 'MiniMax-M2.7-highspeed', provider: 'minimaxi', label: 'MiniMax M2.7 Highspeed', family: 'm2', supportsThinking: true, supportsVision: true, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
   { id: 'MiniMax-M3', provider: 'minimaxi', label: 'MiniMax M3', family: 'm3', supportsThinking: true, supportsVision: true, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
-  { id: 'MiniMax-M2.5', provider: 'minimaxi', label: 'MiniMax M2.5', family: 'm2', supportsThinking: false, supportsVision: false, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
-  { id: 'MiniMax-M2.5-highspeed', provider: 'minimaxi', label: 'MiniMax M2.5 Highspeed', family: 'm2', supportsThinking: false, supportsVision: false, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
+  { id: 'MiniMax-M2.5', provider: 'minimaxi', label: 'MiniMax M2.5', family: 'm2', supportsThinking: true, supportsVision: false, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
+  { id: 'MiniMax-M2.5-highspeed', provider: 'minimaxi', label: 'MiniMax M2.5 Highspeed', family: 'm2', supportsThinking: true, supportsVision: false, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
   { id: 'MiniMax-M2.1', provider: 'minimaxi', label: 'MiniMax M2.1', family: 'm2', supportsThinking: false, supportsVision: false, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
   { id: 'MiniMax-M2.1-highspeed', provider: 'minimaxi', label: 'MiniMax M2.1 Highspeed', family: 'm2', supportsThinking: false, supportsVision: false, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
   { id: 'MiniMax-M2', provider: 'minimaxi', label: 'MiniMax M2', family: 'm2', supportsThinking: false, supportsVision: false, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
@@ -210,6 +210,15 @@ export function resolveConfiguredModel(
   }
 
   return null;
+}
+
+export const DEPRECATED_MODEL_ID_MAP: Readonly<Record<string, string>> = {
+  'claude-opus-4-8': 'claude-opus-4-6',
+};
+
+/** 将已废弃/虚构的旧模型 ID 迁移为当前官方有效模型 ID。 */
+export function migrateLegacyModelId(id: string): string {
+  return DEPRECATED_MODEL_ID_MAP[id] ?? id;
 }
 
 export const DEFAULT_MODEL_ID = 'MiniMax-M2.7';

@@ -1,6 +1,7 @@
 mod commands;
 mod db;
 mod error;
+mod util;
 #[cfg(test)]
 mod e2e_live_tests;
 
@@ -34,14 +35,32 @@ pub fn run() {
     };
 
     builder
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let should_hide = (window.label() == "main"
+                    && commands::desktop::is_close_to_tray_enabled())
+                    || window.label() == "spotlight";
+                if should_hide {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .setup(|app| {
             // 初始化 SQLite 池并执行 Claw 2.0 迁移
             let app_handle = app.handle().clone();
-            tauri::async_runtime::block_on(async move {
-                if let Err(e) = db::init_pool(&app_handle).await {
-                    log::error!("failed to init db pool: {e}");
-                }
+            let db_init_res = tauri::async_runtime::block_on(async move {
+                db::init_pool(&app_handle).await
             });
+            if let Err(e) = db_init_res {
+                log::error!("failed to init db pool: {e}");
+                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                app.dialog()
+                    .message(format!("本地数据库初始化失败，部分持久化功能将不可用：{e}"))
+                    .title("Claw 启动警告")
+                    .kind(MessageDialogKind::Error)
+                    .show(|_| {});
+            }
 
             // 初始化系统托盘与全局快捷键（在无头环境优雅降级）
             commands::desktop::setup_desktop_os(app);
@@ -137,6 +156,7 @@ pub fn run() {
             commands::workstation::list_local_skills,
             commands::workstation::read_skill_content,
             commands::workstation::save_local_skill,
+            commands::workstation::delete_local_skill,
             commands::workstation::list_artifacts,
             commands::workstation::save_artifact,
             commands::workstation::delete_artifact,
@@ -150,13 +170,18 @@ pub fn run() {
             commands::workstation::list_memories,
             commands::workstation::save_memory,
             commands::workstation::update_memory,
+            commands::workstation::toggle_memory_pin,
             commands::workstation::delete_memory,
             commands::workstation::list_automations,
             commands::workstation::upsert_automation,
             commands::workstation::delete_automation,
             commands::workstation::list_automation_runs,
             commands::workstation::record_automation_run,
-            // Desktop OS Window & Spotlight
+            // Desktop OS Window, External Links, File Export & Spotlight
+            commands::desktop::open_external_url,
+            commands::desktop::save_text_file,
+            commands::desktop::read_image_as_data_url,
+            commands::desktop::set_close_to_tray,
             commands::desktop::toggle_spotlight_window,
             commands::desktop::promote_spotlight_to_main,
             commands::desktop::send_desktop_notification,

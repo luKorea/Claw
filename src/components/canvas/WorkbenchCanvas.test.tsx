@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 
@@ -135,8 +135,11 @@ describe('WorkbenchCanvas', () => {
     expect(screen.queryByText('Claude')).not.toBeInTheDocument();
     expect(screen.getByText('GPT-5')).toBeInTheDocument();
 
-    // 删除当前 Artifact
+    // 删除当前 Artifact（需经 ConfirmDialog 二次确认）
     fireEvent.click(screen.getByRole('button', { name: '删除 Artifact' }));
+    const deleteDialog = screen.getByRole('dialog');
+    expect(deleteDialog).toHaveTextContent('Model Pricing');
+    fireEvent.click(within(deleteDialog).getByRole('button', { name: '删除' }));
     await waitFor(() => {
       expect(mockedInvoke).toHaveBeenCalledWith('delete_artifact', { id: 'art_csv' });
     });
@@ -209,6 +212,11 @@ describe('WorkbenchCanvas', () => {
     await waitFor(() => {
       expect(screen.getByTestId('rendered-mermaid')).toBeInTheDocument();
     });
+
+    // 放大图表采用标准 CSS transform: scale() 而非非标准 zoom
+    fireEvent.click(screen.getByRole('button', { name: '放大图表' }));
+    const host = screen.getByTestId('mermaid-svg-host');
+    expect(host.style.transform).toBe('scale(1.25)');
   });
 
   it('Files 面板展示工作区 Git 状态、文件树、文本预览并触发插入 @文件 引用', async () => {
@@ -304,6 +312,17 @@ describe('WorkbenchCanvas', () => {
       value: '/repo/src/index.ts',
     });
 
+    // 从 Files 切到 Artifacts 再切回 Files，刚才预览的文件保持选中不丢失
+    fireEvent.click(screen.getByRole('tab', { name: /Artifacts/i }));
+    expect(screen.queryByTestId('file-preview-pane')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('tab', { name: /Files/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('file-preview-pane')).toHaveTextContent(
+        'export const version = 2;',
+      );
+    });
+
     window.removeEventListener('claw:insert-mention', listener);
   });
 
@@ -361,8 +380,11 @@ describe('WorkbenchCanvas', () => {
     expect(screen.getByText('const MAX = 5;')).toBeInTheDocument();
     expect(screen.getByText('const MAX = 25;')).toBeInTheDocument();
 
-    // 一键回滚
+    // 回滚此改动（需经 ConfirmDialog 二次确认）
     fireEvent.click(screen.getByRole('button', { name: /回滚此改动/i }));
+    const revertDialog = screen.getByRole('dialog');
+    expect(revertDialog).toHaveTextContent('engine.ts');
+    fireEvent.click(within(revertDialog).getByRole('button', { name: '确认回滚' }));
 
     await waitFor(() => {
       expect(mockedInvoke).toHaveBeenCalledWith('revert_file_checkpoint', {

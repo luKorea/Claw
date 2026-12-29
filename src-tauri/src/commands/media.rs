@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::db;
 use crate::error::{AppError, AppResult};
+use crate::util::{normalize_openai_api_key, sanitize_secret};
 
 const OPENAI_MEDIA_BASE_URL: &str = "https://api.openai.com/v1";
 const MINIMAX_MEDIA_BASE_URL: &str = "https://api.minimax.io/v1";
@@ -80,6 +81,8 @@ pub struct MediaGeneration {
     pub source_image_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url_override: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -103,6 +106,7 @@ struct MediaGenerationRow {
     thumbnail_url: Option<String>,
     source_image_url: Option<String>,
     error_message: Option<String>,
+    base_url_override: Option<String>,
     created_at: i64,
     updated_at: i64,
 }
@@ -129,6 +133,7 @@ impl From<MediaGenerationRow> for MediaGeneration {
             thumbnail_url: row.thumbnail_url,
             source_image_url: row.source_image_url,
             error_message: row.error_message,
+            base_url_override: row.base_url_override,
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -310,7 +315,28 @@ pub fn should_try_next_video_endpoint(status_code: u16, err_msg: &str) -> bool {
         || lower.contains("unrecognized request url")
 }
 
-/// 识别万相 3.x（`wan3.0-video` / `wan-3` / `wanx-3`）模型，其图生视频需通过 `metadata.input.media` 传递首尾帧。
+pub fn is_missing_video_route_error(status_code: u16, err_msg: &str) -> bool {
+    if matches!(status_code, 404 | 405 | 501) {
+        return true;
+    }
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("invalid url") || lower.contains("unrecognized request url")
+}
+
+/// 在多路由回退链路中，优先保留来自真实有效端点的业务/参数校验错误（如 400/422），
+/// 避免后续尝试不存在路由返回 404/405/501 `Invalid URL` 把真实根因吞掉。
+pub fn record_video_route_error(
+    preferred_business_err: &mut Option<String>,
+    status_code: u16,
+    err_msg: &str,
+) {
+    if !is_missing_video_route_error(status_code, err_msg) && preferred_business_err.is_none() {
+        *preferred_business_err = Some(err_msg.to_string());
+    }
+}
+
+/// 识别万相 3.x（`wan3.0-video` / `wan-3` / `wanx-3`）模型，其图生视频需通过 `metadata.input.media` 传递首尾帧，
+/// 且 `size` 字段必须为 `480P` / `720P` / `1080P`（不可传 `1280x720`）。
 pub fn is_wan3_video_model(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
     lower.starts_with("wan3")
@@ -319,6 +345,29 @@ pub fn is_wan3_video_model(model: &str) -> bool {
         || lower.starts_with("wanx-3")
         || lower.contains("/wan3")
         || lower.contains("-wan3")
+}
+
+pub fn map_wan3_video_size(resolution: &str) -> &'static str {
+    let lower = resolution.trim().to_ascii_lowercase();
+    if lower.contains("1080") {
+        "1080P"
+    } else if lower.contains("480") {
+        "480P"
+    } else {
+        "720P"
+    }
+}
+
+pub fn map_video_size_for_model(
+    model: &str,
+    aspect_ratio: &str,
+    resolution: &str,
+) -> &'static str {
+    if is_wan3_video_model(model) {
+        map_wan3_video_size(resolution)
+    } else {
+        map_video_aspect_to_size(aspect_ratio, resolution)
+    }
 }
 
 pub fn map_video_aspect_to_size(aspect_ratio: &str, resolution: &str) -> &'static str {
@@ -409,7 +458,7 @@ pub async fn resolve_media_provider(
     .await?;
 
     let api_key = key_row
-        .map(|(k,)| k.trim().to_string())
+        .map(|(k,)| normalize_openai_api_key(&k))
         .filter(|k| !k.is_empty())
         .ok_or_else(|| {
             AppError::NotFound(format!(
@@ -427,10 +476,24 @@ pub async fn resolve_media_provider(
 // ── Aspect Ratio & Parameter Mapping ────────────────────────────────────────
 
 /// 将画面比例与清晰度映射为 OpenAI / 兼容接口标准 `size` 字符串。
+///
+/// - `gpt-image-*` 家族仅支持 `1024x1024` / `1536x1024` / `1024x1536`（绝不可传 `1792x1024`，官方必 400）；
+/// - `dall-e-3` 保留 `1792x1024` / `1024x1792`。
 pub fn map_openai_image_size(aspect_ratio: &str, resolution: &str, model: &str) -> &'static str {
+    let model_lower = model.trim().to_ascii_lowercase();
+    let is_gpt_image = model_lower.starts_with("gpt-image") || model_lower.contains("/gpt-image");
+    if is_gpt_image {
+        return match aspect_ratio.trim() {
+            "1:1" => "1024x1024",
+            "16:9" | "21:9" | "4:3" => "1536x1024",
+            "9:16" | "3:4" => "1024x1536",
+            _ => "1024x1024",
+        };
+    }
+
     let res_upper = resolution.trim().to_ascii_uppercase();
     let high_res = res_upper.contains("2K") || res_upper.contains("HD");
-    let is_dalle3 = model.trim().to_ascii_lowercase().contains("dall-e-3");
+    let is_dalle3 = model_lower.contains("dall-e-3");
 
     match aspect_ratio.trim() {
         "1:1" => "1024x1024",
@@ -498,10 +561,7 @@ pub fn normalize_minimax_resolution(resolution: &str) -> &'static str {
 }
 
 fn sanitize_error(message: &str, api_key: &str) -> String {
-    if api_key.is_empty() {
-        return message.to_string();
-    }
-    message.replace(api_key, "[secret]")
+    sanitize_secret(message, api_key)
 }
 
 fn build_http_client() -> AppResult<reqwest::Client> {
@@ -951,12 +1011,12 @@ pub async fn insert_media_generation(pool: &SqlitePool, item: &MediaGeneration) 
            id, kind, mode, provider, model, prompt, negative_prompt,
            aspect_ratio, resolution, duration_secs, status, progress,
            remote_task_id, output_urls_json, thumbnail_url, source_image_url,
-           error_message, created_at, updated_at
+           error_message, base_url_override, created_at, updated_at
          ) VALUES (
            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
            ?8, ?9, ?10, ?11, ?12,
            ?13, ?14, ?15, ?16,
-           ?17, ?18, ?19
+           ?17, ?18, ?19, ?20
          )",
     )
     .bind(&item.id)
@@ -976,6 +1036,7 @@ pub async fn insert_media_generation(pool: &SqlitePool, item: &MediaGeneration) 
     .bind(&item.thumbnail_url)
     .bind(&item.source_image_url)
     .bind(&item.error_message)
+    .bind(&item.base_url_override)
     .bind(item.created_at)
     .bind(item.updated_at)
     .execute(pool)
@@ -991,7 +1052,7 @@ pub async fn get_media_generation_by_id(
         "SELECT id, kind, mode, provider, model, prompt, negative_prompt,
                 aspect_ratio, resolution, duration_secs, status, progress,
                 remote_task_id, output_urls_json, thumbnail_url, source_image_url,
-                error_message, created_at, updated_at
+                error_message, base_url_override, created_at, updated_at
          FROM media_generations
          WHERE id = ?1",
     )
@@ -1013,7 +1074,7 @@ pub async fn list_media_generations_from_pool(
                 "SELECT id, kind, mode, provider, model, prompt, negative_prompt,
                         aspect_ratio, resolution, duration_secs, status, progress,
                         remote_task_id, output_urls_json, thumbnail_url, source_image_url,
-                        error_message, created_at, updated_at
+                        error_message, base_url_override, created_at, updated_at
                  FROM media_generations
                  WHERE kind = ?1
                  ORDER BY created_at DESC
@@ -1029,7 +1090,7 @@ pub async fn list_media_generations_from_pool(
                 "SELECT id, kind, mode, provider, model, prompt, negative_prompt,
                         aspect_ratio, resolution, duration_secs, status, progress,
                         remote_task_id, output_urls_json, thumbnail_url, source_image_url,
-                        error_message, created_at, updated_at
+                        error_message, base_url_override, created_at, updated_at
                  FROM media_generations
                  ORDER BY created_at DESC
                  LIMIT ?1",
@@ -1379,6 +1440,13 @@ pub async fn generate_image(input: GenerateImageInput) -> AppResult<MediaGenerat
     let id = format!("media_{}", Uuid::new_v4());
     let pool = db::pool()?;
 
+    let base_url_override = input
+        .base_url_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let mut record = MediaGeneration {
         id,
         kind: "image".to_string(),
@@ -1397,6 +1465,7 @@ pub async fn generate_image(input: GenerateImageInput) -> AppResult<MediaGenerat
         thumbnail_url: None,
         source_image_url: input.source_image_data_url.clone(),
         error_message: None,
+        base_url_override: base_url_override.clone(),
         created_at: now,
         updated_at: now,
     };
@@ -1404,7 +1473,7 @@ pub async fn generate_image(input: GenerateImageInput) -> AppResult<MediaGenerat
     let resolved = match resolve_media_provider(
         &pool,
         &record.provider,
-        input.base_url_override.as_deref(),
+        base_url_override.as_deref(),
     )
     .await
     {
@@ -1434,7 +1503,11 @@ pub async fn generate_image(input: GenerateImageInput) -> AppResult<MediaGenerat
         Ok(urls) => {
             record.status = "succeeded".to_string();
             record.progress = 100;
-            record.thumbnail_url = urls.first().cloned();
+            // b64_json 返回的 data: URI 不再双份写入 thumbnail_url，减少 50% SQLite 膨胀
+            record.thumbnail_url = urls
+                .first()
+                .filter(|u| !u.starts_with("data:"))
+                .cloned();
             record.output_urls = urls;
             record.error_message = None;
             record.updated_at = now_ms();
@@ -1449,6 +1522,98 @@ pub async fn generate_image(input: GenerateImageInput) -> AppResult<MediaGenerat
 
     insert_media_generation(&pool, &record).await?;
     Ok(record)
+}
+
+pub(crate) struct OpenAiImageEditMultipart<'a> {
+    pub boundary: &'a str,
+    pub model: &'a str,
+    pub prompt: &'a str,
+    pub count: i64,
+    pub size: &'a str,
+    pub image_bytes: &'a [u8],
+    pub image_mime: &'a str,
+    pub image_filename: &'a str,
+}
+
+pub(crate) fn build_openai_image_edits_multipart(
+    part: &OpenAiImageEditMultipart<'_>,
+) -> (String, Vec<u8>) {
+    let boundary = part.boundary;
+    let mut body = Vec::with_capacity(part.image_bytes.len() + 1024);
+    let push_text = |buf: &mut Vec<u8>, name: &str, value: &str| {
+        buf.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        buf.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+        );
+        buf.extend_from_slice(value.as_bytes());
+        buf.extend_from_slice(b"\r\n");
+    };
+
+    push_text(&mut body, "model", part.model);
+    push_text(&mut body, "prompt", part.prompt);
+    push_text(&mut body, "n", &part.count.to_string());
+    push_text(&mut body, "size", part.size);
+
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"image\"; filename=\"{}\"\r\n",
+            part.image_filename
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(format!("Content-Type: {}\r\n\r\n", part.image_mime).as_bytes());
+    body.extend_from_slice(part.image_bytes);
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    (content_type, body)
+}
+
+async fn load_source_image_bytes(
+    client: &reqwest::Client,
+    source_image: &str,
+) -> AppResult<(Vec<u8>, String, String)> {
+    let trimmed = source_image.trim();
+    if trimmed.starts_with("data:") {
+        let (bytes, mime) = decode_data_url(trimmed)?;
+        let ext = extension_for_mime(&mime);
+        let safe_mime = if mime.starts_with("image/") {
+            mime
+        } else {
+            "image/png".to_string()
+        };
+        return Ok((bytes, safe_mime, format!("source.{ext}")));
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        let resp = client
+            .get(trimmed)
+            .send()
+            .await
+            .map_err(|e| AppError::Other(format!("拉取参考图失败: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(AppError::Other(format!(
+                "拉取参考图返回 HTTP {}",
+                resp.status()
+            )));
+        }
+        let mime = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.split(';').next().unwrap_or("image/png").trim().to_string())
+            .filter(|s| s.starts_with("image/"))
+            .unwrap_or_else(|| "image/png".to_string());
+        let ext = extension_for_mime(&mime);
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| AppError::Other(format!("读取参考图字节失败: {e}")))?
+            .to_vec();
+        return Ok((bytes, mime, format!("source.{ext}")));
+    }
+    Err(AppError::InvalidInput("参考图必须是 data: URL 或 http(s):// 链接".into()))
 }
 
 async fn call_image_api(
@@ -1511,10 +1676,13 @@ async fn call_image_api(
     }
 
     // OpenAI / Custom OpenAI-compatible
-    let url = format!("{}/images/generations", resolved.base_url);
     let size = map_openai_image_size(&record.aspect_ratio, &record.resolution, &record.model);
     let mut effective_prompt = record.prompt.clone();
     let is_official_openai = resolved.provider_id == "openai";
+    let model_lower = record.model.trim().to_ascii_lowercase();
+    let prefer_multipart_edits = is_official_openai
+        || model_lower.starts_with("gpt-image")
+        || model_lower.starts_with("dall-e");
 
     if let Some(neg) = &record.negative_prompt {
         if is_official_openai {
@@ -1522,6 +1690,58 @@ async fn call_image_api(
         }
     }
 
+    // OpenAI 官方 / gpt-image / dall-e 图生图走 multipart/form-data `/images/edits`
+    // （兼容中转不支持 `/images/edits` 返回 404/405 时自动回退 JSON `/images/generations`）
+    if record.mode == "i2i" && prefer_multipart_edits {
+        if let Some(img) = source_image.map(str::trim).filter(|s| !s.is_empty()) {
+            let (image_bytes, image_mime, image_filename) =
+                load_source_image_bytes(&client, img).await?;
+            let boundary = format!("ClawMediaBoundary{}", Uuid::new_v4().simple());
+            let (content_type, body_bytes) =
+                build_openai_image_edits_multipart(&OpenAiImageEditMultipart {
+                    boundary: &boundary,
+                    model: &record.model,
+                    prompt: &effective_prompt,
+                    count,
+                    size,
+                    image_bytes: &image_bytes,
+                    image_mime: &image_mime,
+                    image_filename: &image_filename,
+                });
+            let edits_url = format!("{}/images/edits", resolved.base_url);
+            let resp = client
+                .post(&edits_url)
+                .bearer_auth(&resolved.api_key)
+                .header(reqwest::header::CONTENT_TYPE, content_type)
+                .body(body_bytes)
+                .send()
+                .await
+                .map_err(|e| AppError::Other(format!("图生图 /images/edits 请求失败: {e}")))?;
+
+            let status = resp.status();
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| AppError::Other(format!("读取图生图响应失败: {e}")))?;
+            if status.is_success() {
+                let json_body: Value = serde_json::from_str(&text).unwrap_or_else(|_| {
+                    json!({ "message": text.chars().take(240).collect::<String>() })
+                });
+                return parse_openai_image_outputs(&json_body);
+            }
+            if !matches!(status.as_u16(), 404 | 405) {
+                let json_body: Value = serde_json::from_str(&text).unwrap_or_else(|_| {
+                    json!({ "message": text.chars().take(240).collect::<String>() })
+                });
+                return Err(AppError::Other(extract_remote_error_message(
+                    &json_body,
+                    Some(status.as_u16()),
+                )));
+            }
+        }
+    }
+
+    let url = format!("{}/images/generations", resolved.base_url);
     let mut payload = Map::new();
     payload.insert("model".to_string(), json!(record.model));
     payload.insert("prompt".to_string(), json!(effective_prompt));
@@ -1595,6 +1815,13 @@ pub async fn generate_video(input: GenerateVideoInput) -> AppResult<MediaGenerat
         }
     }
 
+    let base_url_override = input
+        .base_url_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let mut record = MediaGeneration {
         id,
         kind: "video".to_string(),
@@ -1610,9 +1837,14 @@ pub async fn generate_video(input: GenerateVideoInput) -> AppResult<MediaGenerat
         progress: 10,
         remote_task_id: None,
         output_urls: Vec::new(),
-        thumbnail_url: input.first_frame_data_url.clone(),
+        thumbnail_url: input
+            .first_frame_data_url
+            .as_ref()
+            .filter(|u| !u.starts_with("data:"))
+            .cloned(),
         source_image_url: input.first_frame_data_url.clone(),
         error_message: None,
+        base_url_override: base_url_override.clone(),
         created_at: now,
         updated_at: now,
     };
@@ -1620,7 +1852,7 @@ pub async fn generate_video(input: GenerateVideoInput) -> AppResult<MediaGenerat
     let resolved = match resolve_media_provider(
         &pool,
         &record.provider,
-        input.base_url_override.as_deref(),
+        base_url_override.as_deref(),
     )
     .await
     {
@@ -1753,12 +1985,16 @@ async fn submit_video_api(
         payload.insert("aspect_ratio".to_string(), json!(record.aspect_ratio));
         payload.insert("duration".to_string(), json!(duration_secs));
         payload.insert("resolution".to_string(), json!(record.resolution));
+        payload.insert(
+            "size".to_string(),
+            json!(map_video_size_for_model(
+                &record.model,
+                &record.aspect_ratio,
+                &record.resolution
+            )),
+        );
         if route == "videos" {
             payload.insert("seconds".to_string(), json!(duration_secs.to_string()));
-            payload.insert(
-                "size".to_string(),
-                json!(map_video_aspect_to_size(&record.aspect_ratio, &record.resolution)),
-            );
         }
         let first_opt = first_frame.map(str::trim).filter(|s| !s.is_empty());
         let last_opt = last_frame.map(str::trim).filter(|s| !s.is_empty());
@@ -1806,6 +2042,7 @@ async fn submit_video_api(
     };
 
     let mut last_err = AppError::Other("视频任务提交失败".to_string());
+    let mut preferred_business_err: Option<String> = None;
     for (idx, (route, endpoint)) in endpoints.iter().enumerate() {
         let mut image_mode = default_image_mode;
         let mut tried_wan3 = image_mode == "wan3_media";
@@ -1850,16 +2087,21 @@ async fn submit_video_api(
                 }
             }
 
+            record_video_route_error(&mut preferred_business_err, status.as_u16(), &err_msg);
             let try_next = should_try_next_video_endpoint(status.as_u16(), &err_msg);
             last_err = AppError::Other(err_msg);
             if idx + 1 < endpoints.len() && try_next {
                 break;
             }
-            return Err(last_err);
+            return Err(preferred_business_err
+                .map(AppError::Other)
+                .unwrap_or(last_err));
         }
     }
 
-    Err(last_err)
+    Err(preferred_business_err
+        .map(AppError::Other)
+        .unwrap_or(last_err))
 }
 
 #[tauri::command]
@@ -1881,7 +2123,10 @@ pub async fn poll_video_generation(id: String) -> AppResult<MediaGeneration> {
         return Ok(record);
     };
 
-    let base_url_override = get_video_base_url_override(&record.id);
+    let base_url_override = record
+        .base_url_override
+        .clone()
+        .or_else(|| get_video_base_url_override(&record.id));
     let resolved = resolve_media_provider(
         &pool,
         &record.provider,
@@ -2003,6 +2248,7 @@ async fn poll_openai_video(
     ];
 
     let mut last_err = AppError::Other("轮询视频任务失败".to_string());
+    let mut preferred_business_err: Option<String> = None;
     let mut fallback_succeeded: Option<VideoPollOutcome> = None;
 
     for (idx, endpoint) in endpoints.iter().enumerate() {
@@ -2032,6 +2278,7 @@ async fn poll_openai_video(
         }
 
         let err_msg = extract_remote_error_message(&json_body, Some(status.as_u16()));
+        record_video_route_error(&mut preferred_business_err, status.as_u16(), &err_msg);
         let try_next = should_try_next_video_endpoint(status.as_u16(), &err_msg);
         last_err = AppError::Other(err_msg);
         if idx + 1 < endpoints.len() && try_next {
@@ -2040,13 +2287,17 @@ async fn poll_openai_video(
         if let Some(prev) = fallback_succeeded {
             return Ok(prev);
         }
-        return Err(last_err);
+        return Err(preferred_business_err
+            .map(AppError::Other)
+            .unwrap_or(last_err));
     }
 
     if let Some(prev) = fallback_succeeded {
         return Ok(prev);
     }
-    Err(last_err)
+    Err(preferred_business_err
+        .map(AppError::Other)
+        .unwrap_or(last_err))
 }
 
 #[tauri::command]
@@ -2115,6 +2366,11 @@ mod tests {
             thumbnail_url: None,
             source_image_url: None,
             error_message: None,
+            base_url_override: if kind == "video" {
+                Some("https://relay.example.com/v1".to_string())
+            } else {
+                None
+            },
             created_at,
             updated_at: created_at,
         }
@@ -2392,18 +2648,69 @@ mod tests {
     fn maps_aspect_ratio_and_resolution_to_standard_sizes() {
         assert_eq!(map_openai_image_size("1:1", "1K", "gpt-image-1"), "1024x1024");
         assert_eq!(map_openai_image_size("16:9", "1K", "gpt-image-1"), "1536x1024");
-        assert_eq!(map_openai_image_size("16:9", "2K", "gpt-image-1"), "1792x1024");
+        assert_eq!(map_openai_image_size("16:9", "2K", "gpt-image-1"), "1536x1024");
         assert_eq!(map_openai_image_size("9:16", "1K", "gpt-image-1"), "1024x1536");
-        assert_eq!(map_openai_image_size("9:16", "2K", "gpt-image-1"), "1024x1792");
+        assert_eq!(map_openai_image_size("9:16", "2K", "gpt-image-1"), "1024x1536");
         assert_eq!(map_openai_image_size("3:4", "1K", "gpt-image-1"), "1024x1536");
-        assert_eq!(map_openai_image_size("21:9", "1K", "gpt-image-1"), "1792x1024");
+        assert_eq!(map_openai_image_size("21:9", "1K", "gpt-image-1"), "1536x1024");
+        assert_eq!(map_openai_image_size("16:9", "2K", "gpt-image-2.5"), "1536x1024");
         assert_eq!(map_openai_image_size("4:3", "1K", "dall-e-3"), "1792x1024");
+        assert_eq!(map_openai_image_size("16:9", "2K", "dall-e-3"), "1792x1024");
+        assert_eq!(map_openai_image_size("9:16", "2K", "dall-e-3"), "1024x1792");
+        assert_eq!(map_openai_image_size("16:9", "2K", "flux-pro"), "1792x1024");
         assert_eq!(normalize_minimax_aspect_ratio("21:9"), "21:9");
         assert_eq!(normalize_minimax_aspect_ratio("weird"), "1:1");
         assert_eq!(normalize_minimax_duration(5), 6);
         assert_eq!(normalize_minimax_duration(10), 10);
         assert_eq!(normalize_minimax_resolution("1080p"), "1080P");
         assert_eq!(normalize_minimax_resolution("720p"), "768P");
+    }
+
+    #[test]
+    fn builds_valid_multipart_body_for_openai_image_edits() {
+        let (ct, body) = build_openai_image_edits_multipart(&OpenAiImageEditMultipart {
+            boundary: "TestBound",
+            model: "gpt-image-1",
+            prompt: "make it sunny",
+            count: 1,
+            size: "1536x1024",
+            image_bytes: b"\x89PNG",
+            image_mime: "image/png",
+            image_filename: "source.png",
+        });
+        assert_eq!(ct, "multipart/form-data; boundary=TestBound");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("name=\"model\"\r\n\r\ngpt-image-1"));
+        assert!(text.contains("name=\"size\"\r\n\r\n1536x1024"));
+        assert!(text.contains("name=\"image\"; filename=\"source.png\""));
+        assert!(text.contains("Content-Type: image/png"));
+        assert!(text.ends_with("--TestBound--\r\n"));
+    }
+
+    #[tokio::test]
+    async fn persists_base_url_override_and_normalizes_api_key_in_sqlite() {
+        let pool = setup_test_pool().await;
+        sqlx::query(
+            "INSERT INTO api_keys (provider, api_key, storage, preview, updated_at)
+             VALUES ('openai', '  Bearer sk-norm-9999  ', 'plain', 'sk-…9999', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let resolved = resolve_media_provider(&pool, "openai", None).await.unwrap();
+        assert_eq!(resolved.api_key, "sk-norm-9999");
+
+        let vid = make_record("m_vid_persist", "video", 5000);
+        insert_media_generation(&pool, &vid).await.unwrap();
+        let loaded = get_media_generation_by_id(&pool, "m_vid_persist")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            loaded.base_url_override.as_deref(),
+            Some("https://relay.example.com/v1")
+        );
     }
 
     #[test]
@@ -2486,6 +2793,29 @@ mod tests {
 
         assert!(is_wan3_video_model("wan3.0-video"));
         assert!(!is_wan3_video_model("sora-2"));
+
+        assert_eq!(map_video_size_for_model("wan3.0-video", "16:9", "480p"), "480P");
+        assert_eq!(map_video_size_for_model("wan3.0-video", "16:9", "720p"), "720P");
+        assert_eq!(map_video_size_for_model("wan3.0-video", "16:9", "1080p"), "1080P");
+        assert_eq!(map_video_size_for_model("wan3.0-video", "9:16", "auto"), "720P");
+        assert_eq!(map_video_size_for_model("MiniMax-H3", "16:9", "720p"), "1280x720");
+        assert_eq!(map_video_size_for_model("sora-2", "16:9", "1080p"), "1920x1080");
+
+        let mut preferred: Option<String> = None;
+        record_video_route_error(
+            &mut preferred,
+            400,
+            "上游返回 HTTP 400: Wan3 size must be 480P, 720P, or 1080P",
+        );
+        record_video_route_error(
+            &mut preferred,
+            404,
+            "上游返回 HTTP 404: Invalid URL (POST /v1/videos/generations)",
+        );
+        assert_eq!(
+            preferred.as_deref(),
+            Some("上游返回 HTTP 400: Wan3 size must be 480P, 720P, or 1080P")
+        );
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@ import type {
   AdapterRequest,
   ProviderAdapter,
 } from '@/lib/providers/types';
+import { ThinkTagStreamSplitter } from '@/lib/think-tag-parser';
 import type { ToolDefinition } from '@/types/tool';
 import type { ContentBlock, Usage } from '@/types/claude';
 import type { ProviderId } from '@/types/providers';
@@ -38,12 +39,13 @@ interface OAIToolDef {
 
 /**
  * tool_calls delta 累积器。同一 index 可能在多个 chunk 里追加 id/name/args。
- * `args` 用字符串拼接,流结束(`[DONE]` / finish_reason)时一次性 JSON.parse。
+ * 使用独立 `started` 标记防止分片（chunk1 含 id、chunk2 含 name）丢弃 `tool_use_start`。
  */
 export interface ToolAccEntry {
   id?: string;
   name?: string;
   args: string;
+  started?: boolean;
 }
 
 type OAIMessageContentPart =
@@ -53,6 +55,8 @@ type OAIMessageContentPart =
 interface OAIMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content?: string | OAIMessageContentPart[] | null;
+  /** DeepSeek / Qwen / Kimi 等思考模型多轮 tool_calls 必需回传字段 */
+  reasoning_content?: string;
   tool_call_id?: string;
   tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>;
 }
@@ -60,13 +64,35 @@ interface OAIMessage {
 interface OAIRequest {
   model: string;
   messages: OAIMessage[];
-  max_tokens: number;
+  max_tokens?: number;
+  max_completion_tokens?: number;
   stream: true;
   stream_options?: { include_usage: true };
   tools?: OAIToolDef[];
-  /** OAI o-series reasoning effort,或 DeepSeek 走 max_tokens 与 reasoning_content 联动 */
+  /** OAI o-series / GPT-5 reasoning effort */
   reasoning_effort?: 'low' | 'medium' | 'high';
   temperature?: number;
+}
+
+const MAX_COMPLETION_TOKENS_MODEL_RE = /(?:^|\/)(?:o[134](?:[-_.]|$)|gpt-5(?:[-_.]|$))/i;
+
+/** 判断 OpenAI 协议模型是否应使用 `max_completion_tokens`（o1/o3/o4/gpt-5*）而非 `max_tokens`。 */
+export function usesMaxCompletionTokens(model: string): boolean {
+  return MAX_COMPLETION_TOKENS_MODEL_RE.test(model.trim());
+}
+
+/** 判断 OpenAI 协议模型是否支持请求体 `reasoning_effort` 字段（避免污染非支持模型）。 */
+export function supportsOpenAIReasoningEffort(model: string): boolean {
+  return MAX_COMPLETION_TOKENS_MODEL_RE.test(model.trim());
+}
+
+/** 将统一思考预算映射为 OpenAI `reasoning_effort` 档位。 */
+export function mapThinkingBudgetToReasoningEffort(
+  budgetTokens: number,
+): 'low' | 'medium' | 'high' {
+  if (budgetTokens <= 4096) return 'low';
+  if (budgetTokens <= 16_000) return 'medium';
+  return 'high';
 }
 
 interface OAIChunk {
@@ -78,7 +104,7 @@ interface OAIChunk {
     index: number;
     delta: {
       role?: 'assistant';
-      content?: string | null;
+      content?: string | Array<{ type?: string; text?: string }> | null;
       /** DeepSeek / Qwen / NewAPI 扩展:推理内容与 content 并列 */
       reasoning_content?: string | null;
       reasoning?: string | null;
@@ -132,6 +158,7 @@ export function toOAIMessages(msgs: AdapterMessage[]): OAIMessage[] {
       return {
         role: 'assistant' as const,
         content: typeof m.content === 'string' ? m.content : null,
+        ...(m.reasoning_content ? { reasoning_content: m.reasoning_content } : {}),
         tool_calls: m.tool_calls.map((tc) => ({
           id: tc.id,
           type: 'function' as const,
@@ -193,9 +220,14 @@ export class OpenAICompatAdapter implements ProviderAdapter {
     const body: OAIRequest = {
       model: req.model,
       messages: toOAIMessages(req.messages),
-      max_tokens: req.max_tokens,
+      ...(usesMaxCompletionTokens(req.model)
+        ? { max_completion_tokens: req.max_tokens }
+        : { max_tokens: req.max_tokens }),
       stream: true,
     };
+    if (req.thinking && supportsOpenAIReasoningEffort(req.model)) {
+      body.reasoning_effort = mapThinkingBudgetToReasoningEffort(req.thinking.budget_tokens);
+    }
     if (this.cfg.supportsUsageChunk !== false) {
       body.stream_options = { include_usage: true };
     }
@@ -254,8 +286,22 @@ export class OpenAICompatAdapter implements ProviderAdapter {
 
     // tool_calls delta 累积:index → ToolAccEntry
     const toolAcc = new Map<number, ToolAccEntry>();
+    const thinkSplitter = new ThinkTagStreamSplitter();
     let pendingStopReason: string | null = null;
     let sawFinish = false;
+
+    const flushPendingBeforeDone = (): AdapterEvent[] => {
+      const out: AdapterEvent[] = [];
+      for (const chunk of thinkSplitter.flush()) {
+        out.push(
+          chunk.type === 'thinking'
+            ? { type: 'thinking_delta', thinking: chunk.text }
+            : { type: 'text_delta', text: chunk.text },
+        );
+      }
+      out.push(...flushToolAcc(toolAcc));
+      return out;
+    };
 
     try {
       while (true) {
@@ -269,7 +315,7 @@ export class OpenAICompatAdapter implements ProviderAdapter {
         while ((sep = buffer.indexOf('\n\n')) !== -1) {
           const raw = buffer.slice(0, sep);
           buffer = buffer.slice(sep + 2);
-          for (const ev of parseSSEEvent(raw, toolAcc)) {
+          for (const ev of parseSSEEvent(raw, toolAcc, thinkSplitter)) {
             if (ev.type === 'done') {
               sawFinish = true;
               if (ev.stopReason !== null) pendingStopReason = ev.stopReason;
@@ -278,6 +324,7 @@ export class OpenAICompatAdapter implements ProviderAdapter {
             yield ev;
           }
           if (raw.split('\n').some((l) => l.trim() === 'data: [DONE]')) {
+            for (const ev of flushPendingBeforeDone()) yield ev;
             yield { type: 'done', stopReason: pendingStopReason };
             return;
           }
@@ -285,7 +332,7 @@ export class OpenAICompatAdapter implements ProviderAdapter {
       }
       // flush 尾部
       if (buffer.trim()) {
-        for (const ev of parseSSEEvent(buffer, toolAcc)) {
+        for (const ev of parseSSEEvent(buffer, toolAcc, thinkSplitter)) {
           if (ev.type === 'done') {
             sawFinish = true;
             if (ev.stopReason !== null) pendingStopReason = ev.stopReason;
@@ -293,6 +340,9 @@ export class OpenAICompatAdapter implements ProviderAdapter {
           }
           yield ev;
         }
+      }
+      if (!signal.aborted) {
+        for (const ev of flushPendingBeforeDone()) yield ev;
       }
       if (sawFinish || !signal.aborted) {
         yield { type: 'done', stopReason: pendingStopReason };
@@ -307,21 +357,59 @@ export class OpenAICompatAdapter implements ProviderAdapter {
   }
 }
 
+/** 强制 flush 残留未闭合的 `tool_calls` 累加器并清空表。 */
+export function flushToolAcc(toolAcc: Map<number, ToolAccEntry>): AdapterEvent[] {
+  const events: AdapterEvent[] = [];
+  for (const [, acc] of toolAcc) {
+    if (!acc.id) continue;
+    if (!acc.started && acc.name) {
+      acc.started = true;
+      events.push({ type: 'tool_use_start', id: acc.id, name: acc.name });
+      if (acc.args) {
+        events.push({ type: 'tool_use_delta', id: acc.id, input_delta: acc.args });
+      }
+    }
+    let parsed: unknown = {};
+    if (acc.args) {
+      try {
+        parsed = JSON.parse(acc.args);
+      } catch {
+        parsed = { __raw: acc.args };
+      }
+    }
+    events.push({ type: 'tool_use_end', id: acc.id, input: parsed });
+  }
+  toolAcc.clear();
+  return events;
+}
+
+function extractDeltaContentText(
+  content: string | Array<{ type?: string; text?: string }> | null | undefined,
+): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((part) => (typeof part?.text === 'string' ? part.text : ''))
+    .join('');
+}
+
 /**
  * 解析单个 SSE 事件块(以 \n\n 切分后的单段 raw 文本)。
  * - 收集所有 `data:` 行,多行拼接(支持 line-break 续行)
  * - 忽略 `event:` / `id:` / `retry:` / 注释行(`: ping`)
- * - 处理 `[DONE]` 哨兵,flush 累积的 tool_calls
+ * - 处理 `[DONE]` 哨兵,flush 累积的 tool_calls 与 `<think>` 缓冲
  * - 处理 usage-only chunk(OpenAI o-series 末尾)
  * - 处理 finish_reason,flush 残留 tool_use 并 yield done
  *
  * @param raw 一个或多个 `\n` 分隔的 SSE 行
  * @param toolAcc 跨事件共享的 tool_calls 累积器(由 parseSSE 持有)
+ * @param thinkSplitter 可选流式 `<think>...</think>` 状态机
  * @returns 同步事件序列。**会修改 toolAcc**(id 累积、args 拼接、`[DONE]`/finish_reason 时清空)
  */
 export function parseSSEEvent(
   raw: string,
   toolAcc: Map<number, ToolAccEntry>,
+  thinkSplitter?: ThinkTagStreamSplitter,
 ): AdapterEvent[] {
   const events: AdapterEvent[] = [];
   // 收集所有 data: 行
@@ -335,21 +423,16 @@ export function parseSSEEvent(
   if (dataLines.length === 0) return events;
   const data = dataLines.join('\n');
   if (data === '[DONE]') {
-    // flush 累积的 tool_calls
-    for (const [, acc] of toolAcc) {
-      if (acc.id) {
-        let parsed: unknown = {};
-        if (acc.args) {
-          try {
-            parsed = JSON.parse(acc.args);
-          } catch {
-            parsed = { __raw: acc.args };
-          }
-        }
-        events.push({ type: 'tool_use_end', id: acc.id, input: parsed });
+    if (thinkSplitter) {
+      for (const chunk of thinkSplitter.flush()) {
+        events.push(
+          chunk.type === 'thinking'
+            ? { type: 'thinking_delta', thinking: chunk.text }
+            : { type: 'text_delta', text: chunk.text },
+        );
       }
     }
-    toolAcc.clear();
+    events.push(...flushToolAcc(toolAcc));
     return events;
   }
 
@@ -379,27 +462,44 @@ export function parseSSEEvent(
   if (!chunk.choices) return events;
   for (const choice of chunk.choices) {
     const d = choice.delta;
-    if (d.content) events.push({ type: 'text_delta', text: d.content });
+    const contentText = extractDeltaContentText(d.content);
+    if (contentText) {
+      if (thinkSplitter) {
+        for (const piece of thinkSplitter.push(contentText)) {
+          events.push(
+            piece.type === 'thinking'
+              ? { type: 'thinking_delta', thinking: piece.text }
+              : { type: 'text_delta', text: piece.text },
+          );
+        }
+      } else {
+        events.push({ type: 'text_delta', text: contentText });
+      }
+    }
     const reasoningText = d.reasoning_content ?? d.reasoning ?? d.thinking;
     if (reasoningText) events.push({ type: 'thinking_delta', thinking: reasoningText });
 
     if (d.tool_calls) {
       for (const tc of d.tool_calls) {
-        const acc = toolAcc.get(tc.index) ?? { args: '' };
-        // 第一次见到此 index 且 id+name 都到齐时,先 yield start(顺序:start → delta)
-        const tcName = tc.function?.name;
-        if (!acc.id && tc.id && tcName) {
-          acc.id = tc.id;
-          acc.name = tcName;
-          events.push({ type: 'tool_use_start', id: tc.id, name: tcName });
-        } else {
-          // 后续 chunk 只补 id / name(不会有 start)
-          if (tc.id) acc.id = tc.id;
-          if (tcName) acc.name = tcName;
+        const acc = toolAcc.get(tc.index) ?? { args: '', started: false };
+        const tcId = tc.id?.trim() || undefined;
+        const tcName = tc.function?.name?.trim() || undefined;
+
+        if (tcId) acc.id = tcId;
+        if (tcName) acc.name = tcName;
+
+        // 独立 started 状态：无论 id 与 name 同一 chunk 还是分片到达，凑齐后严格先发一次 tool_use_start
+        if (!acc.started && acc.id && acc.name) {
+          acc.started = true;
+          events.push({ type: 'tool_use_start', id: acc.id, name: acc.name });
+          if (acc.args) {
+            events.push({ type: 'tool_use_delta', id: acc.id, input_delta: acc.args });
+          }
         }
+
         if (tc.function?.arguments) {
           acc.args += tc.function.arguments;
-          if (acc.id) {
+          if (acc.started && acc.id) {
             events.push({ type: 'tool_use_delta', id: acc.id, input_delta: tc.function.arguments });
           }
         }
@@ -408,21 +508,16 @@ export function parseSSEEvent(
     }
 
     if (choice.finish_reason) {
-      // 先 flush 残留 tool_use
-      for (const [, acc] of toolAcc) {
-        if (acc.id) {
-          let parsed: unknown = {};
-          if (acc.args) {
-            try {
-              parsed = JSON.parse(acc.args);
-            } catch {
-              parsed = { __raw: acc.args };
-            }
-          }
-          events.push({ type: 'tool_use_end', id: acc.id, input: parsed });
+      if (thinkSplitter) {
+        for (const piece of thinkSplitter.flush()) {
+          events.push(
+            piece.type === 'thinking'
+              ? { type: 'thinking_delta', thinking: piece.text }
+              : { type: 'text_delta', text: piece.text },
+          );
         }
       }
-      toolAcc.clear();
+      events.push(...flushToolAcc(toolAcc));
       events.push({ type: 'done', stopReason: choice.finish_reason });
     }
   }

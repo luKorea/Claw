@@ -8,6 +8,7 @@ vi.mock('@/hooks/useConversations', () => ({
 
 vi.mock('@/hooks/useChat', () => ({
   useChat: vi.fn(),
+  cancelActiveChatStream: vi.fn(),
 }));
 
 vi.mock('@/lib/workstation', async (importOriginal) => {
@@ -19,9 +20,11 @@ vi.mock('@/lib/workstation', async (importOriginal) => {
 });
 
 import { CommandPalette } from '@/components/command/CommandPalette';
-import { useChat } from '@/hooks/useChat';
+import { cancelActiveChatStream, useChat } from '@/hooks/useChat';
 import { useConversations } from '@/hooks/useConversations';
 import { searchMessages } from '@/lib/workstation';
+import { useChatStore } from '@/stores/chat';
+import { useSettingsStore } from '@/stores/settings';
 import { resetAgentsStoreForTest, useAgentsStore } from '@/stores/agents';
 import {
   resetKnowledgeStoreForTest,
@@ -40,6 +43,7 @@ import {
 
 const mockedUseConversations = vi.mocked(useConversations);
 const mockedUseChat = vi.mocked(useChat);
+const mockedCancelActiveChatStream = vi.mocked(cancelActiveChatStream);
 const mockedSearchMessages = vi.mocked(searchMessages);
 
 describe('CommandPalette (⌘+K)', () => {
@@ -59,6 +63,10 @@ describe('CommandPalette (⌘+K)', () => {
     createNew.mockReset();
     updateConv.mockReset();
     onOpenSettings.mockReset();
+    mockedCancelActiveChatStream.mockReset();
+    useChatStore.setState({ isStreaming: false });
+    useSettingsStore.setState({ theme: 'light' });
+    document.documentElement.classList.remove('dark');
     mockedSearchMessages.mockReset();
     mockedSearchMessages.mockResolvedValue([]);
 
@@ -218,5 +226,32 @@ describe('CommandPalette (⌘+K)', () => {
 
     expect(useWorkstationStore.getState().activeNavView).toBe('media');
     expect(useMediaStore.getState().activeTab).toBe('image');
+  });
+
+  it('流式期通过命令面板切换会话会先调用 cancelActiveChatStream，且 system 深色主题可一键切浅色', async () => {
+    useChatStore.setState({ isStreaming: true });
+    document.documentElement.classList.add('dark');
+    useSettingsStore.setState({ theme: 'system' });
+    useWorkstationStore.setState({ commandPaletteOpen: true });
+
+    render(<CommandPalette onOpenSettings={onOpenSettings} />);
+
+    // 切会话先中止流
+    fireEvent.click(screen.getByText('Claw 架构重构讨论'));
+    await waitFor(() => {
+      expect(mockedCancelActiveChatStream).toHaveBeenCalledTimes(1);
+      expect(selectConversation).toHaveBeenCalledWith('conv-1');
+    });
+
+    // 重开命令面板切换主题
+    act(() => {
+      useWorkstationStore.setState({ commandPaletteOpen: true });
+    });
+    const input = screen.getByPlaceholderText(/搜索历史消息/);
+    fireEvent.change(input, { target: { value: '主题' } });
+    fireEvent.click(screen.getByText('切换到浅色主题'));
+    expect(useSettingsStore.getState().theme).toBe('light');
+
+    document.documentElement.classList.remove('dark');
   });
 });

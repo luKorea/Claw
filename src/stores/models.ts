@@ -98,6 +98,27 @@ export const useModelsStore = create<ModelsState>()(
           Object.entries(s.byProvider).map(([k, v]) => [k, { ids: v.ids, fetchedAt: v.fetchedAt }]),
         ) as Record<StaticProviderId, ProviderModelState>,
       }),
+      // 水合时补齐默认 loading/error 与全部静态 Provider 槽位，避免 error 变成 undefined
+      merge: (persistedState, currentState) => {
+        const persisted = persistedState as Partial<ModelsState> | undefined;
+        const savedByProvider = persisted?.byProvider;
+        const mergedByProvider = initialByProvider();
+        for (const p of ALL_PROVIDER_IDS) {
+          const entry = savedByProvider?.[p] as Partial<ProviderModelState> | undefined;
+          mergedByProvider[p] = {
+            ids: Array.isArray(entry?.ids)
+              ? entry.ids.filter((id): id is string => typeof id === 'string')
+              : [],
+            loading: false,
+            error: null,
+            fetchedAt: typeof entry?.fetchedAt === 'number' ? entry.fetchedAt : null,
+          };
+        }
+        return {
+          ...currentState,
+          byProvider: mergedByProvider,
+        };
+      },
     },
   ),
 );

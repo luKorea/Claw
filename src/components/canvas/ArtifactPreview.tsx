@@ -20,16 +20,23 @@ import {
   buildArtifactFilename,
   buildHtmlSandboxDoc,
   buildReactSandboxDoc,
+  buildSafeShikiLineFragments,
   buildSvgSandboxDoc,
+  DARK_MERMAID_THEME_VARS,
+  enqueueMermaidRender,
   getArtifactKindLabel,
   groupArtifactsByTitle,
+  LIGHT_MERMAID_THEME_VARS,
   parseCsvTable,
-  sanitizeSvgElement,
+  sanitizeMermaidSvg,
 } from '@/components/canvas/canvas-utils';
 import { Markdown } from '@/components/chat/Markdown';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { Spinner } from '@/components/ui/spinner';
+import { saveTextFileWithDialog } from '@/lib/file-export';
+import { highlightCodeToHtml } from '@/lib/shiki-highlighter';
 import { cn } from '@/lib/utils';
 import { useArtifactsStore } from '@/stores/artifacts';
 import { useChatStore } from '@/stores/chat';
@@ -40,56 +47,6 @@ import type { ArtifactItem } from '@/types/workstation';
 type ViewMode = 'preview' | 'code';
 
 let mermaidRenderCounter = 0;
-
-const LIGHT_MERMAID_THEME_VARS = {
-  background: 'transparent',
-  mainBkg: '#ffffff',
-  nodeBorder: '#d4d4d4',
-  nodeTextColor: '#1f1f1f',
-  primaryColor: '#ffffff',
-  primaryTextColor: '#1f1f1f',
-  primaryBorderColor: '#d4d4d4',
-  secondaryColor: '#f5f5f5',
-  tertiaryColor: '#fafafa',
-  lineColor: '#737373',
-  textColor: '#1f1f1f',
-  actorBkg: '#ffffff',
-  actorBorder: '#d4d4d4',
-  actorTextColor: '#1f1f1f',
-  signalColor: '#525252',
-  signalTextColor: '#1f1f1f',
-  noteBkgColor: '#f5f5f5',
-  noteBorderColor: '#d4d4d4',
-  noteTextColor: '#262626',
-  edgeLabelBackground: '#f7f7f7',
-  clusterBkg: '#f7f7f7',
-  clusterBorder: '#e5e5e5',
-} as const;
-
-const DARK_MERMAID_THEME_VARS = {
-  background: 'transparent',
-  mainBkg: '#262626',
-  nodeBorder: '#525252',
-  nodeTextColor: '#f5f5f5',
-  primaryColor: '#262626',
-  primaryTextColor: '#f5f5f5',
-  primaryBorderColor: '#525252',
-  secondaryColor: '#1f1f1f',
-  tertiaryColor: '#1c1c1c',
-  lineColor: '#a3a3a3',
-  textColor: '#f5f5f5',
-  actorBkg: '#262626',
-  actorBorder: '#525252',
-  actorTextColor: '#f5f5f5',
-  signalColor: '#d4d4d4',
-  signalTextColor: '#f5f5f5',
-  noteBkgColor: '#1f1f1f',
-  noteBorderColor: '#525252',
-  noteTextColor: '#e5e5e5',
-  edgeLabelBackground: '#1f1f1f',
-  clusterBkg: '#1c1c1c',
-  clusterBorder: '#404040',
-} as const;
 
 function readDomDarkClass(): boolean {
   if (typeof document === 'undefined') return false;
@@ -120,19 +77,44 @@ function useIsDarkTheme(): boolean {
   return domDark;
 }
 
-/** 懒加载 Mermaid SVG 渲染器（strict 安全模式 + 与聊天消息一致的中性主题 + 缩放控制）。 */
+function readSvgNaturalSize(svgEl: SVGElement): { width: number; height: number } | null {
+  const viewBox = svgEl.getAttribute('viewBox');
+  if (viewBox) {
+    const parts = viewBox
+      .trim()
+      .split(/[\s,]+/)
+      .map(Number);
+    if (parts.length === 4 && Number.isFinite(parts[2]) && Number.isFinite(parts[3])) {
+      if (parts[2]! > 0 && parts[3]! > 0) {
+        return { width: parts[2]!, height: parts[3]! };
+      }
+    }
+  }
+  const wAttr = Number.parseFloat(svgEl.getAttribute('width') ?? '');
+  const hAttr = Number.parseFloat(svgEl.getAttribute('height') ?? '');
+  if (Number.isFinite(wAttr) && Number.isFinite(hAttr) && wAttr > 0 && hAttr > 0) {
+    return { width: wAttr, height: hAttr };
+  }
+  return null;
+}
+
+/** 懒加载 Mermaid SVG 渲染器（全局串行队列 + 局部 renderId 清理 + 标准 transform: scale() 缩放）。 */
 function MermaidArtifactRenderer({ content, isDark }: { content: string; isDark: boolean }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [rendering, setRendering] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [zoom, setZoom] = useState(100);
+  const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     setRendering(true);
     setError(null);
 
-    const renderDiagram = async () => {
+    void enqueueMermaidRender(async () => {
+      if (cancelled) return;
+      mermaidRenderCounter += 1;
+      const renderId = `claw_mermaid_${mermaidRenderCounter}`;
       try {
         const mermaidMod = await import('mermaid');
         const mermaid = mermaidMod.default;
@@ -140,16 +122,16 @@ function MermaidArtifactRenderer({ content, isDark }: { content: string; isDark:
           startOnLoad: false,
           securityLevel: 'strict',
           theme: 'base',
+          suppressErrorRendering: true,
           themeVariables: isDark ? DARK_MERMAID_THEME_VARS : LIGHT_MERMAID_THEME_VARS,
         });
-        mermaidRenderCounter += 1;
-        const renderId = `claw_mermaid_${mermaidRenderCounter}`;
+
         const { svg } = await mermaid.render(renderId, content);
         if (cancelled) return;
 
         const container = containerRef.current;
         if (container) {
-          const cleanSvg = sanitizeSvgElement(svg);
+          const cleanSvg = sanitizeMermaidSvg(svg);
           if (cleanSvg) {
             const imported = document.importNode(cleanSvg, true);
             const prevStyle = imported.getAttribute('style');
@@ -157,6 +139,7 @@ function MermaidArtifactRenderer({ content, isDark }: { content: string; isDark:
               'style',
               `${prevStyle ? `${prevStyle};` : ''}max-width:100%;height:auto;`,
             );
+            setNaturalSize(readSvgNaturalSize(imported));
             container.replaceChildren(imported);
           } else {
             throw new Error('Mermaid 返回了无效的 SVG 结构');
@@ -169,17 +152,25 @@ function MermaidArtifactRenderer({ content, isDark }: { content: string; isDark:
         setRendering(false);
       } finally {
         if (typeof document !== 'undefined') {
-          document.getElementById(`dclaw_mermaid_${mermaidRenderCounter}`)?.remove();
+          document.getElementById(`d${renderId}`)?.remove();
         }
       }
-    };
-
-    void renderDiagram();
+    });
 
     return () => {
       cancelled = true;
     };
   }, [content, isDark]);
+
+  const scale = zoom / 100;
+  const isScaled = zoom !== 100;
+  const scaledWrapperStyle: React.CSSProperties | undefined =
+    isScaled && naturalSize
+      ? {
+          width: `${Math.ceil(naturalSize.width * scale)}px`,
+          height: `${Math.ceil(naturalSize.height * scale)}px`,
+        }
+      : undefined;
 
   return (
     <div className="flex min-h-[260px] flex-1 flex-col overflow-hidden bg-surface-subtle/50 dark:bg-[#1a1a1a]">
@@ -239,14 +230,31 @@ function MermaidArtifactRenderer({ content, isDark }: { content: string; isDark:
           </div>
         )}
         <div
-          ref={containerRef}
-          data-testid="mermaid-svg-host"
-          style={zoom !== 100 ? { zoom: `${zoom}%` } : undefined}
+          style={scaledWrapperStyle}
           className={cn(
-            'flex flex-1 items-center justify-center',
+            'relative mx-auto',
+            !isScaled && 'flex w-full flex-1 items-center justify-center',
             (rendering || error) && 'hidden',
           )}
-        />
+        >
+          <div
+            ref={containerRef}
+            data-testid="mermaid-svg-host"
+            style={
+              isScaled
+                ? {
+                    transform: `scale(${scale})`,
+                    transformOrigin: 'top left',
+                    width: naturalSize ? `${naturalSize.width}px` : undefined,
+                  }
+                : undefined
+            }
+            className={cn(
+              'flex items-center justify-center',
+              !isScaled && 'w-full',
+            )}
+          />
+        </div>
       </div>
     </div>
   );
@@ -358,18 +366,95 @@ function CsvArtifactRenderer({ content }: { content: string }) {
   );
 }
 
-/** 带行号与默认自动换行的源码视图。 */
-function CodeArtifactView({ content, language }: { content: string; language?: string | null }) {
+/** 渲染单行净化后的 Shiki DOM 片段（无 dangerouslySetInnerHTML）。 */
+function ShikiHighlightedLine({
+  fragment,
+  fallback,
+  softWrap,
+}: {
+  fragment: DocumentFragment | null;
+  fallback: string;
+  softWrap: boolean;
+}) {
+  const ref = useRef<HTMLSpanElement | null>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !fragment) return;
+    el.replaceChildren(fragment.cloneNode(true));
+  }, [fragment]);
+
+  return (
+    <span
+      ref={ref}
+      className={cn(
+        'min-w-0',
+        softWrap
+          ? 'whitespace-pre-wrap break-words [overflow-wrap:anywhere]'
+          : 'whitespace-pre',
+      )}
+    >
+      {fragment ? null : fallback || ' '}
+    </span>
+  );
+}
+
+/** 带 Shiki 语法高亮、行号与默认自动换行的源码视图。 */
+function CodeArtifactView({
+  content,
+  language,
+  isDark,
+}: {
+  content: string;
+  language?: string | null;
+  isDark: boolean;
+}) {
   const lines = useMemo(() => content.replace(/\r\n/g, '\n').split('\n'), [content]);
   const [softWrap, setSoftWrap] = useState(true);
+  const [highlightedHtml, setHighlightedHtml] = useState<string | null>(null);
+  const lang = (language || 'text').trim() || 'text';
+  const theme: 'light' | 'dark' = isDark ? 'dark' : 'light';
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!content) {
+      setHighlightedHtml(null);
+      return;
+    }
+    void highlightCodeToHtml(content, lang, theme)
+      .then((html) => {
+        if (!cancelled) setHighlightedHtml(html);
+      })
+      .catch(() => {
+        if (!cancelled) setHighlightedHtml(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [content, lang, theme]);
+
+  const highlightedFragments = useMemo(
+    () => (highlightedHtml ? buildSafeShikiLineFragments(highlightedHtml) : null),
+    [highlightedHtml],
+  );
 
   return (
     <div
       data-testid="artifact-code-view"
-      className="flex min-h-0 flex-1 flex-col overflow-hidden bg-zinc-950 text-zinc-100 whitespace-pre-wrap break-words"
+      className={cn(
+        'flex min-h-0 flex-1 flex-col overflow-hidden whitespace-pre-wrap break-words',
+        isDark ? 'bg-[#141414] text-zinc-100' : 'bg-[#fafafa] text-zinc-900',
+      )}
     >
-      <div className="flex items-center justify-between gap-2 border-b border-zinc-800 px-3 py-1.5 text-[11px] text-zinc-400">
-        <span className="truncate font-mono">{language || 'text'}</span>
+      <div
+        className={cn(
+          'flex items-center justify-between gap-2 border-b px-3 py-1.5 text-[11px]',
+          isDark
+            ? 'border-zinc-800 bg-[#1a1a1a] text-zinc-400'
+            : 'border-border/75 bg-surface-subtle text-muted-foreground',
+        )}
+      >
+        <span className="truncate font-mono">{lang}</span>
         <div className="flex shrink-0 items-center gap-2">
           <span className="tabular-nums">
             {lines.length} 行 · {content.length} 字符
@@ -381,8 +466,8 @@ function CodeArtifactView({ content, language }: { content: string; language?: s
             className={cn(
               'inline-flex cursor-pointer items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px] transition-colors',
               softWrap
-                ? 'border-zinc-700 bg-zinc-800 text-zinc-100'
-                : 'border-zinc-800 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200',
+                ? 'border-primary/35 bg-primary/12 text-accent-foreground'
+                : 'border-border/70 text-muted-foreground hover:bg-muted hover:text-foreground',
             )}
           >
             <WrapTextIcon className="size-3" />
@@ -393,19 +478,14 @@ function CodeArtifactView({ content, language }: { content: string; language?: s
       <div className="min-h-0 flex-1 overflow-auto p-3 font-mono text-xs leading-relaxed">
         {lines.map((line, idx) => (
           <div key={idx} className="grid grid-cols-[2rem_minmax(0,1fr)] gap-2">
-            <span className="text-right text-[11px] text-zinc-600 tabular-nums select-none">
+            <span className="text-right text-[11px] text-muted-foreground/60 tabular-nums select-none">
               {idx + 1}
             </span>
-            <span
-              className={cn(
-                'min-w-0',
-                softWrap
-                  ? 'whitespace-pre-wrap break-words [overflow-wrap:anywhere]'
-                  : 'whitespace-pre',
-              )}
-            >
-              {line || ' '}
-            </span>
+            <ShikiHighlightedLine
+              fragment={highlightedFragments?.[idx] ?? null}
+              fallback={line}
+              softWrap={softWrap}
+            />
           </div>
         ))}
       </div>
@@ -466,7 +546,13 @@ function renderArtifactPreviewBody(artifact: ArtifactItem, isDark: boolean) {
         </div>
       );
     case 'code':
-      return <CodeArtifactView content={artifact.content} language={artifact.language} />;
+      return (
+        <CodeArtifactView
+          content={artifact.content}
+          language={artifact.language}
+          isDark={isDark}
+        />
+      );
   }
 }
 
@@ -488,6 +574,7 @@ export function ArtifactPreview() {
   const [viewMode, setViewMode] = useState<ViewMode>('preview');
   const [copied, setCopied] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 
   const hasLoadedConversation = conversationId !== null && conversationId in byConversation;
 
@@ -535,18 +622,15 @@ export function ArtifactPreview() {
     }
   };
 
-  const handleDownload = () => {
+  const handleDownload = async () => {
     if (!activeArtifact) return;
     const filename = buildArtifactFilename(activeArtifact);
-    const blob = new Blob([activeArtifact.content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    const ext = filename.includes('.') ? filename.split('.').pop() ?? 'txt' : 'txt';
+    await saveTextFileWithDialog({
+      defaultPath: filename,
+      content: activeArtifact.content,
+      filters: [{ name: getArtifactKindLabel(activeArtifact.kind), extensions: [ext] }],
+    });
   };
 
   const handleDelete = async () => {
@@ -618,7 +702,7 @@ export function ArtifactPreview() {
         </div>
       )}
 
-      {/* 当前 Artifact 标题、版本胶囊与操作栏（无嵌套外框，与下方预览舞台一体衔接） */}
+      {/* 当前 Artifact 标题、版本胶囊与操作栏 */}
       <div className="flex shrink-0 flex-col gap-2 border-b border-border/70 bg-card/90 px-3 py-2">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
@@ -705,7 +789,7 @@ export function ArtifactPreview() {
               variant="ghost"
               size="sm"
               className="claw-press h-7 gap-1 px-2 text-xs"
-              onClick={handleCopy}
+              onClick={() => void handleCopy()}
               title="复制内容"
             >
               {copied ? <CheckIcon className="size-3.5 text-emerald-500" /> : <CopyIcon className="size-3.5" />}
@@ -716,7 +800,7 @@ export function ArtifactPreview() {
               variant="ghost"
               size="sm"
               className="claw-press h-7 gap-1 px-2 text-xs"
-              onClick={handleDownload}
+              onClick={() => void handleDownload()}
               title="下载文件"
             >
               <DownloadIcon className="size-3.5" />
@@ -727,7 +811,7 @@ export function ArtifactPreview() {
               variant="ghost"
               size="icon-sm"
               className="claw-press size-7 text-muted-foreground hover:text-destructive"
-              onClick={handleDelete}
+              onClick={() => setConfirmDeleteOpen(true)}
               disabled={deleting}
               aria-label="删除 Artifact"
               title="删除 Artifact"
@@ -744,11 +828,25 @@ export function ArtifactPreview() {
         className="claw-panel-enter flex min-h-0 flex-1 flex-col overflow-hidden"
       >
         {viewMode === 'code' ? (
-          <CodeArtifactView content={activeArtifact.content} language={activeArtifact.language} />
+          <CodeArtifactView
+            content={activeArtifact.content}
+            language={activeArtifact.language || activeArtifact.kind}
+            isDark={isDark}
+          />
         ) : (
           renderArtifactPreviewBody(activeArtifact, isDark)
         )}
       </div>
+
+      <ConfirmDialog
+        open={confirmDeleteOpen}
+        onOpenChange={setConfirmDeleteOpen}
+        title={`删除 Artifact「${activeArtifact.title}」`}
+        description={`将永久删除 v${activeArtifact.version} 版本的 Artifact，此操作不可撤销。`}
+        confirmText="删除"
+        destructive
+        onConfirm={handleDelete}
+      />
     </div>
   );
 }

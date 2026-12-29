@@ -8,6 +8,7 @@ import {
   ImagePlusIcon,
   Maximize2Icon,
   PanelLeftOpenIcon,
+  PauseCircleIcon,
   PlayIcon,
   RefreshCwIcon,
   RotateCcwIcon,
@@ -21,6 +22,7 @@ import { cn } from '@/lib/utils';
 
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { Spinner } from '@/components/ui/spinner';
 
 import {
@@ -35,6 +37,8 @@ export interface MediaArtboardStageProps {
   item: MediaGeneration | null;
   submitting: boolean;
   sidebarCollapsed: boolean;
+  pollingPaused?: boolean;
+  pollingTimedOut?: boolean;
   onExpandSidebar: () => void;
   onOpenDefaultModelSettings: () => void;
   onPickStarterPrompt: (prompt: string) => void;
@@ -42,7 +46,10 @@ export interface MediaArtboardStageProps {
   onHandoffToVideo: (url: string, prompt: string) => void;
   onUseAsReference: (url: string) => void;
   onReuseParams: (item: MediaGeneration) => void;
+  onRetryItem?: (item: MediaGeneration) => Promise<void> | void;
   onPollVideo: (id: string) => Promise<void> | void;
+  onCancelPolling?: (id: string) => void;
+  onResumePolling?: (id: string) => Promise<void> | void;
   onDownload: (url: string, suggestedName: string) => Promise<void> | void;
   onCopyPrompt: (prompt: string) => Promise<void> | void;
   onDelete: (id: string) => Promise<void> | void;
@@ -58,6 +65,8 @@ export function MediaArtboardStage({
   item,
   submitting,
   sidebarCollapsed,
+  pollingPaused = false,
+  pollingTimedOut = false,
   onExpandSidebar,
   onOpenDefaultModelSettings,
   onPickStarterPrompt,
@@ -65,16 +74,21 @@ export function MediaArtboardStage({
   onHandoffToVideo,
   onUseAsReference,
   onReuseParams,
+  onRetryItem,
   onPollVideo,
+  onCancelPolling,
+  onResumePolling,
   onDownload,
   onCopyPrompt,
   onDelete,
 }: MediaArtboardStageProps) {
   const isImage = kind === 'image';
   const [variantIdx, setVariantIdx] = useState(0);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 
   useEffect(() => {
     setVariantIdx(0);
+    setConfirmDeleteOpen(false);
   }, [item?.id]);
 
   const outputs = item?.outputUrls ?? [];
@@ -270,7 +284,7 @@ export function MediaArtboardStage({
                 title="删除该作品"
                 aria-label={isImage ? '删除作品' : '删除视频'}
                 className="size-7 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                onClick={() => void onDelete(item.id)}
+                onClick={() => setConfirmDeleteOpen(true)}
               >
                 <Trash2Icon className="size-3.5" />
               </Button>
@@ -364,25 +378,58 @@ export function MediaArtboardStage({
         ) : isRunning ? (
           <div className="relative flex w-full max-w-md flex-col items-center gap-4 rounded-2xl border border-border/80 bg-card/95 p-7 text-center shadow-xs">
             {item.kind === 'video' && (
-              <button
-                type="button"
-                aria-label="刷新任务进度"
-                title="手动刷新渲染进度"
-                onClick={() => void onPollVideo(item.id)}
-                className="inline-flex items-center gap-1 self-end rounded-lg border border-border bg-background px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:border-primary/45 hover:text-primary cursor-pointer"
-              >
-                <RefreshCwIcon className="size-3" />
-                <span>刷新进度</span>
-              </button>
+              <div className="flex w-full items-center justify-end gap-1.5">
+                {(pollingPaused || pollingTimedOut) && onResumePolling ? (
+                  <button
+                    type="button"
+                    aria-label="恢复自动轮询"
+                    title="恢复每 2 秒自动轮询任务进度"
+                    onClick={() => void onResumePolling(item.id)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-primary/40 bg-primary/10 px-2 py-1 text-[11px] font-medium text-primary transition-colors hover:bg-primary/15 cursor-pointer"
+                  >
+                    <PlayIcon className="size-3" />
+                    <span>恢复轮询</span>
+                  </button>
+                ) : (
+                  onCancelPolling && (
+                    <button
+                      type="button"
+                      aria-label="停止自动轮询"
+                      title="暂停自动轮询进度"
+                      onClick={() => onCancelPolling(item.id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-border bg-background px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:border-destructive/45 hover:text-destructive cursor-pointer"
+                    >
+                      <PauseCircleIcon className="size-3" />
+                      <span>停止轮询</span>
+                    </button>
+                  )
+                )}
+                <button
+                  type="button"
+                  aria-label="刷新任务进度"
+                  title="手动刷新渲染进度"
+                  onClick={() => void onPollVideo(item.id)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-border bg-background px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:border-primary/45 hover:text-primary cursor-pointer"
+                >
+                  <RefreshCwIcon className="size-3" />
+                  <span>刷新进度</span>
+                </button>
+              </div>
             )}
             <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <Spinner className="size-4 text-primary" />
+              {!(pollingPaused || pollingTimedOut) && (
+                <Spinner className="size-4 text-primary" />
+              )}
               <span>
-                {item.status === 'queued'
-                  ? '排队等待算力…'
-                  : item.kind === 'video'
-                    ? '正在渲染视频帧…'
-                    : '正在绘制图像…'}
+                {pollingTimedOut
+                  ? '自动轮询已超时'
+                  : pollingPaused
+                    ? '已暂停自动轮询'
+                    : item.status === 'queued'
+                      ? '排队等待算力…'
+                      : item.kind === 'video'
+                        ? '正在渲染视频帧…'
+                        : '正在绘制图像…'}
               </span>
               <span className="font-mono text-sm text-primary tabular-nums">
                 {progress}%
@@ -401,6 +448,16 @@ export function MediaArtboardStage({
                 style={{ width: `${Math.max(progress, 8)}%` }}
               />
             </div>
+            {pollingTimedOut && (
+              <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] leading-relaxed text-amber-700 dark:text-amber-300">
+                自动轮询已超过 10 分钟并暂停，远端任务可能仍在处理中，可点击「恢复轮询」或「刷新进度」继续查询。
+              </p>
+            )}
+            {pollingPaused && !pollingTimedOut && (
+              <p className="rounded-lg border border-border/70 bg-muted/40 px-3 py-1.5 text-[11px] leading-relaxed text-muted-foreground">
+                已停止自动轮询（不会取消远端已提交任务），需要时可点击「恢复轮询」或「刷新进度」。
+              </p>
+            )}
             <p className="line-clamp-2 text-xs text-muted-foreground">{item.prompt}</p>
           </div>
         ) : isFailed ? (
@@ -411,15 +468,28 @@ export function MediaArtboardStage({
             <p className="text-xs leading-relaxed text-muted-foreground">
               {item.errorMessage || '远端服务返回异常，请检查模型配置后重试'}
             </p>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => onReuseParams(item)}
-            >
-              <RotateCcwIcon className="size-3.5" />
-              回填参数重试
-            </Button>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {onRetryItem && (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={submitting}
+                  onClick={() => void onRetryItem(item)}
+                >
+                  <RefreshCwIcon className="size-3.5" />
+                  重试生成
+                </Button>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => onReuseParams(item)}
+              >
+                <RotateCcwIcon className="size-3.5" />
+                回填参数重试
+              </Button>
+            </div>
           </div>
         ) : item.kind === 'video' ? (
           <div className="flex min-h-0 w-full flex-1 flex-col items-center justify-center gap-2 sm:gap-3">
@@ -514,6 +584,24 @@ export function MediaArtboardStage({
         )}
         </div>
       </div>
+
+      <ConfirmDialog
+        open={confirmDeleteOpen && Boolean(item)}
+        onOpenChange={setConfirmDeleteOpen}
+        title={isImage ? '确认删除图像作品？' : '确认删除视频作品？'}
+        description={
+          item
+            ? `删除后将永久移除「${item.prompt.slice(0, 48)}${item.prompt.length > 48 ? '…' : ''}」及其本地记录，无法恢复。`
+            : '删除后无法恢复。'
+        }
+        confirmText="删除"
+        destructive
+        onConfirm={async () => {
+          if (item) {
+            await onDelete(item.id);
+          }
+        }}
+      />
     </>
   );
 }

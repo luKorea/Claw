@@ -1,6 +1,11 @@
 import { create } from 'zustand';
 
-import { listLocalSkills, readSkillContent, saveLocalSkill } from '@/lib/workstation';
+import {
+  deleteLocalSkill,
+  listLocalSkills,
+  readSkillContent,
+  saveLocalSkill,
+} from '@/lib/workstation';
 import type { SkillSummary } from '@/types/workstation';
 
 export interface SkillsState {
@@ -21,6 +26,7 @@ export interface SkillsState {
     body: string,
     workspaceRoot?: string | null,
   ) => Promise<SkillSummary>;
+  deleteSkill: (path: string) => Promise<void>;
 }
 
 export const useSkillsStore = create<SkillsState>((set, get) => ({
@@ -79,6 +85,23 @@ export const useSkillsStore = create<SkillsState>((set, get) => ({
       error: null,
     }));
     return saved;
+  },
+
+  deleteSkill: async (path) => {
+    await deleteLocalSkill(path);
+    set((s) => {
+      const target = s.skills.find((item) => item.path === path);
+      const nextCache = { ...s.contentCache };
+      delete nextCache[path];
+      return {
+        skills: s.skills.filter((item) => item.path !== path),
+        selectedSkillNames: target
+          ? s.selectedSkillNames.filter((name) => name !== target.name)
+          : s.selectedSkillNames,
+        contentCache: nextCache,
+        error: null,
+      };
+    });
   },
 }));
 

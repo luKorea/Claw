@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::db;
 use crate::error::{AppError, AppResult};
+use crate::util::{enriched_path, Utf8StreamDecoder};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const CONNECTION_TEST_TIMEOUT_CAP: Duration = Duration::from_secs(15);
@@ -1013,12 +1014,26 @@ fn initialize_request_payload(id: i64) -> Value {
     })
 }
 
+fn resolve_stdio_working_directory(configured: Option<&str>) -> Option<std::path::PathBuf> {
+    configured
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::home_dir)
+}
+
 async fn open_pooled_stdio_client(server: &StoredMcpServer) -> Result<PooledStdioClient, String> {
     let mut command = Command::new(&server.command);
     command.args(&server.args);
-    if let Some(working_directory) = &server.working_directory {
-        command.current_dir(working_directory);
+    if let Some(working_directory) =
+        resolve_stdio_working_directory(server.working_directory.as_deref())
+    {
+        if working_directory.is_dir() {
+            command.current_dir(working_directory);
+        }
     }
+    // 为打包后的 .app 注入 Homebrew/nvm/volta/cargo 等完整 PATH（用户显式配置的 server.env 可覆盖）
+    command.env("PATH", enriched_path());
     for (key, value) in &server.env {
         command.env(key, value);
     }
@@ -1363,6 +1378,7 @@ fn next_sse_separator(buffer: &str) -> Option<(usize, usize)> {
 async fn wait_sse_event(
     resp: &mut reqwest::Response,
     buffer: &mut String,
+    decoder: &mut Utf8StreamDecoder,
 ) -> Result<(Option<String>, String), String> {
     loop {
         if let Some((pos, sep_len)) = next_sse_separator(buffer) {
@@ -1378,8 +1394,18 @@ async fn wait_sse_event(
             .await
             .map_err(|e| format!("MCP SSE stream read failed: {e}"))?
         {
-            Some(chunk) => buffer.push_str(&String::from_utf8_lossy(&chunk)),
-            None => return Err("MCP SSE stream closed before response arrived.".to_string()),
+            Some(chunk) => buffer.push_str(&decoder.push(&chunk)),
+            None => {
+                buffer.push_str(&decoder.finish());
+                if !buffer.trim().is_empty() {
+                    let tail = std::mem::take(buffer);
+                    let parsed = parse_sse_block(&tail);
+                    if !parsed.1.is_empty() || parsed.0.is_some() {
+                        return Ok(parsed);
+                    }
+                }
+                return Err("MCP SSE stream closed before response arrived.".to_string());
+            }
         }
     }
 }
@@ -1387,10 +1413,11 @@ async fn wait_sse_event(
 async fn wait_sse_rpc_response(
     resp: &mut reqwest::Response,
     buffer: &mut String,
+    decoder: &mut Utf8StreamDecoder,
     expected_id: i64,
 ) -> Result<Value, String> {
     loop {
-        let (_, data) = wait_sse_event(resp, buffer).await?;
+        let (_, data) = wait_sse_event(resp, buffer, decoder).await?;
         let trimmed = data.trim();
         if trimmed.is_empty() {
             continue;
@@ -1435,8 +1462,9 @@ async fn sse_rpc_request(
     }
 
     let mut buffer = String::new();
+    let mut decoder = Utf8StreamDecoder::new();
     let post_url = loop {
-        let (ev, data) = wait_sse_event(&mut sse_resp, &mut buffer).await?;
+        let (ev, data) = wait_sse_event(&mut sse_resp, &mut buffer, &mut decoder).await?;
         if ev.as_deref() == Some("endpoint") && !data.trim().is_empty() {
             break resolve_sse_endpoint(sse_url, &data);
         }
@@ -1453,7 +1481,7 @@ async fn sse_rpc_request(
     if !init_resp.status().is_success() {
         return Err(format!("MCP SSE initialize returned {}", init_resp.status()));
     }
-    let init_result = wait_sse_rpc_response(&mut sse_resp, &mut buffer, 1).await?;
+    let init_result = wait_sse_rpc_response(&mut sse_resp, &mut buffer, &mut decoder, 1).await?;
 
     let _ = client
         .post(&post_url)
@@ -1482,7 +1510,7 @@ async fn sse_rpc_request(
         return Err(format!("MCP SSE RPC returned {}", call_resp.status()));
     }
 
-    let result = wait_sse_rpc_response(&mut sse_resp, &mut buffer, 2).await?;
+    let result = wait_sse_rpc_response(&mut sse_resp, &mut buffer, &mut decoder, 2).await?;
     Ok((init_result, result))
 }
 

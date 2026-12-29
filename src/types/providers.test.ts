@@ -13,6 +13,7 @@ import {
   isCustomModelId,
   listModelsByProvider,
   makeCustomModelId,
+  migrateLegacyModelId,
   parseCustomModelId,
   resolveConfiguredModel,
 } from '@/types/providers';
@@ -62,11 +63,13 @@ describe('types/providers', () => {
   });
 
   describe('getModelInfo', () => {
-    it('已知 model 返回完整信息', () => {
-      const m = getModelInfo('claude-opus-4-8');
+    it('已知 model 返回完整信息且 MiniMax-M2.5 支持思考', () => {
+      const m = getModelInfo('claude-opus-4-6');
       expect(m).not.toBeNull();
       expect(m?.provider).toBe('anthropic');
       expect(m?.supportsThinking).toBe(true);
+      expect(getModelInfo('MiniMax-M2.5')?.supportsThinking).toBe(true);
+      expect(migrateLegacyModelId('claude-opus-4-8')).toBe('claude-opus-4-6');
     });
 
     it('未知 model 返回 null(不抛错)', () => {
@@ -124,7 +127,7 @@ describe('types/providers', () => {
 
   describe('configured model fallback', () => {
     it('getFirstModelForProvider 返回 provider 首个模型', () => {
-      expect(getFirstModelForProvider('anthropic')?.id).toBe('claude-opus-4-8');
+      expect(getFirstModelForProvider('anthropic')?.id).toBe('claude-opus-4-6');
       expect(getFirstModelForProvider('minimaxi')?.id).toBe('MiniMax-M2.7');
     });
 
@@ -140,7 +143,7 @@ describe('types/providers', () => {
 
     it('preferred 所属 provider 未配置时回退到首个已配置 provider', () => {
       const configured = new Set<StaticProviderId>(['anthropic']);
-      expect(resolveConfiguredModel('MiniMax-M2.7', configured)).toBe('claude-opus-4-8');
+      expect(resolveConfiguredModel('MiniMax-M2.7', configured)).toBe('claude-opus-4-6');
     });
 
     it('无任何已配置 provider 时返回 null', () => {

@@ -109,4 +109,13 @@ describe('UpdatePrompt', () => {
 
     expect(mockedRelaunchForUpdate).toHaveBeenCalledTimes(1);
   });
+
+  it('更新说明支持 Markdown 渲染', () => {
+    const update = makeUpdate('0.4.0');
+    update.body = '### 更新亮点\n\n- 新增 **Shiki 高亮**';
+    render(<UpdatePrompt externalUpdate={update} />);
+
+    expect(screen.getByText('更新亮点').tagName).toBe('H3');
+    expect(screen.getByText('Shiki 高亮').tagName).toBe('STRONG');
+  });
 });

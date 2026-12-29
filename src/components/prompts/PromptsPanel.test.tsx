@@ -89,4 +89,33 @@ describe('components/prompts/PromptsPanel', () => {
     const buttons = screen.getAllByRole('button');
     expect(buttons.length).toBeGreaterThan(0);
   });
+
+  it('初始新建态点击「取消」正常退出新建并返回详情占位，且支持快捷插入模板变量', () => {
+    mockedUsePrompts.mockReturnValue({
+      list: fakeList,
+      refresh: vi.fn(),
+      create: vi.fn(),
+      update: vi.fn(),
+      remove: vi.fn(),
+    });
+
+    render(<PromptsPanel />);
+
+    // 初始展示详情引导，点击新建进入新建态
+    fireEvent.click(screen.getByRole('button', { name: '新建提示词预设' }));
+    expect(screen.getByRole('heading', { name: '新建提示词预设' })).toBeInTheDocument();
+
+    // 点击快捷插入模板变量，内容自动追加 {{language}} 并识别变量徽章
+    fireEvent.click(screen.getByRole('button', { name: '{{language}}' }));
+    const textarea = screen.getByLabelText('内容') as HTMLTextAreaElement;
+    expect(textarea.value).toContain('{{language}}');
+    expect(screen.getByText('已识别变量：')).toBeInTheDocument();
+
+    // 点击「取消」退出新建态，不再成为无响应死按钮
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(
+      screen.queryByRole('heading', { name: '新建提示词预设' }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText(/选中左侧预设查看详情/)).toBeInTheDocument();
+  });
 });

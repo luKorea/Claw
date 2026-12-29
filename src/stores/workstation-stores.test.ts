@@ -173,6 +173,7 @@ describe('Claw 2.0 stores: branching, approvals, arena', () => {
       useArenaStore.getState().setModels(['claude-sonnet-4-6', 'gpt-5']);
 
       mockedInvoke.mockImplementation(async (cmd) => {
+        if (cmd === 'list_configured_providers') return ['anthropic', 'openai'];
         if (cmd === 'get_api_key') return 'sk-test-key';
         if (cmd === 'create_conversation') {
           return {
@@ -218,6 +219,57 @@ describe('Claw 2.0 stores: branching, approvals, arena', () => {
       expect(useConversationsStore.getState().currentId).toBe('conv_promoted');
       expect(useChatStore.getState().messages).toHaveLength(2);
       expect(useWorkstationStore.getState().activeNavView).toBe('chat');
+    });
+
+    it('promoteWinnerToChat 拒绝空正文列，且 retryColumn 仅重跑目标失败列', async () => {
+      useArenaStore.getState().setModels(['claude-sonnet-4-6', 'gpt-5']);
+      useArenaStore.setState({
+        prompt: '测试单列重试',
+        columns: [
+          {
+            id: 'col_ok',
+            model: 'claude-sonnet-4-6',
+            status: 'done',
+            text: '已有结果',
+            thinking: '',
+            usage: null,
+            durationMs: 100,
+            estimatedCostUsd: 0,
+            error: null,
+          },
+          {
+            id: 'col_err',
+            model: 'gpt-5',
+            status: 'error',
+            text: '',
+            thinking: '',
+            usage: null,
+            durationMs: 50,
+            estimatedCostUsd: null,
+            error: 'timeout',
+          },
+        ],
+      });
+
+      // 空正文列不允许采纳为主对话
+      const rejected = await useArenaStore.getState().promoteWinnerToChat('col_err');
+      expect(rejected).toBeNull();
+
+      mockedInvoke.mockImplementation(async (cmd) => {
+        if (cmd === 'list_configured_providers') return ['anthropic', 'openai'];
+        if (cmd === 'get_api_key') return 'sk-test-key';
+        return undefined;
+      });
+      mockedSelectAdapter.mockImplementation(() => makeTextAdapter('openai', 'GPT-5 重试成功'));
+
+      await useArenaStore.getState().retryColumn('col_err');
+      const { columns } = useArenaStore.getState();
+      expect(columns[0]?.text).toBe('已有结果');
+      expect(columns[1]).toMatchObject({
+        status: 'done',
+        text: 'GPT-5 重试成功',
+        error: null,
+      });
     });
   });
 });

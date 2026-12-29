@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckIcon,
+  ChevronDownIcon,
   CopyIcon,
   SquareIcon,
   TerminalIcon,
@@ -69,7 +70,9 @@ export function TerminalPanel() {
 
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [showJumpBottom, setShowJumpBottom] = useState(false);
   const outputRef = useRef<HTMLDivElement>(null);
+  const isStickyBottomRef = useRef(true);
 
   const orderedRuns = useMemo(() => {
     const seen = new Set<string>();
@@ -102,12 +105,42 @@ export function TerminalPanel() {
     [orderedRuns],
   );
 
-  // 流式输出时自动滚动到底部
+  // 切换终端任务时重置贴底状态
   useEffect(() => {
+    isStickyBottomRef.current = true;
+    setShowJumpBottom(false);
+    const el = outputRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [activeRun?.runId]);
+
+  // 智能贴底：仅当用户位于底部（<= 36px）时自动跟随输出，用户上滑查看日志绝不强拉
+  useEffect(() => {
+    if (!isStickyBottomRef.current) return;
     const el = outputRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [activeRun?.runId, activeRun?.output.length]);
+  }, [activeRun?.output.length]);
+
+  const handleOutputScroll = useCallback(() => {
+    const el = outputRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distance <= 36;
+    isStickyBottomRef.current = nearBottom;
+    setShowJumpBottom(!nearBottom);
+  }, []);
+
+  const handleJumpBottom = useCallback(() => {
+    isStickyBottomRef.current = true;
+    setShowJumpBottom(false);
+    const el = outputRef.current;
+    if (!el) return;
+    if (typeof el.scrollTo === 'function') {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
 
   useEffect(() => {
     if (!copied) return;
@@ -271,29 +304,47 @@ export function TerminalPanel() {
         </div>
 
         {/* 输出流区 */}
-        <div
-          ref={outputRef}
-          className="min-h-0 flex-1 overflow-auto p-3 font-mono text-xs leading-relaxed"
-        >
-          {activeRun.output.length === 0 ? (
-            <div className="text-zinc-500">
-              {activeRun.status === 'running' ? '等待命令输出…' : '（无标准输出）'}
-            </div>
-          ) : (
-            activeRun.output.map((ev, idx) => (
-              <span
-                key={idx}
-                data-stream={ev.stream}
-                className={cn(
-                  'whitespace-pre-wrap break-words',
-                  ev.stream === 'stdout' && 'text-zinc-100',
-                  ev.stream === 'stderr' && 'text-rose-400',
-                  ev.stream === 'system' && 'text-sky-400/80 italic',
-                )}
-              >
-                {ev.chunk}
-              </span>
-            ))
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div
+            ref={outputRef}
+            onScroll={handleOutputScroll}
+            className="min-h-0 flex-1 overflow-auto p-3 font-mono text-xs leading-relaxed"
+          >
+            {activeRun.output.length === 0 ? (
+              <div className="text-zinc-500">
+                {activeRun.status === 'running' ? '等待命令输出…' : '（无标准输出）'}
+              </div>
+            ) : (
+              activeRun.output.map((ev, idx) => (
+                <span
+                  key={idx}
+                  data-stream={ev.stream}
+                  className={cn(
+                    'whitespace-pre-wrap break-words',
+                    ev.stream === 'stdout' && 'text-zinc-100',
+                    ev.stream === 'stderr' && 'text-rose-400',
+                    ev.stream === 'system' && 'text-sky-400/80 italic',
+                  )}
+                >
+                  {ev.chunk}
+                </span>
+              ))
+            )}
+          </div>
+
+          {showJumpBottom && (
+            <button
+              type="button"
+              aria-label="滚动到终端底部"
+              onClick={handleJumpBottom}
+              className="claw-panel-enter claw-press absolute right-3 bottom-3 inline-flex cursor-pointer items-center gap-1 rounded-full border border-zinc-700 bg-zinc-900/95 px-2.5 py-1 text-[11px] font-medium text-zinc-200 shadow-md transition-colors hover:border-primary/50 hover:text-white"
+            >
+              {activeRun.status === 'running' && (
+                <span className="size-1.5 animate-pulse rounded-full bg-primary" />
+              )}
+              <ChevronDownIcon className="size-3.5" />
+              <span>回到底部</span>
+            </button>
           )}
         </div>
       </div>

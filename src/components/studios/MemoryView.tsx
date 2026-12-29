@@ -85,6 +85,7 @@ export function MemoryView() {
   const saveMemory = useMemoriesStore((s) => s.saveMemory);
   const updateMemory = useMemoriesStore((s) => s.updateMemory);
   const toggleMemory = useMemoriesStore((s) => s.toggleMemory);
+  const togglePinMemory = useMemoriesStore((s) => s.togglePin);
   const deleteMemory = useMemoriesStore((s) => s.deleteMemory);
 
   const workspaces = useWorkspacesStore((s) => s.workspaces);
@@ -101,7 +102,7 @@ export function MemoryView() {
   const [scopeFilter, setScopeFilter] = useState<'all' | MemoryScope>('all');
   const [categoryFilter, setCategoryFilter] = useState<'all' | MemoryCategory>('all');
   const [query, setQuery] = useState('');
-  const [pinnedIds, setPinnedIds] = useState<Record<string, boolean>>({});
+  const [pinningId, setPinningId] = useState<string | null>(null);
 
   // Inline create form state
   const [newScope, setNewScope] = useState<MemoryScope>('global');
@@ -161,6 +162,14 @@ export function MemoryView() {
     if (!hydrated) void hydrate();
   }, [hydrate, hydrated]);
 
+  // 无激活工作区时自动回退作用域，防止卡在无效的 workspace 作用域
+  useEffect(() => {
+    if (!activeWorkspaceId) {
+      if (newScope === 'workspace') setNewScope('global');
+      if (scopeFilter === 'workspace') setScopeFilter('all');
+    }
+  }, [activeWorkspaceId, newScope, scopeFilter]);
+
   const hasActiveFilters =
     Boolean(query.trim()) || scopeFilter !== 'all' || categoryFilter !== 'all';
 
@@ -170,8 +179,17 @@ export function MemoryView() {
     setCategoryFilter('all');
   };
 
-  const togglePin = (id: string) => {
-    setPinnedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  const handleTogglePin = async (entry: MemoryEntry) => {
+    if (pinningId === entry.id) return;
+    setActionError(null);
+    setPinningId(entry.id);
+    try {
+      await togglePinMemory(entry.id, !entry.pinned);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPinningId((cur) => (cur === entry.id ? null : cur));
+    }
   };
 
   const filteredMemories = useMemo(() => {
@@ -189,11 +207,11 @@ export function MemoryView() {
       return m.content.toLowerCase().includes(q);
     });
     return [...matched].sort((a, b) => {
-      const aPinned = pinnedIds[a.id] ? 1 : 0;
-      const bPinned = pinnedIds[b.id] ? 1 : 0;
+      const aPinned = a.pinned ? 1 : 0;
+      const bPinned = b.pinned ? 1 : 0;
       return bPinned - aPinned;
     });
-  }, [activeWorkspaceId, categoryFilter, memories, pinnedIds, query, scopeFilter]);
+  }, [activeWorkspaceId, categoryFilter, memories, query, scopeFilter]);
 
   const enabledCount = useMemo(
     () => memories.filter((m) => m.enabled).length,
@@ -248,6 +266,11 @@ export function MemoryView() {
       setActionError('记忆内容不能为空');
       return;
     }
+    const targetWorkspaceId = entry.workspaceId ?? activeWorkspaceId;
+    if (editScope === 'workspace' && !targetWorkspaceId) {
+      setActionError('当前未绑定激活工作区，无法切换为工作区记忆，请先在工作台绑定工作区');
+      return;
+    }
     setSavingEdit(true);
     setActionError(null);
     try {
@@ -256,10 +279,7 @@ export function MemoryView() {
         content: trimmed,
         category: editCategory,
         scope: editScope,
-        workspaceId:
-          editScope === 'workspace'
-            ? (entry.workspaceId ?? activeWorkspaceId)
-            : null,
+        workspaceId: editScope === 'workspace' ? targetWorkspaceId : null,
       });
       setEditingId(null);
     } catch (err) {
@@ -312,7 +332,14 @@ export function MemoryView() {
                 <Label className="text-[11px] text-muted-foreground">作用域</Label>
                 <Select
                   value={newScope}
-                  onValueChange={(v) => setNewScope(v as MemoryScope)}
+                  onValueChange={(v) => {
+                    if (v === 'workspace' && !activeWorkspaceId) {
+                      setActionError('当前未绑定激活工作区，无法选择工作区作用域，请先在工作台绑定工作区');
+                      return;
+                    }
+                    setActionError(null);
+                    setNewScope(v as MemoryScope);
+                  }}
                 >
                   <SelectTrigger className="h-9 gap-2 overflow-hidden pr-2 text-xs [&>span]:min-w-0 [&>span]:truncate">
                     <SelectValue />
@@ -381,8 +408,14 @@ export function MemoryView() {
               </div>
             </div>
 
+            {!activeWorkspaceId && (
+              <p className="mt-2 text-[11px] text-muted-foreground">
+                提示：当前未绑定工作区，工作区作用域不可用；请在侧栏选择或绑定工作区后管理项目级记忆。
+              </p>
+            )}
+
             {(actionError || storeError) && (
-              <p className="claw-panel-enter mt-2 text-xs text-destructive">
+              <p role="alert" className="claw-panel-enter mt-2 text-xs text-destructive">
                 {actionError ?? storeError}
               </p>
             )}
@@ -409,6 +442,8 @@ export function MemoryView() {
                 )}
                 {scopeOptions.map((item) => {
                   const isActive = scopeFilter === item.id;
+                  const disabledWorkspaceFilter =
+                    item.id === 'workspace' && !activeWorkspaceId;
                   return (
                     <button
                       key={item.id}
@@ -416,12 +451,27 @@ export function MemoryView() {
                         scopeButtonRefs.current[item.id] = el;
                       }}
                       type="button"
-                      onClick={() => setScopeFilter(item.id)}
+                      aria-disabled={disabledWorkspaceFilter || undefined}
+                      title={
+                        disabledWorkspaceFilter
+                          ? '请先在工作台绑定工作区后再筛选工作区记忆'
+                          : undefined
+                      }
+                      onClick={() => {
+                        if (disabledWorkspaceFilter) {
+                          setActionError('当前未绑定激活工作区，无法切换到工作区作用域，请先在工作台绑定工作区');
+                          return;
+                        }
+                        setActionError(null);
+                        setScopeFilter(item.id);
+                      }}
                       className={cn(
                         'claw-press relative z-10 rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors duration-200',
-                        isActive
-                          ? cn('text-foreground', scopePillRect.width === 0 && 'bg-background shadow-xs')
-                          : 'text-muted-foreground hover:text-foreground',
+                        disabledWorkspaceFilter
+                          ? 'cursor-not-allowed text-muted-foreground/50'
+                          : isActive
+                            ? cn('text-foreground', scopePillRect.width === 0 && 'bg-background shadow-xs')
+                            : 'text-muted-foreground hover:text-foreground',
                       )}
                     >
                       {item.label}
@@ -525,7 +575,10 @@ export function MemoryView() {
               >
                 {filteredMemories.map((entry) => {
                   const isEditing = editingId === entry.id;
-                  const isPinned = Boolean(pinnedIds[entry.id]);
+                  const isPinned = Boolean(entry.pinned);
+                  const canUseWorkspaceScope = Boolean(
+                    activeWorkspaceId || entry.workspaceId,
+                  );
                   const meta = CATEGORY_META[entry.category];
                   const wsName = entry.workspaceId
                     ? workspaceNameMap.get(entry.workspaceId) ?? entry.workspaceId
@@ -551,14 +604,31 @@ export function MemoryView() {
                           <div className="flex flex-wrap items-center gap-2">
                             <Select
                               value={editScope}
-                              onValueChange={(v) => setEditScope(v as MemoryScope)}
+                              onValueChange={(v) => {
+                                if (v === 'workspace' && !canUseWorkspaceScope) {
+                                  setActionError('当前未绑定激活工作区，无法切换为工作区记忆，请先在工作台绑定工作区');
+                                  return;
+                                }
+                                setActionError(null);
+                                setEditScope(v as MemoryScope);
+                              }}
                             >
-                              <SelectTrigger className="h-8 w-36 text-xs">
+                              <SelectTrigger
+                                aria-label="编辑记忆作用域"
+                                className="h-8 w-44 text-xs"
+                              >
                                 <SelectValue />
                               </SelectTrigger>
                               <SelectContent>
                                 <SelectItem value="global">全局记忆</SelectItem>
-                                <SelectItem value="workspace">工作区记忆</SelectItem>
+                                <SelectItem
+                                  value="workspace"
+                                  disabled={!canUseWorkspaceScope}
+                                >
+                                  {canUseWorkspaceScope
+                                    ? '工作区记忆'
+                                    : '工作区记忆（未绑定工作区）'}
+                                </SelectItem>
                               </SelectContent>
                             </Select>
                             <Select
@@ -576,6 +646,11 @@ export function MemoryView() {
                                 ))}
                               </SelectContent>
                             </Select>
+                            {!canUseWorkspaceScope && (
+                              <span className="text-[11px] text-muted-foreground">
+                                无激活工作区，仅支持全局作用域
+                              </span>
+                            )}
                           </div>
                           <Textarea
                             aria-label="编辑记忆内容"
@@ -656,14 +731,16 @@ export function MemoryView() {
                               type="button"
                               variant="ghost"
                               size="icon-sm"
+                              disabled={pinningId === entry.id}
                               className={cn(
                                 'claw-press transition-opacity',
                                 isPinned
                                   ? 'text-primary opacity-100'
                                   : 'text-muted-foreground opacity-70 hover:text-foreground group-hover:opacity-100',
                               )}
+                              aria-pressed={isPinned}
                               aria-label={`${isPinned ? '取消置顶' : '置顶'}记忆 ${entry.id}`}
-                              onClick={() => togglePin(entry.id)}
+                              onClick={() => void handleTogglePin(entry)}
                             >
                               <PinIcon className="size-3.5" />
                             </Button>

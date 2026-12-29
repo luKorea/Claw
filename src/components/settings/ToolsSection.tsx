@@ -148,10 +148,22 @@ function RiskBadge({ tool }: { tool: ToolDefinition }) {
 }
 
 function ToolRow({ tool }: { tool: ToolDefinition }) {
-  const isEnabled = useToolEnabled(tool.name);
+  const toolEnabled = useToolEnabled(tool.name);
   const setDisabled = useToolsStore((s) => s.setDisabled);
+  const webFetchEnabled = useSettingsStore((s) => s.webFetchEnabled);
+  const setWebFetchEnabled = useSettingsStore((s) => s.setWebFetchEnabled);
+
+  const isWebFetch = tool.name === 'web_fetch';
+  const isEnabled = isWebFetch ? toolEnabled && webFetchEnabled : toolEnabled;
   const isWriteFile = tool.name === 'write_file';
   const isHighRisk = isWriteFile || tool.risk === 'shell';
+
+  const handleToggle = (enabled: boolean) => {
+    setDisabled(tool.name, !enabled);
+    if (isWebFetch) {
+      setWebFetchEnabled(enabled);
+    }
+  };
 
   return (
     <Card
@@ -186,7 +198,7 @@ function ToolRow({ tool }: { tool: ToolDefinition }) {
         <Switch
           aria-label={`启用工具 ${tool.name}`}
           checked={isEnabled}
-          onCheckedChange={(v) => setDisabled(tool.name, !v)}
+          onCheckedChange={handleToggle}
         />
       </div>
     </Card>
@@ -195,6 +207,7 @@ function ToolRow({ tool }: { tool: ToolDefinition }) {
 
 export function ToolsSection() {
   const disabled = useToolsStore((s) => s.disabled);
+  const webFetchEnabled = useSettingsStore((s) => s.webFetchEnabled);
   const defaultApprovalMode = useSettingsStore((s) => s.defaultApprovalMode);
   const setDefaultApprovalMode = useSettingsStore(
     (s) => s.setDefaultApprovalMode,
@@ -202,6 +215,7 @@ export function ToolsSection() {
 
   const grouped = useMemo(() => {
     const disabledSet = new Set(disabled);
+    if (!webFetchEnabled) disabledSet.add('web_fetch');
     return TOOL_GROUPS.map((group) => {
       const tools = BUILTIN_TOOLS.filter(
         (tool) => tool.category && group.categories.includes(tool.category),
@@ -209,12 +223,13 @@ export function ToolsSection() {
       const enabledCount = tools.filter((t) => !disabledSet.has(t.name)).length;
       return { ...group, tools, enabledCount };
     }).filter((group) => group.tools.length > 0);
-  }, [disabled]);
+  }, [disabled, webFetchEnabled]);
 
   const totalEnabled = useMemo(() => {
     const disabledSet = new Set(disabled);
+    if (!webFetchEnabled) disabledSet.add('web_fetch');
     return BUILTIN_TOOLS.filter((t) => !disabledSet.has(t.name)).length;
-  }, [disabled]);
+  }, [disabled, webFetchEnabled]);
 
   return (
     <div className="space-y-6">

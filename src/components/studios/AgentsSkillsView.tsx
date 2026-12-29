@@ -43,6 +43,7 @@ import { useWorkstationStore } from '@/stores/workstation';
 import { ALL_MODELS } from '@/types/providers';
 import type { AgentProfile, AgentProfileInput, SkillSource, SkillSummary } from '@/types/workstation';
 
+import { Markdown } from '@/components/chat/Markdown';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
@@ -218,6 +219,39 @@ function toggleStringItem(list: readonly string[], value: string): string[] {
   return list.includes(value)
     ? list.filter((item) => item !== value)
     : [...list, value];
+}
+
+/**
+ * 剥离 SKILL.md 顶部 YAML Frontmatter，提取干净的 Markdown 正文与可选描述字段，
+ * 既用于 `<Markdown>` 富文本详情展示，也确保保存时只向后端传递纯正文（避免双重 `---`）。
+ */
+function stripSkillFrontmatter(raw: string): {
+  description: string | null;
+  body: string;
+} {
+  const normalized = raw.replace(/\r\n/g, '\n');
+  const match = normalized.match(/^---\n([\s\S]*?)\n---\s*(?:\n|$)/);
+  if (!match) {
+    return { description: null, body: normalized };
+  }
+  const frontmatter = match[1] ?? '';
+  const descMatch = frontmatter.match(/^description:\s*(.+)$/m);
+  const description = descMatch?.[1]?.trim().replace(/^["']|["']$/g, '') || null;
+  const body = normalized.slice(match[0].length);
+  return { description, body };
+}
+
+function inferWorkspaceRootFromSkillPath(
+  path: string,
+  fallbackWorkspaceRoot: string | null,
+): string | null {
+  const normalized = path.replaceAll('\\', '/');
+  const marker = '/.claw/skills/';
+  const idx = normalized.indexOf(marker);
+  if (idx > 0) {
+    return normalized.slice(0, idx);
+  }
+  return fallbackWorkspaceRoot;
 }
 
 function ThemedCheckboxIndicator({ checked }: { checked: boolean }) {
@@ -496,7 +530,7 @@ function AgentEditorDialog({
                   <label
                     key={tool.name}
                     className={cn(
-                      'flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors',
+                      'flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors focus-within:ring-2 focus-within:ring-primary/50 focus-within:ring-offset-1 focus-within:ring-offset-background',
                       checked
                         ? 'border-primary/40 bg-primary/8 text-foreground'
                         : 'border-border bg-background text-muted-foreground hover:bg-muted/40',
@@ -535,7 +569,7 @@ function AgentEditorDialog({
                     return (
                       <label
                         key={server.id}
-                        className="flex cursor-pointer items-center gap-2 text-xs"
+                        className="flex cursor-pointer items-center gap-2 rounded-md px-1 py-0.5 text-xs focus-within:ring-2 focus-within:ring-primary/50 focus-within:ring-offset-1 focus-within:ring-offset-background"
                       >
                         <input
                           type="checkbox"
@@ -568,7 +602,10 @@ function AgentEditorDialog({
                   {knowledgeBases.map((kb) => {
                     const checked = form.kbIds.includes(kb.id);
                     return (
-                      <label key={kb.id} className="flex cursor-pointer items-center gap-2 text-xs">
+                      <label
+                        key={kb.id}
+                        className="flex cursor-pointer items-center gap-2 rounded-md px-1 py-0.5 text-xs focus-within:ring-2 focus-within:ring-primary/50 focus-within:ring-offset-1 focus-within:ring-offset-background"
+                      >
                         <input
                           type="checkbox"
                           checked={checked}
@@ -602,7 +639,7 @@ function AgentEditorDialog({
                     return (
                       <label
                         key={skill.path}
-                        className="flex cursor-pointer items-center gap-2 text-xs"
+                        className="flex cursor-pointer items-center gap-2 rounded-md px-1 py-0.5 text-xs focus-within:ring-2 focus-within:ring-primary/50 focus-within:ring-offset-1 focus-within:ring-offset-background"
                       >
                         <input
                           type="checkbox"
@@ -642,8 +679,9 @@ function AgentEditorDialog({
   );
 }
 
-interface NewSkillDialogProps {
+interface SkillEditorDialogProps {
   open: boolean;
+  editingSkill: { skill: SkillSummary; rawContent: string } | null;
   workspaceName: string | null;
   workspaceRoot: string | null;
   onOpenChange: (open: boolean) => void;
@@ -655,33 +693,48 @@ interface NewSkillDialogProps {
   ) => Promise<void>;
 }
 
-function NewSkillDialog({
+const DEFAULT_SKILL_BODY_TEMPLATE =
+  '## 目标\n描述该技能适用的工程任务与触发条件。\n\n## 执行规范\n1. 先检查上下文与类型契约。\n2. 输出可执行、可验证的结论。\n';
+
+function SkillEditorDialog({
   open,
+  editingSkill,
   workspaceName,
   workspaceRoot,
   onOpenChange,
   onSave,
-}: NewSkillDialogProps) {
+}: SkillEditorDialogProps) {
+  const isEditing = Boolean(editingSkill);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [scope, setScope] = useState<'global' | 'workspace'>('global');
-  const [body, setBody] = useState(
-    '## 目标\n描述该技能适用的工程任务与触发条件。\n\n## 执行规范\n1. 先检查上下文与类型契约。\n2. 输出可执行、可验证的结论。\n',
-  );
+  const [body, setBody] = useState(DEFAULT_SKILL_BODY_TEMPLATE);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (open) {
+    if (!open) return;
+    if (editingSkill) {
+      const parsed = stripSkillFrontmatter(editingSkill.rawContent);
+      setName(editingSkill.skill.name);
+      setDescription(editingSkill.skill.description || parsed.description || '');
+      setScope(editingSkill.skill.source === 'workspace' ? 'workspace' : 'global');
+      setBody(parsed.body.trim() || DEFAULT_SKILL_BODY_TEMPLATE);
+    } else {
       setName('');
       setDescription('');
       setScope(workspaceRoot ? 'workspace' : 'global');
-      setError(null);
+      setBody(DEFAULT_SKILL_BODY_TEMPLATE);
     }
-  }, [open, workspaceRoot]);
+    setError(null);
+  }, [editingSkill, open, workspaceRoot]);
 
   const handleSave = async () => {
-    const slug = name.trim().toLowerCase().replace(/[^a-z0-9-_]+/g, '-').replace(/^-+|-+$/g, '');
+    const slug = name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-_]+/g, '-')
+      .replace(/^-+|-+$/g, '');
     if (!slug) {
       setError('Skill 标识名不能为空（建议使用 kebab-case，如 api-review）');
       return;
@@ -690,20 +743,24 @@ function NewSkillDialog({
       setError('请填写简短描述，便于模型按需召回该技能');
       return;
     }
-    const trimmedBody = body.trim();
-    const fullContent = trimmedBody.startsWith('---')
-      ? trimmedBody
-      : `---\nname: ${slug}\ndescription: ${description.trim()}\n---\n\n${trimmedBody}\n`;
+    // 只向后端传纯正文内容，避免与 Rust save_skill_to_root 产生双重 YAML Frontmatter
+    const cleanBody = stripSkillFrontmatter(body).body.trim();
+    if (!cleanBody) {
+      setError('Skill 正文内容不能为空');
+      return;
+    }
+
+    const resolvedWorkspaceRoot =
+      scope === 'workspace'
+        ? editingSkill?.skill.source === 'workspace'
+          ? inferWorkspaceRootFromSkillPath(editingSkill.skill.path, workspaceRoot)
+          : workspaceRoot
+        : null;
 
     setSaving(true);
     setError(null);
     try {
-      await onSave(
-        slug,
-        description.trim(),
-        fullContent,
-        scope === 'workspace' ? workspaceRoot : null,
-      );
+      await onSave(slug, description.trim(), cleanBody, resolvedWorkspaceRoot);
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -716,13 +773,13 @@ function NewSkillDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="flex max-h-[88vh] flex-col gap-3 overflow-hidden sm:max-w-2xl">
         <DialogHeader className="shrink-0">
-          <DialogTitle>新建本地 SKILL.md</DialogTitle>
+          <DialogTitle>
+            {isEditing ? `编辑本地 Skill「${editingSkill?.skill.name}」` : '新建本地 SKILL.md'}
+          </DialogTitle>
           <DialogDescription>
-            保存为标准 Frontmatter + Markdown 技能文件，可立即在对话{' '}
-            <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">
-              /skill:
-            </code>{' '}
-            与 Agent 绑定中使用。
+            {editingSkill?.skill.source === 'claude'
+              ? '来自 ~/.claude/skills 的只读来源，保存后将写入你选择的全局或工作区目录。'
+              : '保存为标准 Frontmatter + Markdown 技能文件，后端会自动写入规范 Frontmatter，只需编辑正文。'}
           </DialogDescription>
         </DialogHeader>
 
@@ -733,6 +790,7 @@ function NewSkillDialog({
               <Input
                 id="skill-name"
                 value={name}
+                disabled={isEditing}
                 placeholder="例如：pr-security-review"
                 className="font-mono text-xs"
                 onChange={(e) => setName(e.target.value)}
@@ -749,9 +807,9 @@ function NewSkillDialog({
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="global">global (~/.agents &amp; ~/.claw)</SelectItem>
-                  {workspaceRoot && (
+                  {(workspaceRoot || editingSkill?.skill.source === 'workspace') && (
                     <SelectItem value="workspace">
-                      当前工作区 ({workspaceName ?? workspaceRoot}/.claw/skills/)
+                      当前工作区 ({workspaceName ?? workspaceRoot ?? 'workspace'}/.claw/skills/)
                     </SelectItem>
                   )}
                 </SelectContent>
@@ -770,7 +828,7 @@ function NewSkillDialog({
           </div>
 
           <div className="space-y-1.5">
-            <Label htmlFor="skill-body">SKILL.md 正文</Label>
+            <Label htmlFor="skill-body">SKILL.md 正文（无需手写 --- Frontmatter）</Label>
             <Textarea
               id="skill-body"
               value={body}
@@ -789,7 +847,7 @@ function NewSkillDialog({
           </Button>
           <Button type="button" onClick={() => void handleSave()} disabled={saving}>
             {saving && <Spinner size="sm" />}
-            保存 SKILL.md
+            {isEditing ? '保存修改' : '保存 SKILL.md'}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -837,6 +895,7 @@ export function AgentsSkillsView() {
   const toggleSkill = useSkillsStore((s) => s.toggleSkill);
   const readSkill = useSkillsStore((s) => s.readSkill);
   const saveSkill = useSkillsStore((s) => s.saveSkill);
+  const deleteSkill = useSkillsStore((s) => s.deleteSkill);
 
   const workspaces = useWorkspacesStore((s) => s.workspaces);
   const activeWorkspaceId = useWorkspacesStore((s) => s.activeWorkspaceId);
@@ -868,7 +927,13 @@ export function AgentsSkillsView() {
   const [activeSkillPath, setActiveSkillPath] = useState<string | null>(null);
   const [loadingSkillContent, setLoadingSkillContent] = useState(false);
   const [copiedSkillPath, setCopiedSkillPath] = useState<string | null>(null);
-  const [newSkillOpen, setNewSkillOpen] = useState(false);
+  const [skillEditorOpen, setSkillEditorOpen] = useState(false);
+  const [editingSkill, setEditingSkill] = useState<{
+    skill: SkillSummary;
+    rawContent: string;
+  } | null>(null);
+  const [deletingSkill, setDeletingSkill] = useState<SkillSummary | null>(null);
+  const [skillViewMode, setSkillViewMode] = useState<'preview' | 'raw'>('preview');
 
   useEffect(() => {
     if (activeNavView === 'skills') setTab('skills');
@@ -979,6 +1044,26 @@ export function AgentsSkillsView() {
     }
   };
 
+  const openCreateSkill = () => {
+    setEditingSkill(null);
+    setSkillEditorOpen(true);
+  };
+
+  const openEditSkill = async (skill: SkillSummary) => {
+    setActionError(null);
+    let rawContent = contentCache[skill.path];
+    if (rawContent === undefined) {
+      try {
+        rawContent = await readSkill(skill.path);
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : String(err));
+        return;
+      }
+    }
+    setEditingSkill({ skill, rawContent });
+    setSkillEditorOpen(true);
+  };
+
   const handleCopySkill = async (skill: SkillSummary) => {
     const text = contentCache[skill.path] ?? '';
     if (!text) return;
@@ -995,64 +1080,78 @@ export function AgentsSkillsView() {
     <div className="claw-view-enter flex h-full min-h-0 w-full min-w-0 flex-1 flex-col bg-background">
       <Tabs
         value={tab}
-        onValueChange={(value) => setTab(value as 'agents' | 'skills')}
+        onValueChange={(value) => {
+          const nextTab = value as 'agents' | 'skills';
+          setTab(nextTab);
+          setActiveNavView(nextTab);
+        }}
         className="flex min-h-0 flex-1 flex-col"
       >
-        <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-border/70 px-5">
+        <header className="@container flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-x-2.5 gap-y-2 border-b border-border/70 px-4 py-1.5 @[960px]:h-[52px] @[960px]:flex-nowrap @[960px]:px-5 @[960px]:py-0">
           <div className="flex min-w-0 items-center gap-2">
             <BotIcon className="size-4 shrink-0 text-primary" />
-            <h1 className="shrink-0 text-sm font-semibold tracking-tight text-foreground">
+            <h1 className="truncate text-sm font-semibold tracking-tight whitespace-nowrap text-foreground">
               Agent 与本地技能工作台
             </h1>
-            <Badge variant="secondary" className="shrink-0 px-1.5 py-0.5 text-[11px] tabular-nums">
+            <Badge
+              variant="secondary"
+              className="hidden shrink-0 px-1.5 py-0.5 text-[11px] tabular-nums @[820px]:inline-flex"
+            >
               {profiles.length} Agents · {skills.length} Skills
             </Badge>
-            <p className="hidden xl:inline min-w-0 truncate text-xs text-muted-foreground">
+            <p className="hidden min-w-0 truncate text-xs text-muted-foreground @[1200px]:inline">
               管理专业化 Agent 角色配置与本地 SKILL.md 技能库
             </p>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 @[960px]:gap-2">
             <TabsList className="h-8 p-0.5">
               <TabsTrigger
                 value="agents"
-                className="claw-press h-7 gap-1.5 px-2.5 text-xs transition-all duration-200"
+                className="claw-press h-7 gap-1 px-2 text-xs transition-all duration-200 @[960px]:gap-1.5 @[960px]:px-2.5"
               >
-                <BotIcon className="size-3.5" />
-                Agent 角色工作台
+                <BotIcon className="size-3.5 shrink-0" />
+                <span>
+                  Agent 角色<span className="hidden @[1040px]:inline">工作台</span>
+                </span>
               </TabsTrigger>
               <TabsTrigger
                 value="skills"
-                className="claw-press h-7 gap-1.5 px-2.5 text-xs transition-all duration-200"
+                className="claw-press h-7 gap-1 px-2 text-xs transition-all duration-200 @[960px]:gap-1.5 @[960px]:px-2.5"
               >
-                <BookOpenIcon className="size-3.5" />
-                本地 SKILL.md 技能库
+                <BookOpenIcon className="size-3.5 shrink-0" />
+                <span>
+                  <span className="hidden @[1040px]:inline">本地 </span>SKILL.md
+                  <span className="hidden @[900px]:inline"> 技能库</span>
+                </span>
               </TabsTrigger>
             </TabsList>
 
             {tab === 'agents' ? (
-              <Button size="sm" className="claw-press h-8 text-xs" onClick={openCreateAgent}>
+              <Button size="sm" className="claw-press h-8 shrink-0 text-xs" onClick={openCreateAgent}>
                 <PlusIcon className="size-3.5" />
                 新建 Agent
               </Button>
             ) : (
-              <div className="flex items-center gap-1.5">
+              <div className="flex shrink-0 items-center gap-1.5">
                 <Button
                   variant="outline"
                   size="sm"
-                  className="claw-press h-8 text-xs"
+                  aria-label="重新扫描"
+                  title="重新扫描本地 Skills"
+                  className="claw-press h-8 px-2 text-xs @[900px]:px-2.5"
                   onClick={() =>
                     void hydrateSkills(activeWorkspace?.rootPath ?? null, { force: true })
                   }
                   disabled={skillsLoading}
                 >
                   {skillsLoading ? <Spinner size="sm" /> : <RefreshCwIcon className="size-3.5" />}
-                  重新扫描
+                  <span className="hidden @[860px]:inline">重新扫描</span>
                 </Button>
                 <Button
                   size="sm"
-                  className="claw-press h-8 text-xs"
-                  onClick={() => setNewSkillOpen(true)}
+                  className="claw-press h-8 shrink-0 text-xs"
+                  onClick={openCreateSkill}
                 >
                   <PlusIcon className="size-3.5" />
                   新建 Skill
@@ -1396,7 +1495,7 @@ export function AgentsSkillsView() {
                 >
                   {activeSkill ? (
                     <>
-                      <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border/70 bg-muted/20 px-4">
+                      <div className="@container flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-muted/20 px-4 py-2">
                         <div className="flex min-w-0 items-center gap-2">
                           <FileTextIcon className="size-4 shrink-0 text-primary" />
                           <h3 className="shrink-0 truncate font-mono text-sm font-semibold">
@@ -1410,7 +1509,7 @@ export function AgentsSkillsView() {
                           >
                             {SKILL_SOURCE_META[activeSkill.source].label}
                           </span>
-                          <span className="hidden xl:inline-flex min-w-0 items-center gap-1 truncate font-mono text-[11px] text-muted-foreground">
+                          <span className="hidden min-w-0 items-center gap-1 truncate font-mono text-[11px] text-muted-foreground @[720px]:inline-flex">
                             {activeSkill.source === 'workspace' ? (
                               <FolderOpenIcon className="size-3 shrink-0" />
                             ) : (
@@ -1420,8 +1519,8 @@ export function AgentsSkillsView() {
                           </span>
                         </div>
 
-                        <div className="flex shrink-0 items-center gap-3">
-                          <div className="flex items-center gap-2">
+                        <div className="flex shrink-0 flex-wrap items-center gap-1.5 @[600px]:gap-2">
+                          <div className="flex items-center gap-1.5">
                             <Label className="text-xs whitespace-nowrap text-muted-foreground">
                               会话自动注入
                             </Label>
@@ -1431,11 +1530,58 @@ export function AgentsSkillsView() {
                               onCheckedChange={() => toggleSkill(activeSkill.name)}
                             />
                           </div>
+
+                          <div
+                            role="group"
+                            aria-label="文档渲染视图切换"
+                            className="inline-flex rounded-md border bg-background p-0.5 text-[11px]"
+                          >
+                            <button
+                              type="button"
+                              aria-pressed={skillViewMode === 'preview'}
+                              onClick={() => setSkillViewMode('preview')}
+                              className={cn(
+                                'claw-press rounded px-2 py-0.5 font-medium transition-colors',
+                                skillViewMode === 'preview'
+                                  ? 'bg-primary/12 text-primary'
+                                  : 'text-muted-foreground hover:text-foreground',
+                              )}
+                            >
+                              预览
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={skillViewMode === 'raw'}
+                              onClick={() => setSkillViewMode('raw')}
+                              className={cn(
+                                'claw-press rounded px-2 py-0.5 font-medium transition-colors',
+                                skillViewMode === 'raw'
+                                  ? 'bg-primary/12 text-primary'
+                                  : 'text-muted-foreground hover:text-foreground',
+                              )}
+                            >
+                              源码
+                            </button>
+                          </div>
+
                           <Button
                             type="button"
                             variant="outline"
                             size="sm"
-                            className="claw-press h-7 px-2.5 text-xs"
+                            aria-label={`编辑 Skill ${activeSkill.name}`}
+                            className="claw-press h-7 gap-1 px-2 text-xs"
+                            onClick={() => void openEditSkill(activeSkill)}
+                          >
+                            <PencilIcon className="size-3.5" />
+                            <span>编辑</span>
+                          </Button>
+
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            aria-label="复制全文"
+                            className="claw-press h-7 gap-1 px-2 text-xs"
                             onClick={() => void handleCopySkill(activeSkill)}
                           >
                             {copiedSkillPath === activeSkill.path ? (
@@ -1443,21 +1589,49 @@ export function AgentsSkillsView() {
                             ) : (
                               <CopyIcon className="size-3.5" />
                             )}
-                            {copiedSkillPath === activeSkill.path ? '已复制' : '复制全文'}
+                            <span className="hidden @[640px]:inline">
+                              {copiedSkillPath === activeSkill.path ? '已复制' : '复制全文'}
+                            </span>
+                          </Button>
+
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={`删除 Skill ${activeSkill.name}`}
+                            title="删除本地 Skill"
+                            className="claw-press size-7 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                            onClick={() => setDeletingSkill(activeSkill)}
+                          >
+                            <Trash2Icon className="size-3.5" />
                           </Button>
                         </div>
                       </div>
 
                       <div className="min-h-0 flex-1 overflow-y-auto p-4">
+                        {activeSkill.description && (
+                          <div className="mb-3 rounded-lg border border-border/70 bg-muted/20 px-3.5 py-2 text-xs text-muted-foreground">
+                            <span className="font-medium text-foreground">触发说明：</span>
+                            {activeSkill.description}
+                          </div>
+                        )}
+
                         {loadingSkillContent && contentCache[activeSkill.path] === undefined ? (
                           <div className="flex items-center gap-2 py-8 text-xs text-muted-foreground">
                             <Spinner size="sm" />
                             正在读取 SKILL.md 内容...
                           </div>
-                        ) : (
+                        ) : skillViewMode === 'raw' ? (
                           <pre className="whitespace-pre-wrap break-words rounded-lg border bg-muted/20 p-4 font-mono text-xs leading-relaxed text-foreground">
                             {contentCache[activeSkill.path] ?? ''}
                           </pre>
+                        ) : (
+                          <div className="rounded-lg border bg-background/60 p-4 text-sm">
+                            <Markdown>
+                              {stripSkillFrontmatter(contentCache[activeSkill.path] ?? '').body ||
+                                '_暂无正文内容_'}
+                            </Markdown>
+                          </div>
                         )}
                       </div>
                     </>
@@ -1484,13 +1658,18 @@ export function AgentsSkillsView() {
         }}
       />
 
-      <NewSkillDialog
-        open={newSkillOpen}
+      <SkillEditorDialog
+        open={skillEditorOpen}
+        editingSkill={editingSkill}
         workspaceName={activeWorkspace?.name ?? null}
         workspaceRoot={activeWorkspace?.rootPath ?? null}
-        onOpenChange={setNewSkillOpen}
+        onOpenChange={(open) => {
+          setSkillEditorOpen(open);
+          if (!open) setEditingSkill(null);
+        }}
         onSave={async (name, description, body, workspaceRoot) => {
           const saved = await saveSkill(name, description, body, workspaceRoot);
+          await readSkill(saved.path, { force: true }).catch(() => {});
           setActiveSkillPath(saved.path);
         }}
       />
@@ -1508,6 +1687,29 @@ export function AgentsSkillsView() {
           if (deletingProfile) {
             await deleteProfile(deletingProfile.id);
             setDeletingProfile(null);
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deletingSkill)}
+        onOpenChange={(open) => {
+          if (!open) setDeletingSkill(null);
+        }}
+        title={`删除本地 Skill「${deletingSkill?.name ?? ''}」`}
+        description={
+          deletingSkill
+            ? `将从磁盘移除技能文件「${deletingSkill.path}」，此操作无法撤销。`
+            : '删除后无法恢复。'
+        }
+        confirmText="删除"
+        destructive
+        onConfirm={async () => {
+          if (deletingSkill) {
+            const targetPath = deletingSkill.path;
+            await deleteSkill(targetPath);
+            setActiveSkillPath((cur) => (cur === targetPath ? null : cur));
+            setDeletingSkill(null);
           }
         }}
       />

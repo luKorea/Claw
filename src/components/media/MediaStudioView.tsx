@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { MediaGeneration, MediaKind } from '@/types/media';
-import { inferModelModality } from '@/components/settings/providerCatalog';
+import { enrichMediaPromptWithLlm } from '@/lib/media';
 import {
   useCustomProvidersStore,
   type CustomProvider,
@@ -13,7 +13,7 @@ import {
 } from '@/stores/providerKeys';
 import { useSettingsStore } from '@/stores/settings';
 import { useWorkstationStore } from '@/stores/workstation';
-import { isStaticProviderId } from '@/types/providers';
+import { isStaticProviderId, makeCustomModelId } from '@/types/providers';
 
 import { MediaArtboardStage } from './MediaArtboardStage';
 import { MediaCapsuleComposer } from './MediaCapsuleComposer';
@@ -24,9 +24,11 @@ import {
   enrichImagePrompt,
   enrichVideoPrompt,
   extractCameraMotionFromPrompt,
+  getVisibleCustomProviderModels,
   inferBuiltinProviderForModel,
   prioritizeActiveMediaItems,
   toggleCameraMotionInPrompt,
+  VIDEO_POLL_TIMEOUT_MS,
   type MediaStatusFilter,
 } from './media-studio-helpers';
 
@@ -36,17 +38,10 @@ function matchesFilter(item: MediaGeneration, filter: MediaStatusFilter): boolea
   return item.status === 'queued' || item.status === 'running';
 }
 
-function getCustomProviderModelsForKind(
-  provider: CustomProvider,
-  kind: MediaKind,
-): string[] {
-  return provider.modelIds.filter((id) => inferModelModality(id) === kind);
-}
-
 /**
  * 为默认生图/生视频模型解析初始服务商与模型：
- * 1. 若默认模型已存在于启用且未停用的自定义服务商，优先归属该服务商；
- * 2. 否则推断内置服务商，若该内置服务商未配置 API Key 或已被停用，自动切换至首个拥有对应模态模型的自定义服务商及其首个匹配模型；
+ * 1. 若默认模型已存在于启用且未停用的自定义服务商可见模型列表中，优先归属该服务商；
+ * 2. 否则推断内置服务商，若该内置服务商未配置 API Key 或已被停用，自动切换至首个拥有对应模态可见模型的自定义服务商及其首个匹配模型；
  * 3. 否则回退至内置服务商与默认模型。
  */
 function resolveInitialMediaTarget(
@@ -55,12 +50,18 @@ function resolveInitialMediaTarget(
   enabledCustomProviders: readonly CustomProvider[],
   keys: ProviderKeyStateMap,
   disabledProviders: readonly string[],
+  providerCustomModels: Readonly<Record<string, readonly string[]>>,
+  providerHiddenModels: Readonly<Record<string, readonly string[]>>,
 ): { provider: string; model: string } {
   const fallbackModel = kind === 'image' ? 'gpt-image-1' : 'MiniMax-Hailuo-02';
   const trimmed = defaultModelId.trim() || fallbackModel;
 
   const matchedCustom = enabledCustomProviders.find((provider) =>
-    provider.modelIds.includes(trimmed),
+    getVisibleCustomProviderModels(
+      provider,
+      providerCustomModels,
+      providerHiddenModels,
+    ).includes(trimmed),
   );
   if (matchedCustom) {
     return { provider: matchedCustom.id, model: trimmed };
@@ -74,7 +75,12 @@ function resolveInitialMediaTarget(
 
   if (!builtinReady) {
     for (const custom of enabledCustomProviders) {
-      const matchingModels = getCustomProviderModelsForKind(custom, kind);
+      const matchingModels = getVisibleCustomProviderModels(
+        custom,
+        providerCustomModels,
+        providerHiddenModels,
+        kind,
+      );
       if (matchingModels.length > 0) {
         return { provider: custom.id, model: matchingModels[0]! };
       }
@@ -108,8 +114,11 @@ export function MediaStudioView() {
   const defaultImageModel = useSettingsStore((s) => s.defaultImageModel);
   const defaultVideoModel = useSettingsStore((s) => s.defaultVideoModel);
   const disabledProviders = useSettingsStore((s) => s.disabledProviders);
+  const providerCustomModels = useSettingsStore((s) => s.providerCustomModels);
+  const providerHiddenModels = useSettingsStore((s) => s.providerHiddenModels);
   const keys = useProviderKeysStore((s) => s.keys);
   const customProviders = useCustomProvidersStore((s) => s.providers);
+  const customProvidersHydrated = useCustomProvidersStore((s) => s.hydrated);
   const openSettings = useWorkstationStore((s) => s.openSettings);
 
   const enabledCustomProviders = useMemo(
@@ -129,6 +138,8 @@ export function MediaStudioView() {
         enabledCustomProviders,
         keys,
         disabledProviders,
+        providerCustomModels,
+        providerHiddenModels,
       ).provider,
   );
   const [imageProviderTouched, setImageProviderTouched] = useState(false);
@@ -140,6 +151,8 @@ export function MediaStudioView() {
         enabledCustomProviders,
         keys,
         disabledProviders,
+        providerCustomModels,
+        providerHiddenModels,
       ).model,
   );
   const [imageModelTouched, setImageModelTouched] = useState(false);
@@ -160,6 +173,8 @@ export function MediaStudioView() {
         enabledCustomProviders,
         keys,
         disabledProviders,
+        providerCustomModels,
+        providerHiddenModels,
       ).provider,
   );
   const [videoProviderTouched, setVideoProviderTouched] = useState(false);
@@ -171,6 +186,8 @@ export function MediaStudioView() {
         enabledCustomProviders,
         keys,
         disabledProviders,
+        providerCustomModels,
+        providerHiddenModels,
       ).model,
   );
   const [videoModelTouched, setVideoModelTouched] = useState(false);
@@ -190,6 +207,9 @@ export function MediaStudioView() {
   const [isDraftBlank, setIsDraftBlank] = useState(false);
   const [statusFilter, setStatusFilter] = useState<MediaStatusFilter>('all');
   const [submittingKind, setSubmittingKind] = useState<MediaKind | null>(null);
+  const [polishingKind, setPolishingKind] = useState<MediaKind | null>(null);
+  const [pausedPollingIds, setPausedPollingIds] = useState<string[]>([]);
+  const [timedOutPollingIds, setTimedOutPollingIds] = useState<string[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [dismissedError, setDismissedError] = useState<string | null>(null);
@@ -198,6 +218,7 @@ export function MediaStudioView() {
   const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const pollingInFlightRef = useRef<Set<string>>(new Set());
+  const pollStartedAtRef = useRef<Map<string, number>>(new Map());
 
   const focusPromptTextarea = useCallback(() => {
     window.requestAnimationFrame(() => {
@@ -261,6 +282,8 @@ export function MediaStudioView() {
       enabledCustomProviders,
       keys,
       disabledProviders,
+      providerCustomModels,
+      providerHiddenModels,
     );
     setImageProvider(resolved.provider);
     setImageModel(resolved.model);
@@ -271,6 +294,64 @@ export function MediaStudioView() {
     imageModelTouched,
     imageProviderTouched,
     keys,
+    providerCustomModels,
+    providerHiddenModels,
+  ]);
+
+  // 删除或停用当前选中的自定义服务商（或隐藏当前选中模型）时自动回退可用渠道，不被 touched 标记卡死
+  useEffect(() => {
+    if (!customProvidersHydrated && imageProvider.startsWith('custom:')) return;
+    const customInvalid =
+      imageProvider.startsWith('custom:') &&
+      !enabledCustomProviders.some((p) => p.id === imageProvider);
+    const providerDisabled = disabledProviders.includes(imageProvider);
+    if (customInvalid || providerDisabled) {
+      const fallback = resolveInitialMediaTarget(
+        'image',
+        defaultImageModel,
+        enabledCustomProviders,
+        keys,
+        disabledProviders,
+        providerCustomModels,
+        providerHiddenModels,
+      );
+      setImageProviderTouched(false);
+      setImageModelTouched(false);
+      setImageProvider(fallback.provider);
+      setImageModel(fallback.model);
+      return;
+    }
+
+    if (imageProvider.startsWith('custom:')) {
+      const custom = enabledCustomProviders.find((p) => p.id === imageProvider);
+      if (custom) {
+        const hidden = new Set(providerHiddenModels[custom.id] ?? []);
+        const isCurrentHidden =
+          hidden.has(imageModel) ||
+          hidden.has(makeCustomModelId(custom.id, imageModel));
+        if (isCurrentHidden) {
+          const visible = getVisibleCustomProviderModels(
+            custom,
+            providerCustomModels,
+            providerHiddenModels,
+            'image',
+          );
+          if (visible.length > 0) {
+            setImageModel(visible[0]!);
+          }
+        }
+      }
+    }
+  }, [
+    customProvidersHydrated,
+    defaultImageModel,
+    disabledProviders,
+    enabledCustomProviders,
+    imageModel,
+    imageProvider,
+    keys,
+    providerCustomModels,
+    providerHiddenModels,
   ]);
 
   // 自动跟随默认生视频模型、内置密钥/停用状态与自定义中转站归属
@@ -282,6 +363,8 @@ export function MediaStudioView() {
       enabledCustomProviders,
       keys,
       disabledProviders,
+      providerCustomModels,
+      providerHiddenModels,
     );
     setVideoProvider(resolved.provider);
     setVideoModel(resolved.model);
@@ -290,8 +373,66 @@ export function MediaStudioView() {
     disabledProviders,
     enabledCustomProviders,
     keys,
+    providerCustomModels,
+    providerHiddenModels,
     videoModelTouched,
     videoProviderTouched,
+  ]);
+
+  // 删除或停用当前选中的自定义视频服务商（或隐藏当前视频模型）时自动回退可用渠道
+  useEffect(() => {
+    if (!customProvidersHydrated && videoProvider.startsWith('custom:')) return;
+    const customInvalid =
+      videoProvider.startsWith('custom:') &&
+      !enabledCustomProviders.some((p) => p.id === videoProvider);
+    const providerDisabled = disabledProviders.includes(videoProvider);
+    if (customInvalid || providerDisabled) {
+      const fallback = resolveInitialMediaTarget(
+        'video',
+        defaultVideoModel,
+        enabledCustomProviders,
+        keys,
+        disabledProviders,
+        providerCustomModels,
+        providerHiddenModels,
+      );
+      setVideoProviderTouched(false);
+      setVideoModelTouched(false);
+      setVideoProvider(fallback.provider);
+      setVideoModel(fallback.model);
+      return;
+    }
+
+    if (videoProvider.startsWith('custom:')) {
+      const custom = enabledCustomProviders.find((p) => p.id === videoProvider);
+      if (custom) {
+        const hidden = new Set(providerHiddenModels[custom.id] ?? []);
+        const isCurrentHidden =
+          hidden.has(videoModel) ||
+          hidden.has(makeCustomModelId(custom.id, videoModel));
+        if (isCurrentHidden) {
+          const visible = getVisibleCustomProviderModels(
+            custom,
+            providerCustomModels,
+            providerHiddenModels,
+            'video',
+          );
+          if (visible.length > 0) {
+            setVideoModel(visible[0]!);
+          }
+        }
+      }
+    }
+  }, [
+    customProvidersHydrated,
+    defaultVideoModel,
+    disabledProviders,
+    enabledCustomProviders,
+    keys,
+    providerCustomModels,
+    providerHiddenModels,
+    videoModel,
+    videoProvider,
   ]);
 
   // 接收「以此图生视频」首帧数据
@@ -309,7 +450,7 @@ export function MediaStudioView() {
     focusPromptTextarea();
   }, [handoffFirstFrame, clearHandoff, focusPromptTextarea, setSelectedItemId]);
 
-  // 监听排队/渲染中的视频任务，每 2 秒自动轮询
+  // 监听排队/渲染中的视频任务，每 2 秒自动轮询（支持手动暂停与超时自动暂停提醒）
   const activeVideoIdsKey = useMemo(
     () =>
       items
@@ -323,12 +464,51 @@ export function MediaStudioView() {
     [items],
   );
 
+  // 清理已结束或删除任务的轮询计时与暂停状态
+  useEffect(() => {
+    const activeSet = new Set(activeVideoIdsKey.split(',').filter(Boolean));
+    for (const id of Array.from(pollStartedAtRef.current.keys())) {
+      if (!activeSet.has(id)) {
+        pollStartedAtRef.current.delete(id);
+      }
+    }
+    for (const id of activeSet) {
+      if (!pollStartedAtRef.current.has(id)) {
+        pollStartedAtRef.current.set(id, Date.now());
+      }
+    }
+    setPausedPollingIds((prev) => {
+      const next = prev.filter((id) => activeSet.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+    setTimedOutPollingIds((prev) => {
+      const next = prev.filter((id) => activeSet.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [activeVideoIdsKey]);
+
+  const pausedPollingKey = pausedPollingIds.join(',');
+  const timedOutPollingKey = timedOutPollingIds.join(',');
+
   useEffect(() => {
     if (!activeVideoIdsKey) return;
-    const ids = activeVideoIdsKey.split(',').filter(Boolean);
+    const pausedSet = new Set(pausedPollingKey.split(',').filter(Boolean));
+    const timedOutSet = new Set(timedOutPollingKey.split(',').filter(Boolean));
+    const ids = activeVideoIdsKey
+      .split(',')
+      .filter((id) => Boolean(id) && !pausedSet.has(id) && !timedOutSet.has(id));
+    if (ids.length === 0) return;
+
     const timer = window.setInterval(() => {
       const store = useMediaStore.getState();
+      const nowMs = Date.now();
       for (const id of ids) {
+        const startedAt = pollStartedAtRef.current.get(id) ?? nowMs;
+        if (nowMs - startedAt >= VIDEO_POLL_TIMEOUT_MS) {
+          setTimedOutPollingIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
+          showNotice('视频渲染轮询已超过 10 分钟并暂停，可点击「恢复轮询」或「刷新进度」继续查询');
+          continue;
+        }
         if (pollingInFlightRef.current.has(id)) continue;
         pollingInFlightRef.current.add(id);
         void store
@@ -340,7 +520,7 @@ export function MediaStudioView() {
       }
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [activeVideoIdsKey]);
+  }, [activeVideoIdsKey, pausedPollingKey, showNotice, timedOutPollingKey]);
 
   const imageItems = useMemo(
     () => items.filter((item) => item.kind === 'image'),
@@ -386,6 +566,49 @@ export function MediaStudioView() {
     () => (lightboxItemId ? (items.find((i) => i.id === lightboxItemId) ?? null) : null),
     [items, lightboxItemId],
   );
+
+  const lightboxGalleryItems = useMemo(() => {
+    if (!lightboxItem) return [];
+    if (prioritizedActive.some((entry) => entry.id === lightboxItem.id)) {
+      return prioritizedActive;
+    }
+    const sameKind = lightboxItem.kind === 'image' ? imageItems : videoItems;
+    return prioritizeActiveMediaItems(sameKind);
+  }, [imageItems, lightboxItem, prioritizedActive, videoItems]);
+
+  const lightboxGalleryIndex = useMemo(
+    () =>
+      lightboxItem
+        ? lightboxGalleryItems.findIndex((entry) => entry.id === lightboxItem.id)
+        : -1,
+    [lightboxGalleryItems, lightboxItem],
+  );
+
+  const hasLightboxPrevItem = lightboxGalleryIndex > 0;
+  const hasLightboxNextItem =
+    lightboxGalleryIndex >= 0 &&
+    lightboxGalleryIndex < lightboxGalleryItems.length - 1;
+
+  const handleLightboxPrevItem = useCallback(() => {
+    if (lightboxGalleryIndex <= 0) return;
+    const prevItem = lightboxGalleryItems[lightboxGalleryIndex - 1];
+    if (!prevItem) return;
+    setLightboxItemId(prevItem.id);
+    setSelectedItemId(prevItem.id);
+  }, [lightboxGalleryIndex, lightboxGalleryItems, setSelectedItemId]);
+
+  const handleLightboxNextItem = useCallback(() => {
+    if (
+      lightboxGalleryIndex < 0 ||
+      lightboxGalleryIndex >= lightboxGalleryItems.length - 1
+    ) {
+      return;
+    }
+    const nextItem = lightboxGalleryItems[lightboxGalleryIndex + 1];
+    if (!nextItem) return;
+    setLightboxItemId(nextItem.id);
+    setSelectedItemId(nextItem.id);
+  }, [lightboxGalleryIndex, lightboxGalleryItems, setSelectedItemId]);
 
   const handleChangeTab = useCallback(
     (nextTab: MediaKind) => {
@@ -626,15 +849,146 @@ export function MediaStudioView() {
     [setSelectedItemId],
   );
 
-  const handlePolish = useCallback(() => {
-    if (activeTab === 'image') {
-      setImagePrompt((prev) => enrichImagePrompt(prev));
-    } else {
-      setVideoPrompt((prev) => enrichVideoPrompt(prev));
-    }
+  const handleRetryFailedItem = useCallback(
+    async (item: MediaGeneration) => {
+      if (submittingKind !== null) return;
+      const customRemoved =
+        item.provider.startsWith('custom:') &&
+        !enabledCustomProviders.some((p) => p.id === item.provider);
+      const effectiveProvider = customRemoved
+        ? item.kind === 'image'
+          ? imageProvider
+          : videoProvider
+        : item.provider;
+
+      setActiveTab(item.kind);
+      setFormError(null);
+      setDismissedError(null);
+      setIsDraftBlank(false);
+      setSubmittingKind(item.kind);
+      try {
+        if (item.kind === 'image') {
+          const created = await createImage({
+            provider: effectiveProvider,
+            model: item.model,
+            mode: item.mode === 'i2i' && item.sourceImageUrl ? 'i2i' : 't2i',
+            prompt: item.prompt,
+            negativePrompt: item.negativePrompt || undefined,
+            aspectRatio: item.aspectRatio || '16:9',
+            resolution: item.resolution || '2K',
+            count: Math.max(1, item.outputUrls.length || 1),
+            sourceImageDataUrl:
+              item.mode === 'i2i' && item.sourceImageUrl
+                ? item.sourceImageUrl
+                : undefined,
+            strength: item.mode === 'i2i' ? strength : undefined,
+          });
+          if (created.status === 'failed') {
+            setNotice(null);
+            return;
+          }
+          showNotice(`重试成功，已生成 ${created.outputUrls.length || 1} 张图像作品`);
+        } else {
+          const created = await createVideo({
+            provider: effectiveProvider,
+            model: item.model,
+            mode: item.mode === 'i2v' && item.sourceImageUrl ? 'i2v' : 't2v',
+            prompt: item.prompt,
+            aspectRatio: item.aspectRatio || '16:9',
+            resolution: item.resolution || '1080p',
+            durationSecs: item.durationSecs ?? 5,
+            cameraMotion: extractCameraMotionFromPrompt(item.prompt) ?? undefined,
+            firstFrameDataUrl:
+              item.mode === 'i2v' && item.sourceImageUrl
+                ? item.sourceImageUrl
+                : undefined,
+          });
+          if (created.status === 'failed') {
+            setNotice(null);
+            return;
+          }
+          if (created.status === 'succeeded') {
+            showNotice('重试成功，视频已渲染完成');
+            return;
+          }
+          showNotice('已重新提交视频渲染任务，正在自动追踪进度');
+        }
+      } catch (err) {
+        setFormError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSubmittingKind((prev) => (prev === item.kind ? null : prev));
+      }
+    },
+    [
+      createImage,
+      createVideo,
+      enabledCustomProviders,
+      imageProvider,
+      setActiveTab,
+      showNotice,
+      strength,
+      submittingKind,
+      videoProvider,
+    ],
+  );
+
+  const handleCancelVideoPolling = useCallback(
+    (id: string) => {
+      setPausedPollingIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
+      showNotice('已停止自动轮询，可随时点击「恢复轮询」或「刷新进度」');
+    },
+    [showNotice],
+  );
+
+  const handleResumeVideoPolling = useCallback(
+    async (id: string) => {
+      pollStartedAtRef.current.set(id, Date.now());
+      setPausedPollingIds((prev) => prev.filter((item) => item !== id));
+      setTimedOutPollingIds((prev) => prev.filter((item) => item !== id));
+      showNotice('已恢复自动轮询视频渲染进度');
+      try {
+        await pollVideo(id);
+      } catch {
+        // store error 已由 pollVideo 处理
+      }
+    },
+    [pollVideo, showNotice],
+  );
+
+  const handlePolish = useCallback(async () => {
+    if (polishingKind !== null) return;
+    const targetTab = activeTab;
+    const rawPrompt = targetTab === 'image' ? imagePrompt : videoPrompt;
     setFormError(null);
-    focusPromptTextarea();
-  }, [activeTab, focusPromptTextarea]);
+    setPolishingKind(targetTab);
+    try {
+      const result = await enrichMediaPromptWithLlm(rawPrompt, targetTab);
+      if (targetTab === 'image') {
+        setImagePrompt(result.prompt);
+      } else {
+        setVideoPrompt(result.prompt);
+      }
+      showNotice(
+        result.usedLlm
+          ? '已由模型润色提示词'
+          : '未检测到可用文本模型，已使用本地规则润色提示词',
+      );
+    } catch {
+      const fallbackPrompt =
+        targetTab === 'image'
+          ? enrichImagePrompt(rawPrompt)
+          : enrichVideoPrompt(rawPrompt);
+      if (targetTab === 'image') {
+        setImagePrompt(fallbackPrompt);
+      } else {
+        setVideoPrompt(fallbackPrompt);
+      }
+      showNotice('模型润色暂不可用，已使用本地规则润色提示词');
+    } finally {
+      setPolishingKind((prev) => (prev === targetTab ? null : prev));
+      focusPromptTextarea();
+    }
+  }, [activeTab, focusPromptTextarea, imagePrompt, polishingKind, showNotice, videoPrompt]);
 
   const handleToggleCameraMotion = useCallback(
     (motion: string) => {
@@ -693,6 +1047,12 @@ export function MediaStudioView() {
           item={displayedItem}
           submitting={submittingKind === activeTab}
           sidebarCollapsed={sidebarCollapsed}
+          pollingPaused={
+            Boolean(displayedItem && pausedPollingIds.includes(displayedItem.id))
+          }
+          pollingTimedOut={
+            Boolean(displayedItem && timedOutPollingIds.includes(displayedItem.id))
+          }
           onExpandSidebar={() => setSidebarCollapsed(false)}
           onOpenDefaultModelSettings={() => openSettings('default-model')}
           onPickStarterPrompt={(sample) => {
@@ -706,9 +1066,12 @@ export function MediaStudioView() {
           onHandoffToVideo={handleHandoffToVideo}
           onUseAsReference={handleUseAsReference}
           onReuseParams={handleReuseParams}
+          onRetryItem={handleRetryFailedItem}
           onPollVideo={async (id) => {
             await pollVideo(id);
           }}
+          onCancelPolling={handleCancelVideoPolling}
+          onResumePolling={handleResumeVideoPolling}
           onDownload={handleDownload}
           onCopyPrompt={handleCopyPrompt}
           onDelete={handleDelete}
@@ -717,8 +1080,11 @@ export function MediaStudioView() {
         <MediaCapsuleComposer
           activeTab={activeTab}
           submitting={submittingKind === activeTab}
+          polishing={polishingKind === activeTab}
           textareaRef={promptTextareaRef}
           enabledCustomProviders={enabledCustomProviders}
+          providerCustomModels={providerCustomModels}
+          providerHiddenModels={providerHiddenModels}
           visibleError={visibleError}
           formError={formError}
           notice={notice}
@@ -748,14 +1114,23 @@ export function MediaStudioView() {
             setImageProviderTouched(true);
             if (next.startsWith('custom:')) {
               const custom = enabledCustomProviders.find((p) => p.id === next);
-              if (custom && !custom.modelIds.includes(imageModel.trim())) {
-                const matchingModels = getCustomProviderModelsForKind(
+              if (custom) {
+                const allVisible = getVisibleCustomProviderModels(
                   custom,
-                  'image',
+                  providerCustomModels,
+                  providerHiddenModels,
                 );
-                if (matchingModels.length > 0) {
-                  setImageModel(matchingModels[0]!);
-                  setImageModelTouched(true);
+                if (!allVisible.includes(imageModel.trim())) {
+                  const matchingModels = getVisibleCustomProviderModels(
+                    custom,
+                    providerCustomModels,
+                    providerHiddenModels,
+                    'image',
+                  );
+                  if (matchingModels.length > 0) {
+                    setImageModel(matchingModels[0]!);
+                    setImageModelTouched(true);
+                  }
                 }
               }
             }
@@ -789,14 +1164,23 @@ export function MediaStudioView() {
             setVideoProviderTouched(true);
             if (next.startsWith('custom:')) {
               const custom = enabledCustomProviders.find((p) => p.id === next);
-              if (custom && !custom.modelIds.includes(videoModel.trim())) {
-                const matchingModels = getCustomProviderModelsForKind(
+              if (custom) {
+                const allVisible = getVisibleCustomProviderModels(
                   custom,
-                  'video',
+                  providerCustomModels,
+                  providerHiddenModels,
                 );
-                if (matchingModels.length > 0) {
-                  setVideoModel(matchingModels[0]!);
-                  setVideoModelTouched(true);
+                if (!allVisible.includes(videoModel.trim())) {
+                  const matchingModels = getVisibleCustomProviderModels(
+                    custom,
+                    providerCustomModels,
+                    providerHiddenModels,
+                    'video',
+                  );
+                  if (matchingModels.length > 0) {
+                    setVideoModel(matchingModels[0]!);
+                    setVideoModelTouched(true);
+                  }
                 }
               }
             }
@@ -825,9 +1209,16 @@ export function MediaStudioView() {
       {/* Fullscreen Split-Stage Lightbox */}
       <MediaLightbox
         item={lightboxItem}
+        hasPrevItem={hasLightboxPrevItem}
+        hasNextItem={hasLightboxNextItem}
+        galleryIndex={lightboxGalleryIndex >= 0 ? lightboxGalleryIndex : undefined}
+        galleryTotal={lightboxGalleryItems.length}
+        onPrevItem={handleLightboxPrevItem}
+        onNextItem={handleLightboxNextItem}
         onClose={() => setLightboxItemId(null)}
         onHandoffToVideo={handleHandoffToVideo}
         onReuseParams={handleReuseParams}
+        onRetryItem={handleRetryFailedItem}
         onUseAsReference={handleUseAsReference}
         onDownload={handleDownload}
         onCopyPrompt={handleCopyPrompt}

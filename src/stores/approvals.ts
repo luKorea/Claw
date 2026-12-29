@@ -23,6 +23,7 @@ export interface ShellRunBuffer {
 export interface ApprovalsState {
   pending: ToolApprovalRequest[];
   sessionAllowedTools: string[];
+  sessionConversationId: string | null;
   shellRuns: Record<string, ShellRunBuffer>;
   shellRunOrder: string[];
   activeShellRunId: string | null;
@@ -32,6 +33,7 @@ export interface ApprovalsState {
   denyAllPending: () => void;
   allowToolForSession: (toolName: string) => void;
   clearSessionAllowedTools: () => void;
+  syncConversationSession: (conversationId: string | null) => void;
 
   startShellRun: (runId: string, command: string, cwd?: string) => void;
   appendShellOutput: (event: ShellOutputEvent) => void;
@@ -47,6 +49,7 @@ const MAX_SHELL_OUTPUT_CHUNKS = 400;
 export const useApprovalsStore = create<ApprovalsState>((set, get) => ({
   pending: [],
   sessionAllowedTools: [],
+  sessionConversationId: null,
   shellRuns: {},
   shellRunOrder: [],
   activeShellRunId: null,
@@ -96,6 +99,15 @@ export const useApprovalsStore = create<ApprovalsState>((set, get) => ({
     })),
 
   clearSessionAllowedTools: () => set({ sessionAllowedTools: [] }),
+
+  syncConversationSession: (conversationId) =>
+    set((s) => {
+      if (s.sessionConversationId === conversationId) return s;
+      return {
+        sessionConversationId: conversationId,
+        sessionAllowedTools: [],
+      };
+    }),
 
   startShellRun: (runId, command, cwd = '') =>
     set((s) => ({
@@ -214,6 +226,7 @@ export function resetApprovalsStoreForTest(): void {
   useApprovalsStore.setState({
     pending: [],
     sessionAllowedTools: [],
+    sessionConversationId: null,
     shellRuns: {},
     shellRunOrder: [],
     activeShellRunId: null,

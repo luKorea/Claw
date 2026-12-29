@@ -97,7 +97,7 @@ describe('hooks/useGroupedModels', () => {
     const { result } = renderHook(() => useGroupedModels());
     const anthropicGroup = result.current.grouped['Anthropic'] ?? [];
     expect(anthropicGroup.length).toBeGreaterThanOrEqual(3);
-    expect(anthropicGroup.some((m) => m.id === 'claude-opus-4-8')).toBe(true);
+    expect(anthropicGroup.some((m) => m.id === 'claude-opus-4-6')).toBe(true);
     expect(anthropicGroup.some((m) => m.id === 'claude-sonnet-4-6')).toBe(true);
     // 其他 provider 不应出现
     expect(result.current.grouped['OpenAI']).toBeUndefined();

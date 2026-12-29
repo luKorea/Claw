@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import {
   CheckCircle2Icon,
   Code2Icon,
@@ -15,6 +16,7 @@ import {
 } from 'lucide-react';
 
 import { useSettingsStore } from '@/stores/settings';
+import { isTauriRuntime, isTestRuntime } from '@/lib/tauri-bridge';
 import type {
   FontSizeScale,
   MessageDensity,
@@ -98,8 +100,8 @@ const THEME_PRESET_OPTIONS: ReadonlyArray<ThemePresetOption> = [
     id: 'claude-amber',
     label: '暖陶橙',
     description: '温润暖陶阅读氛围',
-    lightHex: '#C96442',
-    darkHex: '#D97757',
+    lightHex: '#b8502f',
+    darkHex: '#e07b58',
   },
   {
     id: 'violet',
@@ -389,6 +391,13 @@ export function DisplayGeneralPanel() {
     setCssFeedback('已恢复默认样式');
   };
 
+  const handleCloseToTrayChange = (enabled: boolean) => {
+    setCloseToTray(enabled);
+    if (isTauriRuntime() || isTestRuntime()) {
+      void invoke('set_close_to_tray', { enabled }).catch(() => undefined);
+    }
+  };
+
   return (
     <div className="@container space-y-6">
       {/* Theme Visual Preview Cards */}
@@ -672,7 +681,7 @@ export function DisplayGeneralPanel() {
             id="close-to-tray-switch"
             aria-label="关闭主窗口最小化到托盘"
             checked={closeToTray}
-            onCheckedChange={setCloseToTray}
+            onCheckedChange={handleCloseToTrayChange}
           />
         </div>
 

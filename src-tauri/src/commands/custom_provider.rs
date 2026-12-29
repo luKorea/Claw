@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -10,16 +10,18 @@ use uuid::Uuid;
 
 use crate::commands::minimax::{
     find_sse_separator, parse_minimax_sse_block, MiniMaxParseState, MiniMaxStreamEvent,
-    MiniMaxUsage,
+    MiniMaxUsage, StreamCancelHandle,
 };
 use crate::db;
 use crate::error::{AppError, AppResult};
+use crate::util::{normalize_openai_api_key, sanitize_secret, Utf8StreamDecoder};
 
-static CANCELLED_STREAMS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static CANCEL_HANDLES: OnceLock<Mutex<HashMap<String, Arc<StreamCancelHandle>>>> = OnceLock::new();
 const CUSTOM_PROVIDER_USER_AGENT: &str = "claw-client/2.0";
 const CUSTOM_PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const AUTO_VISIBLE_OUTPUT_TIMEOUT: Duration = Duration::from_secs(45);
 const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const NON_STREAM_READ_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -129,37 +131,59 @@ pub struct CustomProviderChatTestResult {
     preview: Option<String>,
 }
 
-fn cancel_registry() -> &'static Mutex<HashSet<String>> {
-    CANCELLED_STREAMS.get_or_init(|| Mutex::new(HashSet::new()))
+fn cancel_registry() -> &'static Mutex<HashMap<String, Arc<StreamCancelHandle>>> {
+    CANCEL_HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn with_cancel_registry<T>(f: impl FnOnce(&mut HashSet<String>) -> T) -> AppResult<T> {
+fn with_cancel_registry<T>(
+    f: impl FnOnce(&mut HashMap<String, Arc<StreamCancelHandle>>) -> T,
+) -> AppResult<T> {
     let mut guard = cancel_registry()
         .lock()
         .map_err(|_| AppError::Other("Custom provider cancel registry poisoned".to_string()))?;
     Ok(f(&mut guard))
 }
 
-pub fn register_custom_stream(request_id: &str) -> AppResult<()> {
-    with_cancel_registry(|set| {
-        set.remove(request_id);
+fn register_custom_stream_handle(request_id: &str) -> AppResult<Arc<StreamCancelHandle>> {
+    with_cancel_registry(|map| {
+        let handle = Arc::new(StreamCancelHandle::new(false));
+        map.insert(request_id.to_string(), handle.clone());
+        handle
     })
 }
 
+#[cfg(test)]
+pub fn register_custom_stream(request_id: &str) -> AppResult<()> {
+    let _ = register_custom_stream_handle(request_id)?;
+    Ok(())
+}
+
 pub fn mark_custom_stream_cancelled(request_id: &str) -> AppResult<()> {
-    with_cancel_registry(|set| {
-        set.insert(request_id.to_string());
+    with_cancel_registry(|map| {
+        if let Some(handle) = map.get(request_id) {
+            handle.cancel();
+        } else {
+            map.insert(
+                request_id.to_string(),
+                Arc::new(StreamCancelHandle::new(true)),
+            );
+        }
     })
 }
 
 pub fn clear_custom_stream(request_id: &str) -> AppResult<()> {
-    with_cancel_registry(|set| {
-        set.remove(request_id);
+    with_cancel_registry(|map| {
+        map.remove(request_id);
     })
 }
 
+#[cfg(test)]
 pub fn is_custom_stream_cancelled(request_id: &str) -> AppResult<bool> {
-    with_cancel_registry(|set| set.contains(request_id))
+    with_cancel_registry(|map| {
+        map.get(request_id)
+            .map(|h| h.is_cancelled())
+            .unwrap_or(false)
+    })
 }
 
 fn now_ms() -> i64 {
@@ -599,30 +623,7 @@ fn anthropic_model_endpoints(base_url: &str) -> Vec<String> {
 }
 
 fn sanitize_error(message: &str, api_key: &str) -> String {
-    if api_key.is_empty() {
-        return message.to_string();
-    }
-    message.replace(api_key, "[secret]")
-}
-
-fn normalize_openai_api_key(raw: &str) -> String {
-    let mut value = raw.trim();
-    if let Some(rest) = value
-        .strip_prefix("Authorization:")
-        .or_else(|| value.strip_prefix("authorization:"))
-    {
-        value = rest.trim();
-    }
-    if value.len() >= 2
-        && ((value.starts_with('"') && value.ends_with('"'))
-            || (value.starts_with('\'') && value.ends_with('\'')))
-    {
-        value = &value[1..value.len() - 1];
-    }
-    if value.len() >= 7 && value[..7].eq_ignore_ascii_case("bearer ") {
-        value = value[7..].trim();
-    }
-    value.to_string()
+    sanitize_secret(message, api_key)
 }
 
 fn apply_openai_auth_headers(
@@ -734,10 +735,120 @@ fn data_payload(block: &str) -> Option<String> {
     Some(data)
 }
 
+/// 流式 `<think>...</think>` 拆分状态机（大小写不敏感，支持跨 chunk 标签边界与流末 flush）。
+#[derive(Default)]
+struct ThinkTagSplitter {
+    in_think: bool,
+    pending: String,
+}
+
+impl ThinkTagSplitter {
+    const OPEN_TAG: &'static str = "<think>";
+    const CLOSE_TAG: &'static str = "</think>";
+
+    fn push(&mut self, chunk: &str) -> Vec<MiniMaxStreamEvent> {
+        if chunk.is_empty() {
+            return Vec::new();
+        }
+        let mut combined = std::mem::take(&mut self.pending);
+        combined.push_str(chunk);
+
+        let mut events = Vec::new();
+        let mut cursor = 0usize;
+
+        while cursor < combined.len() {
+            let slice = &combined[cursor..];
+            let target = if self.in_think {
+                Self::CLOSE_TAG
+            } else {
+                Self::OPEN_TAG
+            };
+
+            if let Some(rel_pos) = find_ascii_case_insensitive(slice, target) {
+                let piece = &slice[..rel_pos];
+                if !piece.is_empty() {
+                    events.push(self.make_event(piece));
+                }
+                self.in_think = !self.in_think;
+                cursor += rel_pos + target.len();
+                continue;
+            }
+
+            let keep_len = trailing_tag_prefix_len(slice, target);
+            let emit_end = slice.len() - keep_len;
+            if emit_end > 0 {
+                events.push(self.make_event(&slice[..emit_end]));
+            }
+            if keep_len > 0 {
+                self.pending.push_str(&slice[emit_end..]);
+            }
+            break;
+        }
+
+        events
+    }
+
+    fn finish(&mut self) -> Vec<MiniMaxStreamEvent> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let tail = std::mem::take(&mut self.pending);
+        vec![self.make_event(&tail)]
+    }
+
+    fn make_event(&self, text: &str) -> MiniMaxStreamEvent {
+        if self.in_think {
+            MiniMaxStreamEvent::ThinkingDelta {
+                thinking: text.to_string(),
+            }
+        } else {
+            MiniMaxStreamEvent::TextDelta {
+                text: text.to_string(),
+            }
+        }
+    }
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    for start in 0..=(h.len() - n.len()) {
+        if h[start..start + n.len()]
+            .iter()
+            .zip(n.iter())
+            .all(|(hb, nb)| hb.to_ascii_lowercase() == *nb)
+        {
+            return Some(start);
+        }
+    }
+    None
+}
+
+fn trailing_tag_prefix_len(slice: &str, tag_lower: &str) -> usize {
+    let bytes = slice.as_bytes();
+    let tag = tag_lower.as_bytes();
+    let max_len = bytes.len().min(tag.len().saturating_sub(1));
+    for len in (1..=max_len).rev() {
+        let tail = &bytes[bytes.len() - len..];
+        if tail
+            .iter()
+            .zip(tag[..len].iter())
+            .all(|(hb, nb)| hb.to_ascii_lowercase() == *nb)
+        {
+            return len;
+        }
+    }
+    0
+}
+
 #[derive(Default)]
 struct OaiParseState {
     tool_acc: HashMap<i64, OaiToolAcc>,
     pending_stop_reason: Option<String>,
+    think_splitter: ThinkTagSplitter,
 }
 
 #[derive(Default)]
@@ -757,6 +868,7 @@ struct CustomResponseOutcome {
 }
 
 impl CustomResponseOutcome {
+    #[cfg(test)]
     fn has_visible_result(&self) -> bool {
         self.has_text || self.has_tool_use
     }
@@ -764,6 +876,38 @@ impl CustomResponseOutcome {
     fn has_any_progress(&self) -> bool {
         self.has_text || self.has_thinking || self.has_tool_use
     }
+}
+
+fn is_non_retryable_auto_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    for code in ["http 401", "http 402", "http 403", "http 429"] {
+        if lower.contains(code) {
+            return true;
+        }
+    }
+    const NON_RETRYABLE_KEYWORDS: &[&str] = &[
+        "invalid_api_key",
+        "incorrect api key",
+        "unauthorized",
+        "authentication_error",
+        "permission_error",
+        "insufficient_quota",
+        "insufficient balance",
+        "quota exceeded",
+        "balance",
+        "rate_limit",
+        "too many requests",
+        "model_not_found",
+        "model does not exist",
+        "does not exist",
+        "no available channel",
+        "closedendpoint",
+        "model_price_error",
+        "鉴权失败",
+    ];
+    NON_RETRYABLE_KEYWORDS
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 fn next_stream_chunk_timeout(
@@ -788,11 +932,34 @@ fn should_abort_auto_stream_for_no_progress(
 }
 
 fn flush_oai_tools(state: &mut OaiParseState) -> Vec<MiniMaxStreamEvent> {
+    let mut entries: Vec<(i64, OaiToolAcc)> = state.tool_acc.drain().collect();
+    entries.sort_by_key(|(index, _)| *index);
+
     let mut events = Vec::new();
-    for (_, acc) in state.tool_acc.drain() {
-        let Some(id) = acc.id else {
+    for (index, acc) in entries {
+        let id = acc
+            .id
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| acc.name.as_ref().map(|_| format!("call_{index}")));
+        let Some(id) = id else {
             continue;
         };
+        if !acc.started {
+            if let Some(name) = acc.name.filter(|s| !s.trim().is_empty()) {
+                events.push(MiniMaxStreamEvent::ToolUseStart {
+                    id: id.clone(),
+                    name,
+                });
+                if !acc.args.is_empty() {
+                    events.push(MiniMaxStreamEvent::ToolUseDelta {
+                        id: id.clone(),
+                        input_delta: acc.args.clone(),
+                    });
+                }
+            } else {
+                continue;
+            }
+        }
         let input = if acc.args.is_empty() {
             Value::Object(serde_json::Map::new())
         } else {
@@ -814,9 +981,36 @@ fn text_from_content(value: &Value) -> String {
             items
                 .iter()
                 .filter_map(|item| {
+                    if let Some(s) = item.as_str() {
+                        return Some(s);
+                    }
+                    if item.get("type").and_then(Value::as_str) == Some("thinking") {
+                        return None;
+                    }
                     item.get("text")
                         .and_then(Value::as_str)
                         .or_else(|| item.pointer("/text/value").and_then(Value::as_str))
+                })
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default()
+}
+
+fn thinking_from_content_array(value: &Value) -> String {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    if item.get("type").and_then(Value::as_str) == Some("thinking") {
+                        item.get("thinking")
+                            .or_else(|| item.get("text"))
+                            .and_then(Value::as_str)
+                    } else {
+                        None
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join("")
@@ -865,8 +1059,18 @@ fn parse_openai_non_stream(value: &Value) -> Vec<MiniMaxStreamEvent> {
         .get("content")
         .map(text_from_content)
         .unwrap_or_default();
+    if let Some(content_val) = message.get("content") {
+        let array_thinking = thinking_from_content_array(content_val);
+        if !array_thinking.is_empty() {
+            events.push(MiniMaxStreamEvent::ThinkingDelta {
+                thinking: array_thinking,
+            });
+        }
+    }
     if !text.is_empty() {
-        events.push(MiniMaxStreamEvent::TextDelta { text });
+        let mut splitter = ThinkTagSplitter::default();
+        events.extend(splitter.push(&text));
+        events.extend(splitter.finish());
     }
 
     if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
@@ -933,6 +1137,26 @@ fn parse_anthropic_non_stream(value: &Value) -> Vec<MiniMaxStreamEvent> {
                         .unwrap_or_default();
                     if !thinking.is_empty() {
                         events.push(MiniMaxStreamEvent::ThinkingDelta { thinking });
+                    }
+                    if let Some(sig) = block
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        events.push(MiniMaxStreamEvent::ThinkingSignatureDelta {
+                            signature: sig.to_string(),
+                        });
+                    }
+                }
+                Some("redacted_thinking") => {
+                    if let Some(data) = block
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        events.push(MiniMaxStreamEvent::RedactedThinking {
+                            data: data.to_string(),
+                        });
                     }
                 }
                 Some("tool_use") => {
@@ -1008,10 +1232,25 @@ fn parse_custom_non_stream_response(
     }
 }
 
+fn is_anthropic_sse_event_type(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "message_start"
+            | "content_block_start"
+            | "content_block_delta"
+            | "content_block_stop"
+            | "message_delta"
+            | "message_stop"
+            | "ping"
+            | "error"
+    )
+}
+
 fn parse_oai_sse_block(state: &mut OaiParseState, block: &str) -> Vec<MiniMaxStreamEvent> {
     let Some(data) = data_payload(block) else {
         if block.lines().any(|line| line.trim() == "data: [DONE]") {
-            let mut events = flush_oai_tools(state);
+            let mut events = state.think_splitter.finish();
+            events.extend(flush_oai_tools(state));
             events.push(MiniMaxStreamEvent::Done {
                 stop_reason: state.pending_stop_reason.take(),
             });
@@ -1036,21 +1275,25 @@ fn parse_oai_sse_block(state: &mut OaiParseState, block: &str) -> Vec<MiniMaxStr
     };
     for choice in choices {
         let delta = choice.get("delta").unwrap_or(&Value::Null);
-        if let Some(text) = delta.get("content").and_then(Value::as_str) {
-            if !text.is_empty() {
-                events.push(MiniMaxStreamEvent::TextDelta {
-                    text: text.to_string(),
-                });
-            }
-        }
         for field in ["reasoning_content", "reasoning", "thinking"] {
-            if let Some(thinking) = delta.get(field).and_then(Value::as_str) {
+            if let Some(field_val) = delta.get(field) {
+                let thinking = text_from_content(field_val);
                 if !thinking.is_empty() {
-                    events.push(MiniMaxStreamEvent::ThinkingDelta {
-                        thinking: thinking.to_string(),
-                    });
+                    events.push(MiniMaxStreamEvent::ThinkingDelta { thinking });
                     break;
                 }
+            }
+        }
+        if let Some(content_val) = delta.get("content") {
+            let array_thinking = thinking_from_content_array(content_val);
+            if !array_thinking.is_empty() {
+                events.push(MiniMaxStreamEvent::ThinkingDelta {
+                    thinking: array_thinking,
+                });
+            }
+            let text = text_from_content(content_val);
+            if !text.is_empty() {
+                events.extend(state.think_splitter.push(&text));
             }
         }
         if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
@@ -1060,14 +1303,30 @@ fn parse_oai_sse_block(state: &mut OaiParseState, block: &str) -> Vec<MiniMaxStr
                 };
                 let acc = state.tool_acc.entry(index).or_default();
                 let function = tool_call.get("function").unwrap_or(&Value::Null);
-                let id = tool_call.get("id").and_then(Value::as_str);
-                let name = function.get("name").and_then(Value::as_str);
+                let id = tool_call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let name = function
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 if acc.id.is_none() {
                     acc.id = id.map(ToOwned::to_owned);
                 }
                 if acc.name.is_none() {
                     acc.name = name.map(ToOwned::to_owned);
                 }
+
+                let prev_args_len = acc.args.len();
+                if let Some(args) = function.get("arguments").and_then(Value::as_str) {
+                    if !args.is_empty() {
+                        acc.args.push_str(args);
+                    }
+                }
+
                 if let (Some(id), Some(name)) = (&acc.id, &acc.name) {
                     if !acc.started {
                         acc.started = true;
@@ -1075,22 +1334,25 @@ fn parse_oai_sse_block(state: &mut OaiParseState, block: &str) -> Vec<MiniMaxStr
                             id: id.clone(),
                             name: name.clone(),
                         });
-                    }
-                }
-                if let Some(args) = function.get("arguments").and_then(Value::as_str) {
-                    acc.args.push_str(args);
-                    if let Some(id) = &acc.id {
+                        if !acc.args.is_empty() {
+                            events.push(MiniMaxStreamEvent::ToolUseDelta {
+                                id: id.clone(),
+                                input_delta: acc.args.clone(),
+                            });
+                        }
+                    } else if acc.args.len() > prev_args_len {
                         events.push(MiniMaxStreamEvent::ToolUseDelta {
                             id: id.clone(),
-                            input_delta: args.to_string(),
+                            input_delta: acc.args[prev_args_len..].to_string(),
                         });
                     }
                 }
             }
         }
         if let Some(stop_reason) = choice.get("finish_reason").and_then(Value::as_str) {
-            // 先 flush 工具调用并暂存 stop_reason，不提前发 Done，
+            // 先 flush <think> 尾部残留与工具调用，并暂存 stop_reason，不提前发 Done，
             // 以便继续接收 stream_options.include_usage 尾部独立 usage chunk，再于 [DONE] / EOF 发出 Done。
+            events.extend(state.think_splitter.finish());
             events.extend(flush_oai_tools(state));
             state.pending_stop_reason = Some(stop_reason.to_string());
         }
@@ -1106,18 +1368,18 @@ fn parse_openai_compatible_sse_block(
 ) -> Vec<MiniMaxStreamEvent> {
     if let Some(data) = data_payload(block) {
         if let Ok(value) = serde_json::from_str::<Value>(&data) {
-            if value.get("type").and_then(Value::as_str).is_some() {
+            if value.get("choices").is_none()
+                && value
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_anthropic_sse_event_type)
+            {
                 return parse_minimax_sse_block(anthropic_state, block);
             }
         }
     }
 
-    let events = parse_oai_sse_block(oai_state, block);
-    if events.is_empty() {
-        parse_minimax_sse_block(anthropic_state, block)
-    } else {
-        events
-    }
+    parse_oai_sse_block(oai_state, block)
 }
 
 fn custom_chat_http_error(status: reqwest::StatusCode, url: &str, body: &str) -> String {
@@ -1189,15 +1451,28 @@ fn non_streaming_body(body: &Value) -> AppResult<Value> {
     Ok(body)
 }
 
+#[derive(Clone, Copy)]
+struct StreamRequestOptions {
+    emit_done: bool,
+    enforce_visible_output_timeout: bool,
+}
+
 async fn stream_custom_request(
     input: &CustomProviderStreamInput,
     on_event: &Channel<MiniMaxStreamEvent>,
     client: &reqwest::Client,
     base_url: &str,
-    emit_done: bool,
-    enforce_visible_output_timeout: bool,
+    opts: StreamRequestOptions,
     outcome: &mut CustomResponseOutcome,
+    cancel: &StreamCancelHandle,
 ) -> AppResult<()> {
+    let StreamRequestOptions {
+        emit_done,
+        enforce_visible_output_timeout,
+    } = opts;
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
     let body = ensure_streaming_body(&input.body)?;
     let url = chat_endpoint(input.protocol, base_url);
     let request = apply_chat_auth_headers(
@@ -1207,23 +1482,34 @@ async fn stream_custom_request(
     );
 
     let initial_timeout = next_stream_chunk_timeout(enforce_visible_output_timeout, outcome);
-    let response = tokio::time::timeout(initial_timeout, request.send())
-        .await
-        .map_err(|_| {
-            AppError::Other(format!(
-                "Custom provider stream timed out waiting for response headers after {}s",
-                initial_timeout.as_secs()
-            ))
-        })?
-        .map_err(|e| AppError::Other(format!("Custom provider request failed: {e}")))?;
+    let response = tokio::select! {
+        biased;
+        _ = cancel.wait_cancelled() => return Ok(()),
+        res = tokio::time::timeout(initial_timeout, request.send()) => {
+            res.map_err(|_| {
+                AppError::Other(format!(
+                    "Custom provider stream timed out waiting for response headers after {}s",
+                    initial_timeout.as_secs()
+                ))
+            })?
+            .map_err(|e| AppError::Other(format!("Custom provider request failed: {e}")))?
+        }
+    };
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = tokio::select! {
+            biased;
+            _ = cancel.wait_cancelled() => return Ok(()),
+            res = tokio::time::timeout(Duration::from_secs(30), response.text()) => {
+                res.ok().and_then(|r| r.ok()).unwrap_or_default()
+            }
+        };
         return Err(AppError::Other(custom_chat_http_error(status, &url, &body)));
     }
 
     let mut response = response;
     let mut buffer = String::new();
+    let mut decoder = Utf8StreamDecoder::new();
     let started_at = Instant::now();
     let mut anthropic_state = MiniMaxParseState::default();
     let mut openai_anthropic_state = MiniMaxParseState::default();
@@ -1231,30 +1517,33 @@ async fn stream_custom_request(
 
     loop {
         let chunk_timeout = next_stream_chunk_timeout(enforce_visible_output_timeout, outcome);
-        let chunk_result = tokio::time::timeout(chunk_timeout, response.chunk())
-            .await
-            .map_err(|_| {
-                if enforce_visible_output_timeout && !outcome.has_any_progress() {
-                    AppError::Other(
-                        "Custom provider stream produced no chunks before fallback timeout"
-                            .to_string(),
-                    )
-                } else {
-                    AppError::Other(format!(
-                        "Custom provider stream idle timeout after {}s without chunks",
-                        chunk_timeout.as_secs()
-                    ))
-                }
-            })?;
-        let Some(chunk) = chunk_result
-            .map_err(|e| AppError::Other(format!("Custom provider stream read failed: {e}")))?
-        else {
+        let chunk_opt = tokio::select! {
+            biased;
+            _ = cancel.wait_cancelled() => return Ok(()),
+            res = tokio::time::timeout(chunk_timeout, response.chunk()) => {
+                res.map_err(|_| {
+                    if enforce_visible_output_timeout && !outcome.has_any_progress() {
+                        AppError::Other(
+                            "Custom provider stream produced no chunks before fallback timeout"
+                                .to_string(),
+                        )
+                    } else {
+                        AppError::Other(format!(
+                            "Custom provider stream idle timeout after {}s without chunks",
+                            chunk_timeout.as_secs()
+                        ))
+                    }
+                })?
+                .map_err(|e| AppError::Other(format!("Custom provider stream read failed: {e}")))?
+            }
+        };
+        let Some(chunk) = chunk_opt else {
             break;
         };
-        if is_custom_stream_cancelled(&input.request_id)? {
+        if cancel.is_cancelled() {
             return Ok(());
         }
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        buffer.push_str(&decoder.push(&chunk));
         while let Some((sep, sep_len)) = find_sse_separator(&buffer) {
             let block = buffer[..sep].to_string();
             buffer = buffer[sep + sep_len..].to_string();
@@ -1293,6 +1582,7 @@ async fn stream_custom_request(
         }
     }
 
+    buffer.push_str(&decoder.finish());
     if !buffer.trim().is_empty() {
         let events = match input.protocol {
             CustomProviderProtocol::OpenAiCompatible => parse_openai_compatible_sse_block(
@@ -1307,6 +1597,11 @@ async fn stream_custom_request(
         if observe_and_send_events(on_event, events, outcome, emit_done, false)? {
             return Ok(());
         }
+    }
+
+    let remaining_think = oai_state.think_splitter.finish();
+    if !remaining_think.is_empty() {
+        observe_and_send_events(on_event, remaining_think, outcome, emit_done, false)?;
     }
 
     let remaining_tools = flush_oai_tools(&mut oai_state);
@@ -1337,7 +1632,11 @@ async fn non_stream_custom_request(
     client: &reqwest::Client,
     base_url: &str,
     skip_thinking: bool,
+    cancel: &StreamCancelHandle,
 ) -> AppResult<CustomResponseOutcome> {
+    if cancel.is_cancelled() {
+        return Ok(CustomResponseOutcome::default());
+    }
     let body = non_streaming_body(&input.body)?;
     let url = chat_endpoint(input.protocol, base_url);
     let request = apply_chat_auth_headers(
@@ -1345,20 +1644,47 @@ async fn non_stream_custom_request(
         client.post(&url).json(&body),
         &input.api_key,
     );
-    let response = request
-        .send()
-        .await
-        .map_err(|e| AppError::Other(format!("Custom provider request failed: {e}")))?;
+    let response = tokio::select! {
+        biased;
+        _ = cancel.wait_cancelled() => return Ok(CustomResponseOutcome::default()),
+        res = tokio::time::timeout(NON_STREAM_READ_TIMEOUT, request.send()) => {
+            res.map_err(|_| {
+                AppError::Other(format!(
+                    "Custom provider non-stream request timed out after {}s ({url})",
+                    NON_STREAM_READ_TIMEOUT.as_secs()
+                ))
+            })?
+            .map_err(|e| AppError::Other(format!("Custom provider request failed: {e}")))?
+        }
+    };
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = tokio::select! {
+            biased;
+            _ = cancel.wait_cancelled() => return Ok(CustomResponseOutcome::default()),
+            res = tokio::time::timeout(Duration::from_secs(30), response.text()) => {
+                res.ok().and_then(|r| r.ok()).unwrap_or_default()
+            }
+        };
         return Err(AppError::Other(custom_chat_http_error(status, &url, &body)));
     }
 
-    let value = response
-        .json::<Value>()
-        .await
-        .map_err(|e| AppError::Other(format!("Custom provider JSON invalid ({url}): {e}")))?;
+    let value = tokio::select! {
+        biased;
+        _ = cancel.wait_cancelled() => return Ok(CustomResponseOutcome::default()),
+        res = tokio::time::timeout(NON_STREAM_READ_TIMEOUT, response.json::<Value>()) => {
+            res.map_err(|_| {
+                AppError::Other(format!(
+                    "Custom provider non-stream body read timed out after {}s ({url})",
+                    NON_STREAM_READ_TIMEOUT.as_secs()
+                ))
+            })?
+            .map_err(|e| AppError::Other(format!("Custom provider JSON invalid ({url}): {e}")))?
+        }
+    };
+    if cancel.is_cancelled() {
+        return Ok(CustomResponseOutcome::default());
+    }
     let events = parse_custom_non_stream_response(input.protocol, &value);
     let mut outcome = CustomResponseOutcome::default();
     observe_and_send_events(on_event, events, &mut outcome, true, skip_thinking)?;
@@ -1370,16 +1696,32 @@ async fn auto_custom_request(
     on_event: &Channel<MiniMaxStreamEvent>,
     client: &reqwest::Client,
     base_url: &str,
+    cancel: &StreamCancelHandle,
+    emitted_progress: &mut bool,
 ) -> AppResult<()> {
     let mut outcome = CustomResponseOutcome::default();
-    let stream_result =
-        stream_custom_request(input, on_event, client, base_url, false, true, &mut outcome).await;
-    if is_custom_stream_cancelled(&input.request_id)? {
+    let stream_result = stream_custom_request(
+        input,
+        on_event,
+        client,
+        base_url,
+        StreamRequestOptions {
+            emit_done: false,
+            enforce_visible_output_timeout: true,
+        },
+        &mut outcome,
+        cancel,
+    )
+    .await;
+    if outcome.has_any_progress() {
+        *emitted_progress = true;
+    }
+    if cancel.is_cancelled() {
         return Ok(());
     }
 
     match stream_result {
-        Ok(()) if outcome.has_visible_result() => {
+        Ok(()) if outcome.has_any_progress() => {
             send_event(
                 on_event,
                 MiniMaxStreamEvent::Done {
@@ -1389,39 +1731,37 @@ async fn auto_custom_request(
             Ok(())
         }
         Ok(()) => {
-            non_stream_custom_request(
-                input,
-                on_event,
-                client,
-                base_url,
-                outcome.has_thinking,
-            )
-            .await?;
+            // 流正常结束但未产出任何内容（0 进度），尝试非流式回退
+            let ns_outcome =
+                non_stream_custom_request(input, on_event, client, base_url, false, cancel)
+                    .await?;
+            if ns_outcome.has_any_progress() {
+                *emitted_progress = true;
+            }
             Ok(())
         }
-        Err(_) if outcome.has_text => {
-            send_event(
-                on_event,
-                MiniMaxStreamEvent::Done {
-                    stop_reason: outcome.stop_reason.clone(),
-                },
-            )?;
+        Err(stream_error) => {
+            // 一旦已向前端发过任何 ThinkingDelta/ToolUseStart/TextDelta，绝不触发回退重发重复块
+            if outcome.has_any_progress() {
+                return Err(stream_error);
+            }
+            // 明确认证 / 余额 / 限流 / 模型不存在等非协议错误直接止损，不做无意义重试
+            if is_non_retryable_auto_error(&stream_error.to_string()) {
+                return Err(stream_error);
+            }
+            let ns_outcome =
+                non_stream_custom_request(input, on_event, client, base_url, false, cancel)
+                    .await
+                    .map_err(|fallback_error| {
+                        AppError::Other(format!(
+                            "Custom provider auto mode failed. Stream: {stream_error}; fallback: {fallback_error}"
+                        ))
+                    })?;
+            if ns_outcome.has_any_progress() {
+                *emitted_progress = true;
+            }
             Ok(())
         }
-        Err(stream_error) => non_stream_custom_request(
-            input,
-            on_event,
-            client,
-            base_url,
-            false,
-        )
-        .await
-        .map(|_| ())
-        .map_err(|fallback_error| {
-            AppError::Other(format!(
-                "Custom provider auto mode failed. Stream: {stream_error}; fallback: {fallback_error}"
-            ))
-        }),
     }
 }
 
@@ -1446,6 +1786,7 @@ fn protocol_fallback_input(input: &CustomProviderStreamInput) -> Option<CustomPr
 async fn stream_custom_inner(
     input: &CustomProviderStreamInput,
     on_event: &Channel<MiniMaxStreamEvent>,
+    cancel: &StreamCancelHandle,
 ) -> AppResult<()> {
     if input.request_id.trim().is_empty() {
         return Err(AppError::InvalidInput("requestId 不能为空".to_string()));
@@ -1454,6 +1795,9 @@ async fn stream_custom_inner(
         return Err(AppError::InvalidInput(
             "自定义模型 API Key 不能为空".to_string(),
         ));
+    }
+    if cancel.is_cancelled() {
+        return Ok(());
     }
 
     let base_url = validate_custom_base_url(&input.base_url)?;
@@ -1471,32 +1815,56 @@ async fn stream_custom_inner(
                 on_event,
                 &client,
                 &base_url,
-                true,
-                false,
+                StreamRequestOptions {
+                    emit_done: true,
+                    enforce_visible_output_timeout: false,
+                },
                 &mut outcome,
+                cancel,
             )
             .await?;
         }
         CustomProviderStreamMode::NonStream => {
-            non_stream_custom_request(input, on_event, &client, &base_url, false).await?;
+            non_stream_custom_request(input, on_event, &client, &base_url, false, cancel).await?;
         }
         CustomProviderStreamMode::Auto => {
-            let primary_result = auto_custom_request(input, on_event, &client, &base_url).await;
+            let mut emitted_progress = false;
+            let primary_result = auto_custom_request(
+                input,
+                on_event,
+                &client,
+                &base_url,
+                cancel,
+                &mut emitted_progress,
+            )
+            .await;
             if let Err(primary_error) = primary_result {
-                if !is_custom_stream_cancelled(&input.request_id)? {
+                if !cancel.is_cancelled()
+                    && !emitted_progress
+                    && !is_non_retryable_auto_error(&primary_error.to_string())
+                {
                     if let Some(fallback_input) = protocol_fallback_input(input) {
-                        auto_custom_request(&fallback_input, on_event, &client, &base_url)
-                            .await
-                            .map_err(|fallback_error| {
-                                AppError::Other(format!(
-                                    "Custom provider protocol fallback failed. Primary {}: {primary_error}; fallback {}: {fallback_error}",
-                                    protocol_to_db(input.protocol),
-                                    protocol_to_db(fallback_input.protocol),
-                                ))
-                            })?;
+                        auto_custom_request(
+                            &fallback_input,
+                            on_event,
+                            &client,
+                            &base_url,
+                            cancel,
+                            &mut emitted_progress,
+                        )
+                        .await
+                        .map_err(|fallback_error| {
+                            AppError::Other(format!(
+                                "Custom provider protocol fallback failed. Primary {}: {primary_error}; fallback {}: {fallback_error}",
+                                protocol_to_db(input.protocol),
+                                protocol_to_db(fallback_input.protocol),
+                            ))
+                        })?;
                     } else {
                         return Err(primary_error);
                     }
+                } else if !cancel.is_cancelled() {
+                    return Err(primary_error);
                 }
             }
         }
@@ -1509,24 +1877,26 @@ pub async fn stream_custom_provider(
     input: CustomProviderStreamInput,
     on_event: Channel<MiniMaxStreamEvent>,
 ) -> AppResult<()> {
-    register_custom_stream(&input.request_id)?;
-    let result = stream_custom_inner(&input, &on_event).await;
+    let cancel_handle = register_custom_stream_handle(&input.request_id)?;
+    let result = stream_custom_inner(&input, &on_event, &cancel_handle).await;
     let _ = clear_custom_stream(&input.request_id);
 
     if let Err(err) = result {
-        let endpoint = chat_endpoint(input.protocol, &input.base_url);
-        let model = input
-            .body
-            .get("model")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        let detail = format!(
-            "{err} [protocol={}, model={model}, endpoint={endpoint}, streamMode={}]",
-            protocol_to_db(input.protocol),
-            stream_mode_to_db(input.stream_mode),
-        );
-        let message = sanitize_error(&detail, &input.api_key);
-        send_event(&on_event, MiniMaxStreamEvent::Error { message })?;
+        if !cancel_handle.is_cancelled() {
+            let endpoint = chat_endpoint(input.protocol, &input.base_url);
+            let model = input
+                .body
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let detail = format!(
+                "{err} [protocol={}, model={model}, endpoint={endpoint}, streamMode={}]",
+                protocol_to_db(input.protocol),
+                stream_mode_to_db(input.stream_mode),
+            );
+            let message = sanitize_error(&detail, &input.api_key);
+            send_event(&on_event, MiniMaxStreamEvent::Error { message })?;
+        }
     }
 
     Ok(())
@@ -1554,6 +1924,31 @@ fn test_chat_body(input: &CustomProviderChatTestInput) -> Value {
     }
 }
 
+fn summarize_chat_test_events(events: &[MiniMaxStreamEvent]) -> (bool, bool, Option<String>) {
+    let mut has_text = false;
+    let mut has_thinking = false;
+    let mut text_preview = None;
+    let mut thinking_preview = None;
+    for event in events {
+        match event {
+            MiniMaxStreamEvent::TextDelta { text } if !text.trim().is_empty() => {
+                has_text = true;
+                if text_preview.is_none() {
+                    text_preview = Some(text.trim().chars().take(120).collect());
+                }
+            }
+            MiniMaxStreamEvent::ThinkingDelta { thinking } if !thinking.trim().is_empty() => {
+                has_thinking = true;
+                if thinking_preview.is_none() {
+                    thinking_preview = Some(thinking.trim().chars().take(120).collect());
+                }
+            }
+            _ => {}
+        }
+    }
+    (has_text, has_thinking, text_preview.or(thinking_preview))
+}
+
 async fn test_custom_provider_chat_inner(
     input: &CustomProviderChatTestInput,
 ) -> AppResult<CustomProviderChatTestResult> {
@@ -1572,6 +1967,9 @@ async fn test_custom_provider_chat_inner(
     }
 
     let primary_error = primary_result.unwrap_err();
+    if is_non_retryable_auto_error(&primary_error.to_string()) {
+        return Err(primary_error);
+    }
     let fallback_protocol = alternate_protocol(input.protocol);
     test_custom_provider_chat_protocol(input, fallback_protocol)
         .await
@@ -1617,26 +2015,7 @@ async fn test_custom_provider_chat_protocol(
         ))
     })?;
     let events = parse_custom_non_stream_response(protocol, &value);
-    let mut has_text = false;
-    let mut has_thinking = false;
-    let mut preview = None;
-    for event in events {
-        match event {
-            MiniMaxStreamEvent::TextDelta { text } if !text.trim().is_empty() => {
-                has_text = true;
-                if preview.is_none() {
-                    preview = Some(text.trim().chars().take(120).collect());
-                }
-            }
-            MiniMaxStreamEvent::ThinkingDelta { thinking } if !thinking.trim().is_empty() => {
-                has_thinking = true;
-                if preview.is_none() {
-                    preview = Some(thinking.trim().chars().take(120).collect());
-                }
-            }
-            _ => {}
-        }
-    }
+    let (has_text, has_thinking, preview) = summarize_chat_test_events(&events);
 
     if !has_text && !has_thinking {
         return Err(AppError::Other(format!(
@@ -2476,5 +2855,115 @@ data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","
             &empty,
             Duration::from_secs(180)
         ));
+    }
+
+    #[test]
+    fn think_tag_splitter_splits_across_chunk_boundaries_and_preserves_html() {
+        let mut oai_state = OaiParseState::default();
+        let chunks = [
+            r#"data: {"choices":[{"delta":{"content":"前缀<th"}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"ink>推理一步</th"}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"ink>正文<th>表头</th>"}}]}"#,
+            "data: [DONE]",
+        ];
+        let mut events = Vec::new();
+        for c in chunks {
+            events.extend(parse_oai_sse_block(&mut oai_state, c));
+        }
+
+        let thinking: String = events
+            .iter()
+            .filter_map(|e| match e {
+                MiniMaxStreamEvent::ThinkingDelta { thinking } => Some(thinking.as_str()),
+                _ => None,
+            })
+            .collect();
+        let text: String = events
+            .iter()
+            .filter_map(|e| match e {
+                MiniMaxStreamEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(thinking, "推理一步");
+        assert_eq!(text, "前缀正文<th>表头</th>");
+    }
+
+    #[test]
+    fn oai_sse_handles_empty_tool_id_split_chunks_and_array_delta_content() {
+        let mut oai_state = OaiParseState::default();
+        let mut events = Vec::new();
+        events.extend(parse_oai_sse_block(
+            &mut oai_state,
+            r#"data: {"choices":[{"delta":{"content":[{"type":"thinking","thinking":"先想"},{"type":"text","text":"答案"}]}}]}"#,
+        ));
+        events.extend(parse_oai_sse_block(
+            &mut oai_state,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}"#,
+        ));
+        events.extend(parse_oai_sse_block(
+            &mut oai_state,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_real","function":{"arguments":"\"/tmp/b\"}"}}]}}]}"#,
+        ));
+        events.extend(parse_oai_sse_block(&mut oai_state, "data: [DONE]"));
+
+        assert!(events.contains(&MiniMaxStreamEvent::ThinkingDelta {
+            thinking: "先想".to_string()
+        }));
+        assert!(events.contains(&MiniMaxStreamEvent::TextDelta {
+            text: "答案".to_string()
+        }));
+        assert!(events.contains(&MiniMaxStreamEvent::ToolUseStart {
+            id: "call_real".to_string(),
+            name: "read_file".to_string()
+        }));
+        assert!(events.contains(&MiniMaxStreamEvent::ToolUseEnd {
+            id: "call_real".to_string(),
+            input: serde_json::json!({ "path": "/tmp/b" })
+        }));
+    }
+
+    #[test]
+    fn openai_compatible_sse_does_not_misclassify_oai_json_with_type_field() {
+        let mut oai_state = OaiParseState::default();
+        let mut anthropic_state = MiniMaxParseState::default();
+        let events = parse_openai_compatible_sse_block(
+            &mut oai_state,
+            &mut anthropic_state,
+            r#"data: {"type":"chat.completion.chunk","choices":[{"delta":{"content":"hello"}}]}"#,
+        );
+        assert_eq!(
+            events,
+            vec![MiniMaxStreamEvent::TextDelta {
+                text: "hello".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn non_retryable_auto_errors_fail_fast_and_chat_test_prefers_text_preview() {
+        assert!(is_non_retryable_auto_error(
+            "Custom provider chat HTTP 401 (https://llm.example.com): unauthorized"
+        ));
+        assert!(is_non_retryable_auto_error("HTTP 429 rate_limit exceeded"));
+        assert!(is_non_retryable_auto_error(
+            "HTTP 400: model_not_found: bad-model"
+        ));
+        assert!(!is_non_retryable_auto_error(
+            "Custom provider chat HTTP 404 (https://llm.example.com/v1/messages): Not Found"
+        ));
+
+        let (has_text, has_thinking, preview) = summarize_chat_test_events(&[
+            MiniMaxStreamEvent::ThinkingDelta {
+                thinking: "内部思考草稿...".to_string(),
+            },
+            MiniMaxStreamEvent::TextDelta {
+                text: "OK".to_string(),
+            },
+        ]);
+        assert!(has_text);
+        assert!(has_thinking);
+        assert_eq!(preview.as_deref(), Some("OK"));
     }
 }

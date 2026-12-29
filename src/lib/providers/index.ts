@@ -89,6 +89,13 @@ export function selectAdapter(provider: ProviderId): ProviderAdapter {
   return PROVIDER_ADAPTERS[provider];
 }
 
-export type { ProviderAdapter, AdapterEvent, AdapterRequest, AdapterMessage } from './types';
+export {
+  mergeStreamUsage,
+  type ProviderAdapter,
+  type AdapterEvent,
+  type AdapterRequest,
+  type AdapterMessage,
+  type AdapterThinkingBlock,
+} from './types';
 export { buildAdapterMessages, chatMessageToAdapter } from './messages';
 export { resolveAnthropicMaxTokens } from './anthropic';

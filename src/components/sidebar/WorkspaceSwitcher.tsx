@@ -16,6 +16,7 @@ import { registerBrowserWorkspaceFiles } from '@/lib/browser-fallback';
 import { pickLocalDirectory } from '@/lib/local-picker';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { Input } from '@/components/ui/input';
 import { Spinner } from '@/components/ui/spinner';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
@@ -45,6 +46,10 @@ export function WorkspaceSwitcher() {
   const [wsName, setWsName] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [pendingDeleteWs, setPendingDeleteWs] = useState<{
+    id: string;
+    name: string;
+  } | null>(null);
 
   const activeWorkspace =
     workspaces.find((w) => w.id === activeWorkspaceId) ?? null;
@@ -115,6 +120,7 @@ export function WorkspaceSwitcher() {
   const busy = picking || submitting;
 
   return (
+    <>
     <Popover
       open={open}
       onOpenChange={(next) => {
@@ -247,10 +253,10 @@ export function WorkspaceSwitcher() {
                 <button
                   type="button"
                   aria-label={`删除工作区 ${ws.name}`}
-                  className="rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/10 hover:text-destructive group-hover/ws:opacity-100 cursor-pointer"
+                  className="rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/10 hover:text-destructive group-hover/ws:opacity-100 focus-visible:opacity-100 cursor-pointer"
                   onClick={(e) => {
                     e.stopPropagation();
-                    void deleteWorkspace(ws.id);
+                    setPendingDeleteWs({ id: ws.id, name: ws.name });
                   }}
                 >
                   <Trash2Icon className="size-3" />
@@ -370,5 +376,22 @@ export function WorkspaceSwitcher() {
         </div>
       </PopoverContent>
     </Popover>
+
+    <ConfirmDialog
+      open={Boolean(pendingDeleteWs)}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) setPendingDeleteWs(null);
+      }}
+      title={`移除工作区「${pendingDeleteWs?.name ?? ''}」`}
+      description="仅从 Claw 列表中解绑该工作区，不会删除本地磁盘上的任何文件。"
+      confirmText="移除"
+      destructive
+      onConfirm={async () => {
+        if (!pendingDeleteWs) return;
+        await deleteWorkspace(pendingDeleteWs.id);
+        setPendingDeleteWs(null);
+      }}
+    />
+    </>
   );
 }

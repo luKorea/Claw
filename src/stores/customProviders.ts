@@ -1,5 +1,9 @@
 import { create } from 'zustand';
 
+import {
+  inferModelEntry,
+  inferModelModality,
+} from '@/components/settings/providerCatalog';
 import { now, uuid } from '@/lib/utils';
 import {
   createCustomProvider as createCustomProviderConfig,
@@ -7,8 +11,11 @@ import {
   listCustomProviders as listCustomProviderConfigs,
   updateCustomProvider as updateCustomProviderConfig,
 } from '@/lib/customProviders';
+import { useProviderKeysStore } from '@/stores/providerKeys';
 import { useSettingsStore } from '@/stores/settings';
 import {
+  ALL_PROVIDER_IDS,
+  getFirstModelForProvider,
   isCustomModelId,
   isCustomProviderId,
   makeCustomModelId,
@@ -177,15 +184,23 @@ function mergePatch(provider: CustomProvider, patch: CustomProviderPatch): Custo
 
 export function customProviderToModelInfos(provider: CustomProvider): ModelInfo[] {
   const groupLabel = `${provider.name} · 自定义`;
-  return provider.modelIds.map((modelId) => ({
-    id: makeCustomModelId(provider.id, modelId),
-    provider: provider.id,
-    label:
-      provider.modelIds.length === 1 ? provider.name : `${provider.name} · ${modelId}`,
-    family: provider.protocol,
-    supportsThinking: provider.supportsThinking,
-    groupLabel,
-  }));
+  return provider.modelIds.map((modelId) => {
+    const inferred = inferModelEntry(modelId, {
+      supportsThinking: provider.supportsThinking,
+      supportsTools: provider.supportsTools,
+    });
+    const isChat = inferModelModality(modelId) === 'chat';
+    return {
+      id: makeCustomModelId(provider.id, modelId),
+      provider: provider.id,
+      label:
+        provider.modelIds.length === 1 ? provider.name : `${provider.name} · ${modelId}`,
+      family: inferred.family || provider.protocol,
+      supportsThinking: isChat && (Boolean(provider.supportsThinking) || inferred.supportsThinking),
+      supportsVision: isChat && inferred.supportsVision,
+      groupLabel,
+    };
+  });
 }
 
 export function customProviderToModelInfo(provider: CustomProvider): ModelInfo {
@@ -320,6 +335,30 @@ export const useCustomProvidersStore = create<CustomProvidersState>((set, get) =
       providers: state.providers.filter((provider) => provider.id !== id),
       error: null,
     }));
+
+    // 级联清理 settings 中悬空引用，并自动兜底可用 defaultModel
+    const settingsState = useSettingsStore.getState();
+    const disabledSet = new Set(
+      settingsState.disabledProviders.filter((item) => item !== id),
+    );
+    const keys = useProviderKeysStore.getState().keys;
+    let fallbackModel: string | undefined;
+    for (const staticPid of ALL_PROVIDER_IDS) {
+      if (keys[staticPid]?.configured && !disabledSet.has(staticPid)) {
+        const first = getFirstModelForProvider(staticPid);
+        if (first) {
+          fallbackModel = first.id;
+          break;
+        }
+      }
+    }
+    if (!fallbackModel) {
+      const remainingCustom = getFirstEnabledCustomModel();
+      if (remainingCustom) {
+        fallbackModel = remainingCustom.modelId;
+      }
+    }
+    settingsState.cleanupProviderReferences(id, fallbackModel);
   },
 }));
 

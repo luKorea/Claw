@@ -1,7 +1,8 @@
+import { inferModelModality } from '@/components/settings/providerCatalog';
 import type { CustomProviderProtocol } from '@/stores/customProviders';
 
 const NON_CHAT_MODEL_RE =
-  /(^|[-_/.])(image|img|dall-e|flux|midjourney|mj|ideogram|recraft|seedream|kolors|sdxl|sd3|stable-diffusion|imagen|video|sora|veo|kling|hailuo|runway|luma|pika|seedance|vidu|cogvideo|tts|whisper|speech|audio|music|suno|udio|embed|embedding|embeddings|bge|e5|rerank|reranker|moderation|realtime|transcribe|transcription|ocr)([-_/.0-9]|$)/i;
+  /(^|[-_/.])(image|img|dall-e|flux|midjourney|mj|ideogram|recraft|seedream|kolors|sdxl|sd3|stable-diffusion|imagen|video|sora|veo|kling|hailuo|runway|luma|pika|seedance|vidu|cogvideo|happywan|happyhorse|minimax-h\d+|wanx|tts|whisper|speech|audio|music|suno|udio|embed|embedding|embeddings|bge|e5|rerank|reranker|moderation|realtime|transcribe|transcription|ocr)([-_/.0-9]|$)/i;
 
 const AUTH_OR_QUOTA_ERROR_RE =
   /\b(401|403|unauthorized|invalid_api_key|authentication_error|permission_error|insufficient_quota|quota_exceeded)\b|鉴权失败|密钥无效|余额不足|额度不足/i;
@@ -18,6 +19,7 @@ const DEFAULT_PLACEHOLDER_MODELS = new Set(['gpt-4o', 'claude-sonnet-4-6']);
 export function isNonChatModelId(modelId: string): boolean {
   const lower = modelId.trim().toLowerCase();
   if (!lower) return true;
+  if (inferModelModality(lower) !== 'chat') return true;
   if (lower.startsWith('text-embedding') || lower.includes('embedding')) return true;
   if (lower.includes('-t2v') || lower.includes('-i2v') || lower.includes('-t2i') || lower.includes('-i2i')) {
     return true;

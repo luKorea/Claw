@@ -5,7 +5,7 @@
  * 内部维护状态机: text / thinking / tool_use 累积;tool_use 在 end 时解析 JSON。
  */
 
-import type { AdapterEvent } from '@/lib/providers/types';
+import { mergeStreamUsage, type AdapterEvent } from '@/lib/providers/types';
 import type { ContentBlock, Usage } from '@/types/claude';
 
 export interface StreamCallbacks {
@@ -53,6 +53,23 @@ export async function consumeStream(
           cb.onThinking(event.thinking);
           break;
         }
+        case 'thinking_signature_delta': {
+          if (currentThinkingIndex < 0) {
+            currentThinkingIndex = blocks.length;
+            blocks.push({ type: 'thinking', thinking: '', signature: event.signature });
+          } else {
+            const blk = blocks[currentThinkingIndex];
+            if (blk.type === 'thinking') {
+              blk.signature = (blk.signature ?? '') + event.signature;
+            }
+          }
+          break;
+        }
+        case 'redacted_thinking': {
+          currentThinkingIndex = -1;
+          blocks.push({ type: 'redacted_thinking', data: event.data });
+          break;
+        }
         case 'tool_use_start': {
           // 先 flush 之前的 text/thinking block
           currentTextIndex = -1;
@@ -87,9 +104,8 @@ export async function consumeStream(
           break;
         }
         case 'usage': {
-          // 合并:后到的覆盖
-          usage = { ...(usage ?? {}), ...event.usage };
-          cb.onUsage(usage);
+          usage = mergeStreamUsage(usage, event.usage);
+          if (usage) cb.onUsage(usage);
           break;
         }
         case 'done': {

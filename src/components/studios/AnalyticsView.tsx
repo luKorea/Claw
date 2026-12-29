@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIcon,
+  ArrowDownIcon,
   ArrowUpDownIcon,
+  ArrowUpIcon,
   BarChart3Icon,
   CoinsIcon,
   CpuIcon,
@@ -63,6 +65,8 @@ interface DailyTokensChartProps {
 
 function DailyTokensChart({ days }: DailyTokensChartProps) {
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
+  const barRefs = useRef<Array<SVGGElement | null>>([]);
 
   const chartWidth = 960;
   const chartHeight = 224;
@@ -88,7 +92,8 @@ function DailyTokensChart({ days }: DailyTokensChartProps) {
 
   const slotW = plotW / Math.max(days.length, 1);
   const barW = Math.min(48, Math.max(4, Math.min(slotW - 2, slotW * 0.56)));
-  const hovered = hoveredIndex !== null ? days[hoveredIndex] ?? null : null;
+  const activeIndex = hoveredIndex ?? focusedIndex;
+  const activeDay = activeIndex !== null ? days[activeIndex] ?? null : null;
   const yTicks = [0, 0.5, 1];
   const labelStep = days.length > 14 ? Math.ceil(days.length / 8) : 1;
   const lastIdx = days.length - 1;
@@ -108,23 +113,23 @@ function DailyTokensChart({ days }: DailyTokensChartProps) {
           </span>
         </div>
 
-        {hovered ? (
+        {activeDay ? (
           <div
-            key={hovered.date}
+            key={activeDay.date}
             className="claw-panel-enter flex items-center gap-3 rounded-md border bg-muted/40 px-2.5 py-1 text-[11px] tabular-nums"
           >
-            <span className="font-medium text-foreground">{hovered.date}</span>
+            <span className="font-medium text-foreground">{activeDay.date}</span>
             <span className="text-accent-foreground">
-              输入 {formatExactNumber(hovered.inputTokens)}
+              输入 {formatExactNumber(activeDay.inputTokens)}
             </span>
             <span className="text-chart-2">
-              输出 {formatExactNumber(hovered.outputTokens)}
+              输出 {formatExactNumber(activeDay.outputTokens)}
             </span>
-            <span className="text-muted-foreground">{hovered.requests} 次请求</span>
+            <span className="text-muted-foreground">{activeDay.requests} 次请求</span>
           </div>
         ) : (
           <span className="text-[11px] text-muted-foreground">
-            悬停柱状条查看当日明细
+            悬停或使用键盘聚焦柱状条查看当日明细
           </span>
         )}
       </div>
@@ -168,7 +173,8 @@ function DailyTokensChart({ days }: DailyTokensChartProps) {
           const outputH = (day.outputTokens / maxDailyTotal) * plotH;
           const inputY = padTop + plotH - inputH;
           const outputY = inputY - outputH;
-          const isHovered = hoveredIndex === idx;
+          const isActive = activeIndex === idx;
+          const isFocused = focusedIndex === idx;
           const showDateLabel =
             idx === lastIdx ||
             (idx % labelStep === 0 && lastIdx - idx >= minStrideGapToLast);
@@ -176,20 +182,40 @@ function DailyTokensChart({ days }: DailyTokensChartProps) {
           return (
             <g
               key={day.date}
+              ref={(el) => {
+                barRefs.current[idx] = el;
+              }}
+              tabIndex={0}
+              role="button"
+              aria-label={`${day.date}：输入 ${formatExactNumber(day.inputTokens)}，输出 ${formatExactNumber(day.outputTokens)}，${day.requests} 次请求`}
               onMouseEnter={() => setHoveredIndex(idx)}
               onMouseLeave={() => setHoveredIndex(null)}
-              className="cursor-pointer"
+              onFocus={() => setFocusedIndex(idx)}
+              onBlur={() => setFocusedIndex((cur) => (cur === idx ? null : cur))}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowRight' && idx + 1 < days.length) {
+                  e.preventDefault();
+                  barRefs.current[idx + 1]?.focus();
+                } else if (e.key === 'ArrowLeft' && idx > 0) {
+                  e.preventDefault();
+                  barRefs.current[idx - 1]?.focus();
+                }
+              }}
+              className="cursor-pointer outline-none"
             >
-              {isHovered && (
-                <rect
-                  x={padLeft + slotW * idx + 1}
-                  y={padTop}
-                  width={Math.max(0, slotW - 2)}
-                  height={plotH}
-                  rx={4}
-                  className="fill-primary/6 transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]"
-                />
-              )}
+              <rect
+                x={padLeft + slotW * idx + 1}
+                y={padTop}
+                width={Math.max(0, slotW - 2)}
+                height={plotH}
+                rx={4}
+                stroke={isFocused ? 'var(--primary)' : 'none'}
+                strokeWidth={isFocused ? 1.5 : 0}
+                className={cn(
+                  'transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]',
+                  isActive ? 'fill-primary/8' : 'fill-transparent',
+                )}
+              />
               {inputH > 0 && (
                 <rect
                   x={x}
@@ -198,7 +224,7 @@ function DailyTokensChart({ days }: DailyTokensChartProps) {
                   height={Math.max(1, inputH)}
                   rx={outputH > 0 ? 0 : 2.5}
                   fill="var(--chart-1)"
-                  fillOpacity={isHovered ? 1 : 0.88}
+                  fillOpacity={isActive ? 1 : 0.88}
                   className="transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]"
                 />
               )}
@@ -210,7 +236,7 @@ function DailyTokensChart({ days }: DailyTokensChartProps) {
                   height={Math.max(1, outputH)}
                   rx={2.5}
                   fill="var(--chart-2)"
-                  fillOpacity={isHovered ? 1 : 0.9}
+                  fillOpacity={isActive ? 1 : 0.9}
                   className="transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]"
                 />
               )}
@@ -271,9 +297,12 @@ export function AnalyticsView() {
     return calculateAnalyticsTotalCostUsd(analytics);
   }, [analytics]);
 
+  // Anthropic/主流接口中 inputTokens 不含 cacheReadTokens，用 cacheRead / (input + cacheRead) 避免命中率虚高撞顶 100%
   const cacheHitRate = useMemo(() => {
-    if (!analytics || analytics.totalInputTokens <= 0) return 0;
-    return Math.min(100, (analytics.totalCacheReadTokens / analytics.totalInputTokens) * 100);
+    if (!analytics) return 0;
+    const denominator = analytics.totalInputTokens + analytics.totalCacheReadTokens;
+    if (denominator <= 0) return 0;
+    return Math.min(100, (analytics.totalCacheReadTokens / denominator) * 100);
   }, [analytics]);
 
   const modelRows = useMemo<ModelRow[]>(() => {
@@ -316,6 +345,22 @@ export function AnalyticsView() {
       setSortBy(field);
       setSortDir('desc');
     }
+  };
+
+  const renderSortIcon = (field: SortField) => {
+    if (sortBy !== field) {
+      return <ArrowUpDownIcon className="size-3 opacity-50" />;
+    }
+    return sortDir === 'desc' ? (
+      <ArrowDownIcon className="size-3 text-primary" />
+    ) : (
+      <ArrowUpIcon className="size-3 text-primary" />
+    );
+  };
+
+  const getAriaSort = (field: SortField): 'ascending' | 'descending' | 'none' => {
+    if (sortBy !== field) return 'none';
+    return sortDir === 'asc' ? 'ascending' : 'descending';
   };
 
   const daysWindow = range;
@@ -504,54 +549,94 @@ export function AnalyticsView() {
                       <thead className="border-b bg-muted/30 text-[11px] text-muted-foreground">
                         <tr>
                           <th className="px-5 py-2.5 font-medium">模型</th>
-                          <th className="px-3 py-2.5 text-right font-medium">
+                          <th
+                            aria-sort={getAriaSort('requests')}
+                            className="px-3 py-2.5 text-right font-medium"
+                          >
                             <button
                               type="button"
                               onClick={() => toggleSort('requests')}
-                              className="claw-press inline-flex items-center gap-1 transition-colors hover:text-foreground"
+                              className={cn(
+                                'claw-press inline-flex items-center gap-1 transition-colors',
+                                sortBy === 'requests'
+                                  ? 'font-semibold text-primary'
+                                  : 'hover:text-foreground',
+                              )}
                             >
                               请求数
-                              <ArrowUpDownIcon className="size-3" />
+                              {renderSortIcon('requests')}
                             </button>
                           </th>
-                          <th className="px-3 py-2.5 text-right font-medium">
+                          <th
+                            aria-sort={getAriaSort('inputTokens')}
+                            className="px-3 py-2.5 text-right font-medium"
+                          >
                             <button
                               type="button"
                               onClick={() => toggleSort('inputTokens')}
-                              className="claw-press inline-flex items-center gap-1 transition-colors hover:text-foreground"
+                              className={cn(
+                                'claw-press inline-flex items-center gap-1 transition-colors',
+                                sortBy === 'inputTokens'
+                                  ? 'font-semibold text-primary'
+                                  : 'hover:text-foreground',
+                              )}
                             >
                               输入 Token
-                              <ArrowUpDownIcon className="size-3" />
+                              {renderSortIcon('inputTokens')}
                             </button>
                           </th>
-                          <th className="px-3 py-2.5 text-right font-medium">
+                          <th
+                            aria-sort={getAriaSort('outputTokens')}
+                            className="px-3 py-2.5 text-right font-medium"
+                          >
                             <button
                               type="button"
                               onClick={() => toggleSort('outputTokens')}
-                              className="claw-press inline-flex items-center gap-1 transition-colors hover:text-foreground"
+                              className={cn(
+                                'claw-press inline-flex items-center gap-1 transition-colors',
+                                sortBy === 'outputTokens'
+                                  ? 'font-semibold text-primary'
+                                  : 'hover:text-foreground',
+                              )}
                             >
                               输出 Token
-                              <ArrowUpDownIcon className="size-3" />
+                              {renderSortIcon('outputTokens')}
                             </button>
                           </th>
-                          <th className="px-3 py-2.5 text-right font-medium">
+                          <th
+                            aria-sort={getAriaSort('cacheReadTokens')}
+                            className="px-3 py-2.5 text-right font-medium"
+                          >
                             <button
                               type="button"
                               onClick={() => toggleSort('cacheReadTokens')}
-                              className="claw-press inline-flex items-center gap-1 transition-colors hover:text-foreground"
+                              className={cn(
+                                'claw-press inline-flex items-center gap-1 transition-colors',
+                                sortBy === 'cacheReadTokens'
+                                  ? 'font-semibold text-primary'
+                                  : 'hover:text-foreground',
+                              )}
                             >
                               缓存命中
-                              <ArrowUpDownIcon className="size-3" />
+                              {renderSortIcon('cacheReadTokens')}
                             </button>
                           </th>
-                          <th className="px-5 py-2.5 text-right font-medium">
+                          <th
+                            aria-sort={getAriaSort('cost')}
+                            className="px-5 py-2.5 text-right font-medium"
+                          >
                             <button
                               type="button"
                               onClick={() => toggleSort('cost')}
-                              className="claw-press inline-flex items-center gap-1 transition-colors hover:text-foreground"
+                              className={cn(
+                                'claw-press inline-flex items-center gap-1 transition-colors',
+                                sortBy === 'cost'
+                                  ? 'font-semibold text-primary'
+                                  : 'hover:text-foreground',
+                              )}
                             >
                               预估费用
-                              <ArrowUpDownIcon className="size-3" />
+                              {renderSortIcon('cost')}
                             </button>
                           </th>
                         </tr>

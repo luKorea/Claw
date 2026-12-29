@@ -97,6 +97,23 @@ function MediaRoleModelControl({
   const isPreset = presetIds.has(value);
   const isRelayModel = relayOptions.some((item) => item.id === value);
 
+  const commitDraft = () => {
+    const trimmed = draft.trim();
+    if (!trimmed) {
+      setDraft(fallbackId);
+      if (value !== fallbackId) {
+        onChange(fallbackId);
+      }
+      return;
+    }
+    setDraft(trimmed);
+    if (trimmed !== value) {
+      onChange(trimmed);
+    }
+  };
+
+  const isDraftDirty = draft.trim() !== value;
+
   return (
     <div className="flex w-full shrink-0 flex-col gap-2 @[560px]:w-64">
       <Select
@@ -148,28 +165,34 @@ function MediaRoleModelControl({
           )}
         </SelectContent>
       </Select>
-      <Input
-        aria-label={customInputLabel}
-        value={draft}
-        placeholder={placeholder}
-        onChange={(e) => {
-          const next = e.target.value;
-          setDraft(next);
-          if (next.trim()) {
-            onChange(next.trim());
-          }
-        }}
-        onBlur={() => {
-          const trimmed = draft.trim();
-          if (!trimmed) {
-            setDraft(fallbackId);
-            onChange(fallbackId);
-          } else {
-            onChange(trimmed);
-          }
-        }}
-        className="h-8 font-mono text-xs"
-      />
+      <div className="flex items-center gap-1.5">
+        <Input
+          aria-label={customInputLabel}
+          value={draft}
+          placeholder={placeholder}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={commitDraft}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              commitDraft();
+            }
+          }}
+          className="h-8 flex-1 font-mono text-xs"
+        />
+        {isDraftDirty && (
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            className="h-8 shrink-0 px-2 text-xs"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={commitDraft}
+          >
+            应用
+          </Button>
+        )}
+      </div>
     </div>
   );
 }
@@ -309,6 +332,30 @@ export function DefaultModelsPanel({
     () => flat.find((m) => m.id === resolvedDefaultModel) ?? null,
     [flat, resolvedDefaultModel],
   );
+
+  const [budgetInput, setBudgetInput] = useState(String(defaultThinkingBudget));
+
+  useEffect(() => {
+    setBudgetInput(String(defaultThinkingBudget));
+  }, [defaultThinkingBudget]);
+
+  const commitBudget = () => {
+    const raw = budgetInput.trim();
+    if (!raw) {
+      const fallback = defaultThinkingBudget || DEFAULT_THINKING_BUDGET;
+      setBudgetInput(String(fallback));
+      return;
+    }
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) {
+      const fallback = defaultThinkingBudget || DEFAULT_THINKING_BUDGET;
+      setBudgetInput(String(fallback));
+      return;
+    }
+    const clamped = Math.min(64000, Math.max(1024, Math.round(parsed)));
+    setDefaultThinkingBudget(clamped);
+    setBudgetInput(String(clamped));
+  };
 
   useEffect(() => {
     if (resolvedDefaultModel !== defaultModel && hasAvailableModels) {
@@ -564,14 +611,14 @@ export function DefaultModelsPanel({
                 min={1024}
                 max={64000}
                 step={1024}
-                value={defaultThinkingBudget}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  setDefaultThinkingBudget(
-                    Number.isFinite(val) && val >= 1024
-                      ? val
-                      : DEFAULT_THINKING_BUDGET,
-                  );
+                value={budgetInput}
+                onChange={(e) => setBudgetInput(e.target.value)}
+                onBlur={commitBudget}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitBudget();
+                  }
                 }}
                 className="h-8 w-28 font-mono text-xs tabular-nums"
               />

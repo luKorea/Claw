@@ -7,10 +7,12 @@
 
 import Anthropic from '@anthropic-ai/sdk';
 
-import type {
-  AdapterEvent,
-  AdapterRequest,
-  ProviderAdapter,
+import {
+  mergeStreamUsage,
+  type AdapterEvent,
+  type AdapterRequest,
+  type AdapterThinkingBlock,
+  type ProviderAdapter,
 } from '@/lib/providers/types';
 import type { ToolDefinition } from '@/types/tool';
 import type { ContentBlock, Usage } from '@/types/claude';
@@ -68,10 +70,19 @@ function toAnthropicUserBlocks(blocks: readonly ContentBlock[]): Anthropic.Conte
   return out;
 }
 
-/** Anthropic 强制 max_tokens > budget_tokens */
-export function resolveAnthropicMaxTokens(thinking?: { budget_tokens: number } | null): number {
-  if (!thinking) return 8192;
-  return Math.max(thinking.budget_tokens * 2, 4096);
+/** Anthropic 强制 max_tokens > budget_tokens；未开思考时优先遵循调用方请求的 max_tokens。 */
+export function resolveAnthropicMaxTokens(
+  thinking?: { budget_tokens: number } | null,
+  requestedMaxTokens?: number,
+): number {
+  const validRequested =
+    typeof requestedMaxTokens === 'number' &&
+    Number.isFinite(requestedMaxTokens) &&
+    requestedMaxTokens > 0
+      ? Math.floor(requestedMaxTokens)
+      : undefined;
+  if (!thinking) return validRequested ?? 8192;
+  return Math.max(validRequested ?? 0, thinking.budget_tokens * 2, thinking.budget_tokens + 1024, 4096);
 }
 
 function toAdapterTool(d: ToolDefinition): Anthropic.Tool {
@@ -82,9 +93,32 @@ function toAdapterTool(d: ToolDefinition): Anthropic.Tool {
   };
 }
 
+function toAnthropicThinkingBlocks(
+  thinkingBlocks?: readonly AdapterThinkingBlock[],
+): Anthropic.ContentBlockParam[] {
+  if (!thinkingBlocks || thinkingBlocks.length === 0) return [];
+  const out: Anthropic.ContentBlockParam[] = [];
+  for (const tb of thinkingBlocks) {
+    if (tb.type === 'thinking' && tb.signature) {
+      out.push({
+        type: 'thinking',
+        thinking: tb.thinking,
+        signature: tb.signature,
+      } as Anthropic.ContentBlockParam);
+    } else if (tb.type === 'redacted_thinking' && tb.data) {
+      out.push({
+        type: 'redacted_thinking',
+        data: tb.data,
+      } as Anthropic.ContentBlockParam);
+    }
+  }
+  return out;
+}
+
 /**
  * 把 AdapterMessage[] 转为 Anthropic MessageParam[]。
  * - role=tool 合并到前一条 user 的 tool_result blocks(Anthropic 要求 tool_result 出现在 user turn)
+ * - assistant 携带有效 signature 的 thinking / redacted_thinking 块原样前置回传
  * - assistant + tool_calls 转为 tool_use blocks
  */
 export function toAnthropicMessages(msgs: AdapterRequest['messages']): Anthropic.MessageParam[] {
@@ -108,20 +142,24 @@ export function toAnthropicMessages(msgs: AdapterRequest['messages']): Anthropic
       continue;
     }
 
-    if (m.role === 'assistant' && m.tool_calls && m.tool_calls.length > 0) {
-      const blocks: Anthropic.ContentBlockParam[] = [];
-      const text = typeof m.content === 'string' ? m.content : '';
-      if (text) blocks.push({ type: 'text', text });
-      for (const tc of m.tool_calls) {
-        blocks.push({
-          type: 'tool_use',
-          id: tc.id,
-          name: tc.name,
-          input: tc.arguments as Anthropic.ToolUseBlockParam['input'],
-        });
+    if (m.role === 'assistant') {
+      const preservedThinking = toAnthropicThinkingBlocks(m.thinkingBlocks);
+      const hasToolCalls = Boolean(m.tool_calls && m.tool_calls.length > 0);
+      if (hasToolCalls || preservedThinking.length > 0) {
+        const blocks: Anthropic.ContentBlockParam[] = [...preservedThinking];
+        const text = typeof m.content === 'string' ? m.content : '';
+        if (text) blocks.push({ type: 'text', text });
+        for (const tc of m.tool_calls ?? []) {
+          blocks.push({
+            type: 'tool_use',
+            id: tc.id,
+            name: tc.name,
+            input: tc.arguments as Anthropic.ToolUseBlockParam['input'],
+          });
+        }
+        out.push({ role: 'assistant', content: blocks });
+        continue;
       }
-      out.push({ role: 'assistant', content: blocks });
-      continue;
     }
 
     if (Array.isArray(m.content)) {
@@ -194,7 +232,7 @@ export class AnthropicAdapter implements ProviderAdapter {
 
     const params: Anthropic.MessageStreamParams = {
       model: req.model,
-      max_tokens: resolveAnthropicMaxTokens(req.thinking),
+      max_tokens: resolveAnthropicMaxTokens(req.thinking, req.max_tokens),
       messages: toAnthropicMessages(req.messages),
     };
     if (req.system) params.system = req.system;
@@ -204,10 +242,9 @@ export class AnthropicAdapter implements ProviderAdapter {
     if (req.tools && req.tools.length > 0) {
       params.tools = req.tools.map(toAdapterTool);
     }
-    // SDK 类型未声明 signal,底层 fetch 透传
-    (params as unknown as { signal: AbortSignal }).signal = signal;
 
-    const sdkStream = client.messages.stream(params);
+    // 正确通过第二参数 RequestOptions 透传 AbortSignal，绝不污染请求体 JSON
+    const sdkStream = client.messages.stream(params, { signal });
     return this.fromSdkStream(sdkStream);
   }
 
@@ -259,11 +296,13 @@ export class AnthropicAdapter implements ProviderAdapter {
 export interface SdkAccumulatorState {
   indexToToolId: Map<number, string>;
   toolInputAcc: Map<string, string>;
+  /** 记住 message_start 阶段捕获的 input_tokens 与缓存字段，防止 message_delta 归零 */
+  capturedUsage?: Usage | null;
 }
 
 /**
  * 消费单个 SDK MessageStreamEvent,返回对应的归一化 AdapterEvent 序列。
- * 纯函数 + 修改 state(因为要累积 tool_use input),可单测。
+ * 纯函数 + 修改 state(因为要累积 tool_use input 与 message_start usage),可单测。
  */
 export function accumulateSdkEvent(
   state: SdkAccumulatorState,
@@ -278,29 +317,47 @@ export function accumulateSdkEvent(
         cache_read_input_tokens: u.cache_read_input_tokens ?? undefined,
         cache_creation_input_tokens: u.cache_creation_input_tokens ?? undefined,
       };
+      state.capturedUsage = usage;
       return [{ type: 'usage', usage }];
     }
     case 'content_block_start': {
-      const block = event.content_block;
+      const block = event.content_block as unknown as Record<string, unknown>;
       const idx = event.index;
       if (block.type === 'text') {
-        if (block.text) return [{ type: 'text_delta', text: block.text }];
+        if (typeof block.text === 'string' && block.text) {
+          return [{ type: 'text_delta', text: block.text }];
+        }
       } else if (block.type === 'thinking') {
-        if (block.thinking) return [{ type: 'thinking_delta', thinking: block.thinking }];
+        const out: AdapterEvent[] = [];
+        if (typeof block.thinking === 'string' && block.thinking) {
+          out.push({ type: 'thinking_delta', thinking: block.thinking });
+        }
+        if (typeof block.signature === 'string' && block.signature) {
+          out.push({ type: 'thinking_signature_delta', signature: block.signature });
+        }
+        return out;
+      } else if (block.type === 'redacted_thinking') {
+        if (typeof block.data === 'string' && block.data) {
+          return [{ type: 'redacted_thinking', data: block.data }];
+        }
       } else if (block.type === 'tool_use') {
-        state.indexToToolId.set(idx, block.id);
-        state.toolInputAcc.set(block.id, '');
-        return [{ type: 'tool_use_start', id: block.id, name: block.name }];
+        const id = String(block.id ?? '');
+        const name = String(block.name ?? '');
+        state.indexToToolId.set(idx, id);
+        state.toolInputAcc.set(id, '');
+        return [{ type: 'tool_use_start', id, name }];
       }
       return [];
     }
     case 'content_block_delta': {
-      const delta = event.delta;
-      if (delta.type === 'text_delta') {
+      const delta = event.delta as unknown as Record<string, unknown>;
+      if (delta.type === 'text_delta' && typeof delta.text === 'string') {
         return [{ type: 'text_delta', text: delta.text }];
-      } else if (delta.type === 'thinking_delta') {
+      } else if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
         return [{ type: 'thinking_delta', thinking: delta.thinking }];
-      } else if (delta.type === 'input_json_delta') {
+      } else if (delta.type === 'signature_delta' && typeof delta.signature === 'string') {
+        return [{ type: 'thinking_signature_delta', signature: delta.signature }];
+      } else if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
         const id = state.indexToToolId.get(event.index);
         if (id) {
           const acc = (state.toolInputAcc.get(id) ?? '') + delta.partial_json;
@@ -331,13 +388,23 @@ export function accumulateSdkEvent(
     case 'message_delta': {
       const out: AdapterEvent[] = [];
       if (event.usage) {
-        out.push({
-          type: 'usage',
-          usage: {
-            input_tokens: 0, // message_delta 不再带 input 增量
-            output_tokens: event.usage.output_tokens ?? 0,
-          },
-        });
+        const rawDeltaUsage = event.usage as unknown as Record<string, unknown>;
+        const deltaUsage: Usage = {
+          input_tokens:
+            typeof rawDeltaUsage.input_tokens === 'number' ? rawDeltaUsage.input_tokens : 0,
+          output_tokens: event.usage.output_tokens ?? 0,
+          cache_read_input_tokens:
+            typeof rawDeltaUsage.cache_read_input_tokens === 'number'
+              ? rawDeltaUsage.cache_read_input_tokens
+              : undefined,
+          cache_creation_input_tokens:
+            typeof rawDeltaUsage.cache_creation_input_tokens === 'number'
+              ? rawDeltaUsage.cache_creation_input_tokens
+              : undefined,
+        };
+        const merged = mergeStreamUsage(state.capturedUsage, deltaUsage) ?? deltaUsage;
+        state.capturedUsage = merged;
+        out.push({ type: 'usage', usage: merged });
       }
       if (event.delta.stop_reason) {
         out.push({ type: 'done', stopReason: event.delta.stop_reason });

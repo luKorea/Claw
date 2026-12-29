@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import {
   AlertCircleIcon,
   FilmIcon,
@@ -13,6 +13,7 @@ import type { MediaGeneration, MediaKind } from '@/types/media';
 import { cn } from '@/lib/utils';
 
 import { Button } from '@/components/ui/button';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { Spinner } from '@/components/ui/spinner';
 
 import {
@@ -67,6 +68,7 @@ export function MediaHistoryRail({
   onDelete,
 }: MediaHistoryRailProps) {
   const ordered = useMemo(() => prioritizeActiveMediaItems(items), [items]);
+  const [pendingDeleteItem, setPendingDeleteItem] = useState<MediaGeneration | null>(null);
   const isImage = activeTab === 'image';
   const activeFilterIndex = Math.max(
     0,
@@ -323,7 +325,7 @@ export function MediaHistoryRail({
                   title="删除"
                   onClick={(e) => {
                     e.stopPropagation();
-                    void onDelete(item.id);
+                    setPendingDeleteItem(item);
                   }}
                   className="claw-press absolute top-2 right-1.5 flex size-6 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-all duration-150 hover:bg-destructive/12 hover:text-destructive group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
                 >
@@ -334,6 +336,27 @@ export function MediaHistoryRail({
           })
         )}
       </div>
+
+      <ConfirmDialog
+        open={Boolean(pendingDeleteItem)}
+        onOpenChange={(open) => {
+          if (!open) setPendingDeleteItem(null);
+        }}
+        title={pendingDeleteItem?.kind === 'video' ? '确认删除视频记录？' : '确认删除图像记录？'}
+        description={
+          pendingDeleteItem
+            ? `删除后将永久移除「${pendingDeleteItem.prompt.slice(0, 48)}${pendingDeleteItem.prompt.length > 48 ? '…' : ''}」的历史记录，无法恢复。`
+            : '删除后无法恢复。'
+        }
+        confirmText="删除"
+        destructive
+        onConfirm={async () => {
+          if (pendingDeleteItem) {
+            await onDelete(pendingDeleteItem.id);
+            setPendingDeleteItem(null);
+          }
+        }}
+      />
     </aside>
   );
 }

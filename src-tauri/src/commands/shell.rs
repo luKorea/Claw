@@ -11,6 +11,7 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 
 use crate::error::{AppError, AppResult};
+use crate::util::{enriched_path, Utf8StreamDecoder};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 600;
@@ -80,11 +81,57 @@ fn resolve_cwd(cwd: Option<&str>) -> AppResult<PathBuf> {
         .ok_or_else(|| AppError::Other("无法确定默认工作目录".into()))
 }
 
+#[cfg(unix)]
+fn resolve_unix_shell() -> String {
+    if let Ok(shell) = std::env::var("SHELL") {
+        let trimmed = shell.trim();
+        if !trimmed.is_empty() && std::path::Path::new(trimmed).is_file() {
+            return trimmed.to_string();
+        }
+    }
+    "/bin/sh".to_string()
+}
+
+#[cfg(unix)]
+async fn terminate_process_group(pid: Option<u32>, child: &mut tokio::process::Child) {
+    extern "C" {
+        fn killpg(pgrp: i32, sig: i32) -> i32;
+    }
+    const SIGTERM: i32 = 15;
+    const SIGKILL: i32 = 9;
+
+    if let Some(raw_pid) = pid {
+        if let Ok(pgid) = i32::try_from(raw_pid) {
+            if pgid > 0 {
+                // SAFETY: `pgid` is the positive process group ID created by `.process_group(0)`.
+                unsafe {
+                    killpg(pgid, SIGTERM);
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(80), child.wait()).await;
+                // SAFETY: Force-kill any remaining descendants in the dedicated process group.
+                unsafe {
+                    killpg(pgid, SIGKILL);
+                }
+            }
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+#[cfg(not(unix))]
+async fn terminate_process_group(_pid: Option<u32>, child: &mut tokio::process::Child) {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 fn build_shell_command(command: &str, cwd: &PathBuf) -> Command {
     #[cfg(unix)]
     let mut cmd = {
-        let mut c = Command::new("sh");
+        let shell = resolve_unix_shell();
+        let mut c = Command::new(shell);
         c.arg("-lc").arg(command);
+        c.process_group(0);
         c
     };
 
@@ -96,6 +143,7 @@ fn build_shell_command(command: &str, cwd: &PathBuf) -> Command {
     };
 
     cmd.current_dir(cwd)
+        .env("PATH", enriched_path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -170,6 +218,7 @@ where
         .spawn()
         .map_err(|e| AppError::Other(format!("启动 Shell 失败: {e}")))?;
 
+    let child_pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let mut cancel_rx = register_cancel(&input.run_id);
@@ -180,22 +229,34 @@ where
     let stdout_task = tokio::spawn(async move {
         let mut acc = String::new();
         let mut truncated = false;
+        let mut decoder = Utf8StreamDecoder::new();
         if let Some(mut pipe) = stdout_pipe {
             let mut buf = [0u8; 4096];
             loop {
                 match pipe.read(&mut buf).await {
                     Ok(0) => break,
                     Ok(n) => {
-                        let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
-                        append_bounded(&mut acc, &chunk, &mut truncated);
-                        emit_out(ShellOutputEvent {
-                            run_id: run_id_out.clone(),
-                            stream: "stdout".to_string(),
-                            chunk,
-                        });
+                        let chunk = decoder.push(&buf[..n]);
+                        if !chunk.is_empty() {
+                            append_bounded(&mut acc, &chunk, &mut truncated);
+                            emit_out(ShellOutputEvent {
+                                run_id: run_id_out.clone(),
+                                stream: "stdout".to_string(),
+                                chunk,
+                            });
+                        }
                     }
                     Err(_) => break,
                 }
+            }
+            let tail = decoder.finish();
+            if !tail.is_empty() {
+                append_bounded(&mut acc, &tail, &mut truncated);
+                emit_out(ShellOutputEvent {
+                    run_id: run_id_out.clone(),
+                    stream: "stdout".to_string(),
+                    chunk: tail,
+                });
             }
         }
         if truncated {
@@ -209,22 +270,34 @@ where
     let stderr_task = tokio::spawn(async move {
         let mut acc = String::new();
         let mut truncated = false;
+        let mut decoder = Utf8StreamDecoder::new();
         if let Some(mut pipe) = stderr_pipe {
             let mut buf = [0u8; 4096];
             loop {
                 match pipe.read(&mut buf).await {
                     Ok(0) => break,
                     Ok(n) => {
-                        let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
-                        append_bounded(&mut acc, &chunk, &mut truncated);
-                        emit_err(ShellOutputEvent {
-                            run_id: run_id_err.clone(),
-                            stream: "stderr".to_string(),
-                            chunk,
-                        });
+                        let chunk = decoder.push(&buf[..n]);
+                        if !chunk.is_empty() {
+                            append_bounded(&mut acc, &chunk, &mut truncated);
+                            emit_err(ShellOutputEvent {
+                                run_id: run_id_err.clone(),
+                                stream: "stderr".to_string(),
+                                chunk,
+                            });
+                        }
                     }
                     Err(_) => break,
                 }
+            }
+            let tail = decoder.finish();
+            if !tail.is_empty() {
+                append_bounded(&mut acc, &tail, &mut truncated);
+                emit_err(ShellOutputEvent {
+                    run_id: run_id_err.clone(),
+                    stream: "stderr".to_string(),
+                    chunk: tail,
+                });
             }
         }
         if truncated {
@@ -246,8 +319,7 @@ where
         }
         _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {
             timed_out = true;
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            terminate_process_group(child_pid, &mut child).await;
             emit(ShellOutputEvent {
                 run_id: input.run_id.clone(),
                 stream: "system".to_string(),
@@ -256,8 +328,7 @@ where
         }
         _ = &mut cancel_rx => {
             cancelled = true;
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            terminate_process_group(child_pid, &mut child).await;
             emit(ShellOutputEvent {
                 run_id: input.run_id.clone(),
                 stream: "system".to_string(),
@@ -345,7 +416,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_shell_core_supports_cancellation() {
+    async fn run_shell_core_supports_cancellation_and_cleans_process_group() {
         let dir = tempfile::tempdir().unwrap();
         let run_id = "shell_test_cancel".to_string();
         let cancel_id = run_id.clone();
@@ -355,10 +426,11 @@ mod tests {
             trigger_cancel(&cancel_id)
         });
 
+        let started = Instant::now();
         let res = run_shell_core(
             RunShellInput {
                 run_id,
-                command: "sleep 10".to_string(),
+                command: "sleep 10 & wait".to_string(),
                 cwd: Some(dir.path().to_string_lossy().to_string()),
                 timeout_secs: Some(15),
             },
@@ -371,5 +443,7 @@ mod tests {
         assert!(signalled);
         assert!(res.cancelled);
         assert!(!res.timed_out);
+        // Should finish promptly instead of hanging on grandchild sleep 10 holding stdout open
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 }

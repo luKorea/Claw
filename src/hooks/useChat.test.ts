@@ -494,4 +494,109 @@ describe('hooks/useChat handleEngineEvent', () => {
       'custom-model:llm:deepseek-v4-pro',
     );
   });
+
+  it('tool_result 产生后通过原子 save_message 持久化 tool_results（绝不 delete_message），且不把中间气泡锁回 streaming=true', async () => {
+    useSettingsStore.setState({
+      defaultModel: 'claude-sonnet-4-6',
+      disabledProviders: [],
+    });
+    mockedListMcpTools.mockResolvedValue([]);
+
+    const savedPayloads: Array<Record<string, unknown>> = [];
+    const deletedIds: string[] = [];
+
+    mockedInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd === 'list_configured_providers') return ['anthropic'];
+      if (cmd === 'get_api_key') return 'sk-ant-test';
+      if (cmd === 'create_conversation') {
+        return {
+          id: 'conv_tool_persist',
+          title: '读取文件',
+          model: 'claude-sonnet-4-6',
+          system_prompt: null,
+          thinking_enabled: 0,
+          thinking_budget: null,
+          created_at: 1,
+          updated_at: 1,
+        };
+      }
+      if (cmd === 'get_conversation') {
+        return {
+          id: 'conv_tool_persist',
+          title: '读取文件',
+          model: 'claude-sonnet-4-6',
+          system_prompt: null,
+          thinking_enabled: 0,
+          thinking_budget: null,
+          created_at: 1,
+          updated_at: 2,
+        };
+      }
+      if (cmd === 'save_message') {
+        savedPayloads.push((args as { input: Record<string, unknown> }).input);
+        return {};
+      }
+      if (cmd === 'delete_message') {
+        deletedIds.push(String((args as { id?: string }).id ?? ''));
+        return undefined;
+      }
+      return undefined;
+    });
+
+    mockedRunChatTurn.mockImplementationOnce(async function* () {
+      yield { type: 'turn_start', turn: 1, messageId: 'asst_tool_1' };
+      yield { type: 'thinking_delta', messageId: 'asst_tool_1', thinking: '先读取文件' };
+      yield {
+        type: 'tool_use_start',
+        messageId: 'asst_tool_1',
+        id: 'tu_read_1',
+        name: 'read_file',
+      };
+      yield {
+        type: 'tool_use_end',
+        messageId: 'asst_tool_1',
+        id: 'tu_read_1',
+        input: { path: 'README.md' },
+      };
+      yield {
+        type: 'turn_done',
+        turn: 1,
+        messageId: 'asst_tool_1',
+        usage: { input_tokens: 120, output_tokens: 40 },
+      };
+      yield {
+        type: 'tool_result',
+        toolUseId: 'tu_read_1',
+        content: '{"content":"hello"}',
+        isError: false,
+      };
+      yield { type: 'turn_start', turn: 2, messageId: 'asst_tool_2' };
+      yield { type: 'text_delta', messageId: 'asst_tool_2', text: '文件内容是 hello' };
+      yield {
+        type: 'turn_done',
+        turn: 2,
+        messageId: 'asst_tool_2',
+        usage: { input_tokens: 180, output_tokens: 20 },
+      };
+      yield { type: 'final_done', totalTurns: 2, lastUsage: { input_tokens: 180, output_tokens: 20 } };
+    });
+
+    const { result } = renderHook(() => useChat());
+    await act(async () => {
+      await result.current.send({ text: '读一下 README.md' });
+    });
+
+    expect(deletedIds).toEqual([]);
+    const asst1Saves = savedPayloads.filter((p) => p.id === 'asst_tool_1');
+    const latestAsst1Save = asst1Saves[asst1Saves.length - 1];
+    expect(latestAsst1Save).toBeDefined();
+    expect(latestAsst1Save?.tool_results).toContain('tu_read_1');
+    expect(latestAsst1Save?.content).toContain('"type":"tool_result"');
+    expect(latestAsst1Save?.thinking).toBe('先读取文件');
+
+    const storedAsst1 = useChatStore
+      .getState()
+      .messages.find((m) => m.id === 'asst_tool_1');
+    expect(storedAsst1?.streaming).toBe(false);
+  });
 });

@@ -7,9 +7,13 @@ import {
   getProviderOfModel,
   isCustomModelId,
   isCustomProviderId,
+  migrateLegacyModelId,
+  parseCustomModelId,
   type ModelInfo,
 } from '@/types/providers';
 import { DEFAULT_THINKING_BUDGET } from '@/types/claude';
+import { useModelsStore } from '@/stores/models';
+import { useToolsStore } from '@/stores/tools';
 import type {
   ApprovalMode,
   FontSizeScale,
@@ -83,6 +87,7 @@ export interface SettingsState {
   setMessageDensity: (density: MessageDensity) => void;
   setSendShortcut: (mode: SendShortcutMode) => void;
   setCloseToTray: (enabled: boolean) => void;
+  cleanupProviderReferences: (providerId: string, fallbackDefaultModel?: string) => void;
 }
 
 // 沿用 v2 存储 key,通过 persist version 做 v3 / v4 迁移,避免丢失已有设置。
@@ -160,14 +165,32 @@ function isModelKnown(
   id: string,
   providerCustomModels?: Record<string, string[]>,
 ): boolean {
-  if (!id) return false;
-  if (isCustomModelId(id)) return true;
-  if (isCustomProviderId(id)) return true;
-  if (ALL_MODELS.some((m) => m.id === id)) return true;
-  if (getProviderOfModel(id) !== null) return true;
+  const trimmed = id.trim();
+  if (!trimmed) return false;
+  if (isCustomModelId(trimmed)) return true;
+  if (isCustomProviderId(trimmed)) return true;
+  const migrated = migrateLegacyModelId(trimmed);
+  if (ALL_MODELS.some((m) => m.id === migrated)) return true;
+  if (getProviderOfModel(migrated) !== null) return true;
   if (providerCustomModels) {
-    return Object.values(providerCustomModels).some((ids) => ids.includes(id));
+    if (Object.values(providerCustomModels).some((ids) => ids.includes(trimmed))) {
+      return true;
+    }
   }
+  // 放行已动态拉取到缓存中的模型 ID（避免 setDefaultModel 静默拒收）
+  const byProvider = useModelsStore.getState().byProvider;
+  for (const entry of Object.values(byProvider)) {
+    if (entry?.ids?.includes(trimmed)) return true;
+  }
+  return false;
+}
+
+function modelBelongsToProvider(modelId: string, providerId: string): boolean {
+  const trimmed = modelId.trim();
+  if (!trimmed || !providerId) return false;
+  if (trimmed === providerId) return true;
+  const parsed = parseCustomModelId(trimmed);
+  if (parsed && parsed.providerId === providerId) return true;
   return false;
 }
 
@@ -180,24 +203,54 @@ function migrate(persistedState: unknown, version: number): Partial<Persisted> {
       ? s.themePreset
       : DEFAULT_THEME_PRESET;
   const customCss = typeof s.customCss === 'string' ? s.customCss : '';
+  const defaultModel =
+    typeof s.defaultModel === 'string'
+      ? migrateLegacyModelId(s.defaultModel)
+      : s.defaultModel;
+  const quickModel =
+    typeof s.quickModel === 'string'
+      ? migrateLegacyModelId(s.quickModel)
+      : s.quickModel;
+  const translationModel =
+    typeof s.translationModel === 'string'
+      ? migrateLegacyModelId(s.translationModel)
+      : s.translationModel;
 
   if (version < 3) {
     // v3:用户要求已有安装也默认切到浅色;仅迁移时强制 light,后续用户手动切换仍可持久化。
-    return { ...s, theme: 'light', themePreset, customCss };
+    return {
+      ...s,
+      defaultModel,
+      quickModel,
+      translationModel,
+      theme: 'light',
+      themePreset,
+      customCss,
+    };
   }
   if (version < 4) {
-    return { ...s, themePreset, customCss };
+    return {
+      ...s,
+      defaultModel,
+      quickModel,
+      translationModel,
+      themePreset,
+      customCss,
+    };
   }
-  return s;
+  return { ...s, defaultModel, quickModel, translationModel };
 }
 
-/** 选取一个合法的 defaultModel(persisted 值优先,fallback 到 DEFAULT_MODEL_ID) */
+/** 选取一个合法的 defaultModel(自动迁移废弃 ID，persisted 值优先,fallback 到 DEFAULT_MODEL_ID) */
 function resolveDefaultModel(
   persistedModel: string | undefined,
   providerCustomModels?: Record<string, string[]>,
 ): string {
-  if (persistedModel && isModelKnown(persistedModel, providerCustomModels)) {
-    return persistedModel;
+  if (persistedModel) {
+    const migrated = migrateLegacyModelId(persistedModel);
+    if (isModelKnown(migrated, providerCustomModels)) {
+      return migrated;
+    }
   }
   return DEFAULT_MODEL_ID;
 }
@@ -237,8 +290,9 @@ export const useSettingsStore = create<SettingsState>()(
       },
       setCustomCss: (customCss) => set({ customCss }),
       setDefaultModel: (defaultModel) => {
-        if (!isModelKnown(defaultModel, get().providerCustomModels)) return;
-        set({ defaultModel });
+        const migrated = migrateLegacyModelId(defaultModel.trim());
+        if (!isModelKnown(migrated, get().providerCustomModels)) return;
+        set({ defaultModel: migrated });
       },
       setDefaultImageModel: (model) => {
         const trimmed = model.trim();
@@ -363,11 +417,61 @@ export const useSettingsStore = create<SettingsState>()(
       setWebSearchBaseUrl: (webSearchBaseUrl) => set({ webSearchBaseUrl }),
       setWebSearchMaxResults: (count) =>
         set({ webSearchMaxResults: clampMaxResults(count) }),
-      setWebFetchEnabled: (webFetchEnabled) => set({ webFetchEnabled }),
+      setWebFetchEnabled: (webFetchEnabled) => {
+        set({ webFetchEnabled });
+        const toolsState = useToolsStore.getState();
+        const isDisabled = toolsState.disabled.includes('web_fetch');
+        if (isDisabled !== !webFetchEnabled) {
+          toolsState.setDisabled('web_fetch', !webFetchEnabled);
+        }
+      },
       setFontSize: (fontSize) => set({ fontSize }),
       setMessageDensity: (messageDensity) => set({ messageDensity }),
       setSendShortcut: (sendShortcut) => set({ sendShortcut }),
       setCloseToTray: (closeToTray) => set({ closeToTray }),
+      cleanupProviderReferences: (providerId, fallbackDefaultModel) =>
+        set((state) => {
+          const pid = providerId.trim();
+          if (!pid) return state;
+
+          const nextDisabled = state.disabledProviders.filter((id) => id !== pid);
+          const nextHidden = { ...state.providerHiddenModels };
+          delete nextHidden[pid];
+          const nextCustom = { ...state.providerCustomModels };
+          delete nextCustom[pid];
+          const nextOverrides = { ...state.providerBaseUrlOverrides };
+          delete nextOverrides[pid];
+
+          const nextDefaultModel = modelBelongsToProvider(state.defaultModel, pid)
+            ? fallbackDefaultModel && isModelKnown(fallbackDefaultModel, nextCustom)
+              ? fallbackDefaultModel
+              : DEFAULT_MODEL_ID
+            : state.defaultModel;
+          const nextQuickModel = modelBelongsToProvider(state.quickModel, pid)
+            ? ''
+            : state.quickModel;
+          const nextTranslationModel = modelBelongsToProvider(state.translationModel, pid)
+            ? ''
+            : state.translationModel;
+          const nextImageModel = modelBelongsToProvider(state.defaultImageModel, pid)
+            ? DEFAULT_IMAGE_MODEL_ID
+            : state.defaultImageModel;
+          const nextVideoModel = modelBelongsToProvider(state.defaultVideoModel, pid)
+            ? DEFAULT_VIDEO_MODEL_ID
+            : state.defaultVideoModel;
+
+          return {
+            disabledProviders: nextDisabled,
+            providerHiddenModels: nextHidden,
+            providerCustomModels: nextCustom,
+            providerBaseUrlOverrides: nextOverrides,
+            defaultModel: nextDefaultModel,
+            quickModel: nextQuickModel,
+            translationModel: nextTranslationModel,
+            defaultImageModel: nextImageModel,
+            defaultVideoModel: nextVideoModel,
+          };
+        }),
     }),
     {
       name: STORAGE_KEY,
@@ -415,19 +519,28 @@ export const useSettingsStore = create<SettingsState>()(
         if (!VALID_SEND_SHORTCUTS.has(state.sendShortcut)) state.sendShortcut = 'enter';
         if (typeof state.closeToTray !== 'boolean') state.closeToTray = true;
 
-        // defaultModel 合法性校验(替代旧 resolveDefaultModel module-scope 求值)
+        // defaultModel / quickModel / translationModel 合法性校验与旧模型迁移
         state.defaultModel = resolveDefaultModel(
           state.defaultModel,
           state.providerCustomModels,
         );
+        if (state.quickModel) {
+          state.quickModel = migrateLegacyModelId(state.quickModel);
+        }
+        if (state.translationModel) {
+          state.translationModel = migrateLegacyModelId(state.translationModel);
+        }
         // 一次性 v1 迁移:把 v1 key 的内容搬到 v2,然后删 v1
         try {
           const legacy = localStorage.getItem(LEGACY_KEY);
           if (legacy) {
             const parsed = JSON.parse(legacy) as Partial<Persisted>;
             // 仅当 v2 还没写入时迁移
-            if (parsed.defaultModel && isModelKnown(parsed.defaultModel)) {
-              state.defaultModel = parsed.defaultModel;
+            if (parsed.defaultModel) {
+              const migratedLegacy = migrateLegacyModelId(parsed.defaultModel);
+              if (isModelKnown(migratedLegacy)) {
+                state.defaultModel = migratedLegacy;
+              }
             }
             state.theme = 'light';
             if (typeof parsed.defaultThinkingEnabled === 'boolean') {

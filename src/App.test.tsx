@@ -194,7 +194,7 @@ describe('App startup API Key guidance & Claw 2.0 Workstation Shell', () => {
     render(<App />);
 
     await waitFor(() =>
-      expect(setDefaultModel).toHaveBeenCalledWith('claude-opus-4-8'),
+      expect(setDefaultModel).toHaveBeenCalledWith('claude-opus-4-6'),
     );
     expect(screen.queryByTestId('settings-workspace')).not.toBeInTheDocument();
     expect(screen.getByTestId('chat-layout')).toBeInTheDocument();
@@ -254,12 +254,12 @@ describe('App startup API Key guidance & Claw 2.0 Workstation Shell', () => {
     rerender(<App />);
 
     await waitFor(() =>
-      expect(setDefaultModel).toHaveBeenCalledWith('claude-opus-4-8'),
+      expect(setDefaultModel).toHaveBeenCalledWith('claude-opus-4-6'),
     );
 
     settingsState = {
       settings: {
-        defaultModel: 'claude-opus-4-8',
+        defaultModel: 'claude-opus-4-6',
         setDefaultModel,
       },
       keys: makeKeys(['anthropic']),
@@ -277,7 +277,7 @@ describe('App startup API Key guidance & Claw 2.0 Workstation Shell', () => {
     window.history.replaceState({}, '', '/?mode=spotlight');
     mockedUseSettings.mockReturnValue({
       settings: {
-        defaultModel: 'claude-opus-4-8',
+        defaultModel: 'claude-opus-4-6',
         setDefaultModel,
       },
       keys: makeKeys(['anthropic']),
@@ -297,7 +297,7 @@ describe('App startup API Key guidance & Claw 2.0 Workstation Shell', () => {
   it('左侧 Activity Rail 支持切换 8 大工作台视图（含视觉创作）、进入全页设置并返回原视图', () => {
     mockedUseSettings.mockReturnValue({
       settings: {
-        defaultModel: 'claude-opus-4-8',
+        defaultModel: 'claude-opus-4-6',
         setDefaultModel,
       },
       keys: makeKeys(['anthropic']),
@@ -393,7 +393,7 @@ describe('App startup API Key guidance & Claw 2.0 Workstation Shell', () => {
   it('启动及订阅期间同步应用 data-font-size 与 data-density 到根元素', () => {
     mockedUseSettings.mockReturnValue({
       settings: {
-        defaultModel: 'claude-opus-4-8',
+        defaultModel: 'claude-opus-4-6',
         setDefaultModel,
       },
       keys: makeKeys(['anthropic']),
@@ -417,7 +417,7 @@ describe('App startup API Key guidance & Claw 2.0 Workstation Shell', () => {
   it('支持通过 store 切换 activeNavView="skills" 路由到 AgentsSkillsView', () => {
     mockedUseSettings.mockReturnValue({
       settings: {
-        defaultModel: 'claude-opus-4-8',
+        defaultModel: 'claude-opus-4-6',
         setDefaultModel,
       },
       keys: makeKeys(['anthropic']),

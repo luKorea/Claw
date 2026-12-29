@@ -86,4 +86,35 @@ describe('WorkspaceSwitcher (Native Local Folder Picker)', () => {
     fireEvent.click(screen.getByRole('button', { name: /手动输入路径/ }));
     expect(screen.getByPlaceholderText(/输入目录路径/)).toBeInTheDocument();
   });
+
+  it('删除工作区前必须经过 ConfirmDialog 二次确认', async () => {
+    const deleteWorkspace = vi.fn().mockResolvedValue(undefined);
+    useWorkspacesStore.setState({
+      workspaces: [
+        {
+          id: 'ws_1',
+          name: 'Claw Repo',
+          rootPath: '/local/claw',
+          approvalMode: 'ask',
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      activeWorkspaceId: 'ws_1',
+      deleteWorkspace,
+    });
+
+    render(<WorkspaceSwitcher />);
+    fireEvent.click(screen.getByTestId('workspace-switcher'));
+    fireEvent.click(screen.getByRole('button', { name: '删除工作区 Claw Repo' }));
+
+    // 未确认前不触发删除
+    expect(deleteWorkspace).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog')).toHaveTextContent('移除工作区「Claw Repo」');
+
+    fireEvent.click(screen.getByRole('button', { name: '移除' }));
+    await waitFor(() => {
+      expect(deleteWorkspace).toHaveBeenCalledWith('ws_1');
+    });
+  });
 });

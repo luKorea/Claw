@@ -12,6 +12,8 @@ import {
   resolveAnthropicMaxTokens,
   toAnthropicMessages,
 } from '@/lib/providers/anthropic';
+import { streamViaBrowserFetch } from '@/lib/providers/custom';
+import { shouldUseBrowserFallback } from '@/lib/tauri-bridge';
 import type {
   AdapterEvent,
   AdapterRequest,
@@ -25,6 +27,8 @@ const MINIMAX_BASE_URL = 'https://api.minimax.io/anthropic';
 type MiniMaxChannelEvent =
   | { event: 'textDelta'; data: { text: string } }
   | { event: 'thinkingDelta'; data: { thinking: string } }
+  | { event: 'thinkingSignatureDelta'; data: { signature: string } }
+  | { event: 'redactedThinking'; data: { data: string } }
   | { event: 'toolUseStart'; data: { id: string; name: string } }
   | { event: 'toolUseDelta'; data: { id: string; inputDelta: string } }
   | { event: 'toolUseEnd'; data: { id: string; input: unknown } }
@@ -61,7 +65,7 @@ function toMiniMaxTool(d: ToolDefinition): {
 export function buildMiniMaxRequestBody(req: AdapterRequest): Record<string, unknown> {
   const body: Record<string, unknown> = {
     model: req.model,
-    max_tokens: resolveAnthropicMaxTokens(req.thinking),
+    max_tokens: resolveAnthropicMaxTokens(req.thinking, req.max_tokens),
     stream: true,
     messages: toAnthropicMessages(req.messages),
   };
@@ -81,6 +85,10 @@ function channelEventToAdapterEvent(message: MiniMaxChannelEvent): AdapterEvent 
       return { type: 'text_delta', text: message.data.text };
     case 'thinkingDelta':
       return { type: 'thinking_delta', thinking: message.data.thinking };
+    case 'thinkingSignatureDelta':
+      return { type: 'thinking_signature_delta', signature: message.data.signature };
+    case 'redactedThinking':
+      return { type: 'redacted_thinking', data: message.data.data };
     case 'toolUseStart':
       return { type: 'tool_use_start', id: message.data.id, name: message.data.name };
     case 'toolUseDelta':
@@ -113,6 +121,8 @@ async function* streamViaTauri(
   input: MiniMaxInvokeInput,
   signal: AbortSignal,
 ): AsyncIterable<AdapterEvent> {
+  if (signal.aborted) return;
+
   const queue: MiniMaxChannelEvent[] = [];
   let done = false;
   let invokeError: unknown = null;
@@ -141,11 +151,14 @@ async function* streamViaTauri(
   const invokePromise = invoke<void>('stream_minimax_anthropic', {
     input,
     onEvent,
-  }).catch((err: unknown) => {
-    invokeError = err;
-    done = true;
-    notify();
-  });
+  })
+    .catch((err: unknown) => {
+      invokeError = err;
+    })
+    .finally(() => {
+      done = true;
+      notify();
+    });
 
   try {
     while (!done || queue.length > 0) {
@@ -161,9 +174,11 @@ async function* streamViaTauri(
       if (event) yield event;
     }
 
-    await invokePromise;
-    if (invokeError && !signal.aborted) {
-      yield { type: 'error', error: errorFromUnknown(invokeError) };
+    if (!signal.aborted) {
+      await invokePromise;
+      if (invokeError) {
+        yield { type: 'error', error: errorFromUnknown(invokeError) };
+      }
     }
   } finally {
     signal.removeEventListener('abort', abort);
@@ -193,11 +208,26 @@ class MiniMaxIAdapter implements ProviderAdapter {
 
   stream(req: AdapterRequest, apiKey: string, signal: AbortSignal): AsyncIterable<AdapterEvent> {
     if (!apiKey) throw new Error('缺少 MiniMax API Key');
+    const requestId = makeRequestId();
+    const body = buildMiniMaxRequestBody(req);
+    if (shouldUseBrowserFallback()) {
+      return streamViaBrowserFetch(
+        {
+          requestId,
+          protocol: 'anthropic-compatible',
+          streamMode: 'stream',
+          baseUrl: MINIMAX_BASE_URL,
+          apiKey,
+          body,
+        },
+        signal,
+      );
+    }
     return streamViaTauri(
       {
-        requestId: makeRequestId(),
+        requestId,
         apiKey,
-        body: buildMiniMaxRequestBody(req),
+        body,
       },
       signal,
     );

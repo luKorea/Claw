@@ -8,6 +8,8 @@ import {
   LayersIcon,
   MessageSquareTextIcon,
   MonitorIcon,
+  PanelLeftCloseIcon,
+  PanelLeftOpenIcon,
   PlugIcon,
   ShieldCheckIcon,
   SlidersHorizontalIcon,
@@ -131,6 +133,9 @@ const ALL_NAV_ITEMS: readonly NavItemDef[] = SETTINGS_NAV_GROUPS.flatMap(
   (group) => group.items,
 );
 
+/** 当设置工作区自身宽度低于 760px（例如 800px 窄窗除去 56px 左侧栏）时默认收起为图标轨。 */
+const AUTO_COMPACT_THRESHOLD_PX = 760;
+
 export interface SettingsWorkspaceProps {
   activeSection: SettingsSection;
   onSectionChange: (section: SettingsSection) => void;
@@ -146,6 +151,31 @@ export function SettingsWorkspace({
 }: SettingsWorkspaceProps) {
   const activeItem =
     ALL_NAV_ITEMS.find((item) => item.id === activeSection) ?? ALL_NAV_ITEMS[0]!;
+
+  const layoutRef = useRef<HTMLDivElement | null>(null);
+  const [containerWidth, setContainerWidth] = useState<number>(0);
+  const [userCollapsedOverride, setUserCollapsedOverride] = useState<boolean | null>(
+    null,
+  );
+
+  useEffect(() => {
+    const el = layoutRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const measure = () => {
+      const width = Math.round(el.getBoundingClientRect().width);
+      if (width > 0) {
+        setContainerWidth(width);
+      }
+    };
+    measure();
+    const observer = new ResizeObserver(() => measure());
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const isAutoCompact =
+    containerWidth > 0 && containerWidth < AUTO_COMPACT_THRESHOLD_PX;
+  const isCollapsed = userCollapsedOverride ?? isAutoCompact;
 
   const navRef = useRef<HTMLElement | null>(null);
   const navInnerRef = useRef<HTMLDivElement | null>(null);
@@ -178,7 +208,7 @@ export function SettingsWorkspace({
 
   useLayoutEffect(() => {
     syncIndicator();
-  }, [syncIndicator]);
+  }, [syncIndicator, isCollapsed, containerWidth]);
 
   useEffect(() => {
     const navEl = navRef.current;
@@ -223,28 +253,82 @@ export function SettingsWorkspace({
 
   return (
     <div
-      className="grid h-full min-h-0 flex-1 grid-cols-[216px_minmax(0,1fr)] overflow-hidden bg-background"
+      ref={layoutRef}
+      className="@container flex h-full min-h-0 flex-1 overflow-hidden bg-background"
       data-testid="settings-layout"
     >
-      {/* Left Settings Sidebar (216px, Cherry Studio Grouped Navigation) */}
-      <aside className="flex min-h-0 flex-col border-r bg-surface-subtle/80 dark:bg-sidebar">
-        <div className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-border/70 px-3.5">
-          <h2 className="text-sm font-semibold tracking-tight text-foreground">
+      {/* Left Settings Sidebar: 展开态在宽屏稳占 216px、中窄屏 176px，收起态为严格 56px icon-only 轨 */}
+      <aside
+        data-collapsed={isCollapsed ? 'true' : 'false'}
+        onTransitionEnd={syncIndicator}
+        className={cn(
+          'flex h-full min-h-0 shrink-0 flex-col overflow-hidden border-r bg-surface-subtle/80 transition-[width] duration-200 dark:bg-sidebar',
+          isCollapsed
+            ? 'w-14 min-w-14'
+            : 'w-[176px] min-w-[176px] @[920px]:w-[216px] @[920px]:min-w-[216px]',
+        )}
+      >
+        <div
+          className={cn(
+            'flex h-[52px] shrink-0 items-center border-b border-border/70',
+            isCollapsed ? 'justify-center px-1.5' : 'justify-between gap-1.5 px-3',
+          )}
+        >
+          <h2
+            className={cn(
+              'whitespace-nowrap text-sm font-semibold tracking-tight text-foreground',
+              isCollapsed && 'sr-only',
+            )}
+          >
             设置
           </h2>
-          {onBack && (
+          <div className="flex shrink-0 items-center gap-1">
+            {onBack && !isCollapsed && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={onBack}
+                title="返回"
+                className="claw-press h-7 shrink-0 gap-1 whitespace-nowrap px-2 text-xs text-muted-foreground hover:text-foreground"
+              >
+                <ArrowLeftIcon className="size-3.5" />
+                <span>返回</span>
+              </Button>
+            )}
             <Button
               type="button"
               variant="ghost"
-              size="sm"
+              size="icon-sm"
+              aria-label={isCollapsed ? '展开设置导航' : '收起设置导航'}
+              title={isCollapsed ? '展开设置导航' : '收起设置导航'}
+              onClick={() => setUserCollapsedOverride(!isCollapsed)}
+              className="claw-press size-7 shrink-0 text-muted-foreground hover:text-foreground"
+            >
+              {isCollapsed ? (
+                <PanelLeftOpenIcon className="size-3.5" />
+              ) : (
+                <PanelLeftCloseIcon className="size-3.5" />
+              )}
+            </Button>
+          </div>
+        </div>
+
+        {onBack && isCollapsed && (
+          <div className="flex shrink-0 justify-center border-b border-border/50 py-1.5">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
               onClick={onBack}
-              className="claw-press h-7 shrink-0 gap-1 whitespace-nowrap px-2 text-xs text-muted-foreground hover:text-foreground"
+              title="返回"
+              className="claw-press size-8 text-muted-foreground hover:text-foreground"
             >
               <ArrowLeftIcon className="size-3.5" />
-              返回
+              <span className="sr-only">返回</span>
             </Button>
-          )}
-        </div>
+          </div>
+        )}
 
         <nav
           ref={navRef}
@@ -253,12 +337,18 @@ export function SettingsWorkspace({
         >
           <div
             ref={navInnerRef}
-            className="relative flex flex-col gap-5 px-2.5 py-3.5"
+            className={cn(
+              'relative flex flex-col py-3.5',
+              isCollapsed ? 'gap-2 px-1.5' : 'gap-5 px-2.5',
+            )}
           >
             {indicator.ready && (
               <span
                 aria-hidden="true"
-                className="pointer-events-none absolute top-0 right-2.5 left-2.5 z-0 rounded-lg bg-accent shadow-2xs ring-1 ring-primary/20 transition-[transform,height,opacity] duration-160 ease-[cubic-bezier(0.16,1,0.3,1)]"
+                className={cn(
+                  'pointer-events-none absolute top-0 z-0 rounded-lg bg-accent shadow-2xs ring-1 ring-primary/20 transition-[transform,height,opacity] duration-160 ease-[cubic-bezier(0.16,1,0.3,1)]',
+                  isCollapsed ? 'right-1.5 left-1.5' : 'right-2.5 left-2.5',
+                )}
                 style={{
                   height: `${indicator.height}px`,
                   transform: `translate3d(0, ${indicator.top}px, 0)`,
@@ -269,7 +359,12 @@ export function SettingsWorkspace({
             )}
             {SETTINGS_NAV_GROUPS.map((group) => (
               <div key={group.title} className="space-y-1">
-                <div className="px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground/80">
+                <div
+                  className={cn(
+                    'whitespace-nowrap px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground/80',
+                    isCollapsed && 'sr-only',
+                  )}
+                >
                   {group.title}
                 </div>
                 {group.items.map((item) => {
@@ -282,10 +377,14 @@ export function SettingsWorkspace({
                         itemRefs.current[item.id] = el;
                       }}
                       type="button"
+                      title={item.label}
                       aria-current={active ? 'page' : undefined}
                       onClick={() => onSectionChange(item.id)}
                       className={cn(
-                        'claw-press relative z-10 flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors duration-160 ease-[cubic-bezier(0.16,1,0.3,1)]',
+                        'claw-press relative z-10 flex w-full items-center rounded-lg py-2 text-left text-[13px] transition-colors duration-160 ease-[cubic-bezier(0.16,1,0.3,1)]',
+                        isCollapsed
+                          ? 'justify-center px-0'
+                          : 'justify-start gap-2.5 px-2.5',
                         active
                           ? cn(
                               'font-medium text-accent-foreground',
@@ -305,7 +404,14 @@ export function SettingsWorkspace({
                         className="size-4 shrink-0 transition-transform duration-160 ease-[cubic-bezier(0.16,1,0.3,1)]"
                         strokeWidth={active ? 2.1 : 1.75}
                       />
-                      <span className="truncate">{item.label}</span>
+                      <span
+                        className={cn(
+                          'truncate whitespace-nowrap',
+                          isCollapsed && 'sr-only',
+                        )}
+                      >
+                        {item.label}
+                      </span>
                     </button>
                   );
                 })}
@@ -322,7 +428,7 @@ export function SettingsWorkspace({
             key={activeItem.id}
             className="claw-panel-enter flex min-h-0 flex-1 flex-col overflow-hidden"
           >
-            <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-border/70 px-5">
+            <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-border/70 px-4 @[740px]:px-5">
               <div className="flex min-w-0 items-baseline gap-2.5">
                 <h3 className="shrink-0 text-sm font-semibold text-foreground">
                   {activeItem.label}
@@ -341,7 +447,7 @@ export function SettingsWorkspace({
             key={activeItem.id}
             className="claw-panel-enter flex min-h-0 flex-1 flex-col overflow-hidden"
           >
-            <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-border/70 px-5">
+            <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-border/70 px-4 @[740px]:px-5">
               <div className="flex min-w-0 items-baseline gap-2.5">
                 <h3 className="shrink-0 text-sm font-semibold text-foreground">
                   {activeItem.label}
@@ -352,7 +458,7 @@ export function SettingsWorkspace({
               </div>
             </header>
             <div
-              className="min-h-0 flex-1 overflow-y-auto px-7 py-6"
+              className="min-h-0 flex-1 overflow-y-auto px-4 py-5 @[640px]:px-6 @[880px]:px-7 @[880px]:py-6"
               data-testid="settings-content-scroll"
             >
               <div className="mx-auto max-w-3xl">{renderSection()}</div>

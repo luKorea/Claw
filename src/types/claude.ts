@@ -40,7 +40,8 @@ export const MAX_THINKING_BUDGET = 64_000;
 /** 消息块(provider-agnostic) */
 export type ContentBlock =
   | { type: 'text'; text: string }
-  | { type: 'thinking'; thinking: string }
+  | { type: 'thinking'; thinking: string; signature?: string }
+  | { type: 'redacted_thinking'; data: string }
   | { type: 'tool_use'; id: string; name: string; input: unknown }
   | { type: 'tool_result'; tool_use_id: string; content: string; is_error?: boolean }
   | { type: 'image'; mime_type: string; data_url: string; name?: string };

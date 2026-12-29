@@ -482,6 +482,7 @@ export interface MemoryEntry {
   content: string;
   sourceConversationId?: string | null;
   enabled: boolean;
+  pinned?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -493,6 +494,7 @@ export interface MemoryInput {
   content: string;
   sourceConversationId?: string | null;
   enabled?: boolean;
+  pinned?: boolean;
 }
 
 export interface MemoryUpdateInput {
@@ -502,6 +504,7 @@ export interface MemoryUpdateInput {
   category?: MemoryCategory;
   content?: string;
   enabled?: boolean;
+  pinned?: boolean;
 }
 
 export type AutomationRunStatus = 'running' | 'success' | 'failed';
@@ -567,6 +570,8 @@ export interface AutomationDueEvent {
 export interface SpotlightPromoteEvent {
   prompt: string;
   reply?: string | null;
+  model?: string | null;
+  thinkingEnabled?: boolean | null;
 }
 
 export type ToolApprovalRisk = 'low' | 'medium' | 'high';

@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useMemo, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DatabaseIcon,
   FilePlus2Icon,
@@ -94,10 +94,11 @@ interface CreateKbDialogProps {
   onCreate: (name: string, description: string, embeddingModel: string | null) => Promise<void>;
 }
 
+const LOCAL_HYBRID_ENGINE_ID = 'local-hybrid-fts5';
+
 function CreateKbDialog({ open, onOpenChange, onCreate }: CreateKbDialogProps) {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
-  const [embeddingModel, setEmbeddingModel] = useState('local-hybrid-fts5');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -105,7 +106,6 @@ function CreateKbDialog({ open, onOpenChange, onCreate }: CreateKbDialogProps) {
     if (open) {
       setName('');
       setDescription('');
-      setEmbeddingModel('local-hybrid-fts5');
       setError(null);
     }
   }, [open]);
@@ -118,7 +118,7 @@ function CreateKbDialog({ open, onOpenChange, onCreate }: CreateKbDialogProps) {
     setSaving(true);
     setError(null);
     try {
-      await onCreate(name.trim(), description.trim(), embeddingModel.trim() || null);
+      await onCreate(name.trim(), description.trim(), LOCAL_HYBRID_ENGINE_ID);
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -133,7 +133,7 @@ function CreateKbDialog({ open, onOpenChange, onCreate }: CreateKbDialogProps) {
         <DialogHeader>
           <DialogTitle>新建本地知识库</DialogTitle>
           <DialogDescription>
-            基于本机 SQLite FTS5 与混合向量索引，支持离线秒级检索 Markdown、代码与文档。
+            基于本机 SQLite FTS5 与本地混合检索引擎，支持离线秒级检索 Markdown、代码与文档。
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
@@ -157,17 +157,20 @@ function CreateKbDialog({ open, onOpenChange, onCreate }: CreateKbDialogProps) {
             />
           </div>
           <div className="space-y-1.5">
-            <Label>索引 / 向量引擎</Label>
-            <Select value={embeddingModel} onValueChange={setEmbeddingModel}>
-              <SelectTrigger className="gap-2 overflow-hidden pr-2 [&>span]:min-w-0 [&>span]:truncate">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="local-hybrid-fts5">local-hybrid-fts5（离线零依赖）</SelectItem>
-                <SelectItem value="nomic-embed-text">nomic-embed-text（本机 Ollama）</SelectItem>
-                <SelectItem value="text-embedding-3-small">text-embedding-3-small</SelectItem>
-              </SelectContent>
-            </Select>
+            <Label>本地检索引擎</Label>
+            <div className="rounded-lg border border-border/80 bg-muted/30 px-3 py-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <code className="font-mono font-medium text-foreground">
+                  {LOCAL_HYBRID_ENGINE_ID}
+                </code>
+                <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+                  离线零依赖
+                </Badge>
+              </div>
+              <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                使用本机 SQLite FTS5 全文倒排 + 本地语义哈希混合打分，无需外部 Embedding API。
+              </p>
+            </div>
           </div>
           {error && <p className="text-xs text-destructive">{error}</p>}
         </div>
@@ -403,6 +406,7 @@ export function KnowledgeView() {
   const [searchAllKbs, setSearchAllKbs] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
   const [searchRunSeq, setSearchRunSeq] = useState(0);
+  const prevSelectedKbIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!hydrated) void hydrate();
@@ -415,6 +419,28 @@ export function KnowledgeView() {
     }
     return knowledgeBases[0] ?? null;
   }, [activeKbId, knowledgeBases]);
+
+  const selectedKbId = activeKb?.id ?? null;
+
+  // 切换左侧知识库时自动清空上一个知识库的检索命中与状态，避免残留跨库结果
+  useEffect(() => {
+    if (
+      prevSelectedKbIdRef.current !== null &&
+      prevSelectedKbIdRef.current !== selectedKbId
+    ) {
+      useKnowledgeStore.setState({ lastSearchHits: [] });
+      setHasSearched(false);
+    }
+    prevSelectedKbIdRef.current = selectedKbId;
+  }, [selectedKbId]);
+
+  const handleSelectKb = (kbId: string) => {
+    if (kbId !== selectedKbId) {
+      useKnowledgeStore.setState({ lastSearchHits: [] });
+      setHasSearched(false);
+    }
+    setActiveKbId(kbId);
+  };
 
   useEffect(() => {
     if (!activeKb) return;
@@ -527,8 +553,6 @@ export function KnowledgeView() {
     return Math.max(...lastSearchHits.map((h) => h.score), 0.001);
   }, [lastSearchHits]);
 
-  const selectedKbId = activeKb?.id ?? null;
-
   return (
     <div className="claw-view-enter flex h-full min-h-0 w-full min-w-0 flex-1 flex-col bg-background">
       <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-border/70 px-5">
@@ -598,7 +622,7 @@ export function KnowledgeView() {
                     <div className="flex items-start justify-between gap-2">
                       <button
                         type="button"
-                        onClick={() => setActiveKbId(kb.id)}
+                        onClick={() => handleSelectKb(kb.id)}
                         className="claw-press min-w-0 flex-1 text-left"
                       >
                         <div className="truncate text-sm font-medium text-foreground">
@@ -665,16 +689,16 @@ export function KnowledgeView() {
               </div>
             ) : (
               <>
-                {/* 知识库文档管理卡片（h-12 顶栏与左侧知识库列表顶栏水平对齐） */}
+                {/* 知识库文档管理卡片（h-12 顶栏与左侧知识库列表顶栏水平对齐，1024px 窄屏不挤压） */}
                 <div className="overflow-hidden rounded-xl border bg-card">
-                  <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-muted/20 px-4">
-                    <div className="flex min-w-0 items-center gap-2">
+                  <div className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-muted/20 px-4 py-2">
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
                       <h2 className="truncate text-sm font-semibold">{activeKb.name}</h2>
                       <Badge
                         variant="outline"
                         className="hidden shrink-0 font-mono text-[10px] xl:inline-flex"
                       >
-                        {activeKb.embeddingModel ?? 'local-hybrid-fts5'}
+                        {LOCAL_HYBRID_ENGINE_ID}
                       </Badge>
                       {activeKb.description && (
                         <span className="hidden min-w-0 truncate text-xs text-muted-foreground 2xl:inline">
@@ -685,34 +709,37 @@ export function KnowledgeView() {
                     <div className="flex shrink-0 items-center gap-1.5">
                       <Button
                         size="sm"
-                        className="claw-press h-7 px-2.5 text-xs"
+                        className="claw-press h-7 gap-1 px-2.5 text-xs whitespace-nowrap"
                         onClick={() => void handleImportClick()}
                         disabled={ingesting}
                       >
-                        {ingesting ? <Spinner size="sm" /> : <FolderUpIcon className="size-3.5" />}
-                        导入本地文件/目录
+                        {ingesting ? <Spinner size="sm" /> : <FilePlus2Icon className="size-3.5" />}
+                        导入文件
                       </Button>
                       <Button
                         size="sm"
                         variant="outline"
-                        className="claw-press h-7 px-2.5 text-xs"
+                        className="claw-press h-7 gap-1 px-2.5 text-xs whitespace-nowrap"
                         onClick={() => void handleImportDirectoryClick()}
                         disabled={ingesting}
                       >
+                        <FolderUpIcon className="size-3.5" />
                         导入目录
                       </Button>
                       <Button
-                        size="sm"
-                        variant="outline"
-                        className="claw-press h-7 px-2.5 text-xs"
+                        type="button"
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label="路径或文本导入"
+                        title="手动录入路径或粘贴 Markdown 文本"
+                        className="claw-press size-7 text-muted-foreground hover:text-foreground"
                         onClick={() => {
                           setActionError(null);
                           setIngestDialogOpen(true);
                         }}
                         disabled={ingesting}
                       >
-                        <FilePlus2Icon className="size-3.5" />
-                        路径 / 文本导入
+                        <FileTextIcon className="size-3.5" />
                       </Button>
                     </div>
                   </div>
@@ -720,7 +747,7 @@ export function KnowledgeView() {
                   <div key={`docs-${activeDocs.length}`} className="claw-panel-enter divide-y">
                     {activeDocs.length === 0 ? (
                       <div className="px-4 py-8 text-center text-xs text-muted-foreground">
-                        该知识库暂无文档，点击「导入本地文件/目录」或「路径 / 文本导入」添加 Markdown、代码与文本资料。
+                        该知识库暂无文档，点击「导入文件」「导入目录」或右侧文本按钮添加 Markdown、代码与文本资料。
                       </div>
                     ) : (
                       activeDocs.map((doc) => (

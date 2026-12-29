@@ -1,8 +1,14 @@
 import { useEffect, useMemo } from 'react';
 
-import { inferModelModality } from '@/components/settings/providerCatalog';
+import {
+  inferModelEntry,
+  inferModelModality,
+} from '@/components/settings/providerCatalog';
 import { useModels } from '@/hooks/useModels';
-import { formatModelDisplayLabel } from '@/lib/model-routing';
+import {
+  formatModelDisplayLabel,
+  resolveModelSupportsThinking,
+} from '@/lib/model-routing';
 import {
   customProviderToModelInfos,
   resolveCustomModelSelection,
@@ -33,12 +39,15 @@ export interface UseAvailableModelsReturn {
 function dynamicModelInfo(provider: StaticProviderId, id: string): ModelInfo {
   const sameProvider = MODEL_REGISTRY[provider][0];
   const groupLabel = sameProvider?.groupLabel ?? provider;
+  const inferred = inferModelEntry(id);
   return {
     id,
     provider,
-    label: id,
-    family: id,
-    supportsThinking: false,
+    label: inferred.label || id,
+    family: inferred.family || id,
+    supportsThinking: resolveModelSupportsThinking(id),
+    supportsVision: inferred.supportsVision,
+    maxContextTokens: inferred.maxContextTokens,
     groupLabel,
   };
 }

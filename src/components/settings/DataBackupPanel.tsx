@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   BookOpenIcon,
+  BotIcon,
   BrainCircuitIcon,
+  CalendarClockIcon,
   CheckCircle2Icon,
   DatabaseIcon,
   DownloadIcon,
@@ -14,6 +16,12 @@ import {
   UploadIcon,
 } from 'lucide-react';
 
+import { conversationApi, messageApi } from '@/lib/db';
+import { saveTextFileWithDialog } from '@/lib/file-export';
+import { promptApi } from '@/lib/prompts';
+import { uuid } from '@/lib/utils';
+import { useAgentsStore } from '@/stores/agents';
+import { useAutomationsStore } from '@/stores/automations';
 import { useConversationsStore } from '@/stores/conversations';
 import { useCustomProvidersStore } from '@/stores/customProviders';
 import { useKnowledgeStore } from '@/stores/knowledge';
@@ -22,9 +30,19 @@ import { useMemoriesStore } from '@/stores/memories';
 import { usePromptsStore } from '@/stores/prompts';
 import { useSettingsStore } from '@/stores/settings';
 import { useToolsStore } from '@/stores/tools';
+import {
+  isCustomModelId,
+  isCustomProviderId,
+  makeCustomModelId,
+  parseCustomModelId,
+  type CustomProviderId,
+} from '@/types/providers';
+import type { McpTransport } from '@/types/mcp';
 import type {
   ApprovalMode,
   FontSizeScale,
+  MemoryCategory,
+  MemoryScope,
   MessageDensity,
   SendShortcutMode,
   ThemePreset,
@@ -48,6 +66,62 @@ function isThemePreset(value: unknown): value is ThemePreset {
     typeof value === 'string' &&
     (VALID_THEME_PRESETS as readonly string[]).includes(value)
   );
+}
+
+interface ExportedConversationMessage {
+  id: string;
+  parent_id: string | null;
+  role: 'user' | 'assistant';
+  content: string;
+  thinking: string | null;
+  tool_calls: string | null;
+  tool_results: string | null;
+  attachments?: string | null;
+  model: string | null;
+  usage: string | null;
+  created_at: number;
+}
+
+interface ExportedConversation {
+  id: string;
+  title: string;
+  model: string;
+  system_prompt: string | null;
+  thinking_enabled: number;
+  thinking_budget: number | null;
+  approval_mode?: ApprovalMode;
+  pinned?: number;
+  tags?: string | null;
+  created_at: number;
+  messages: ExportedConversationMessage[];
+}
+
+interface ExportedMemory {
+  scope: MemoryScope;
+  category: MemoryCategory;
+  content: string;
+  enabled: boolean;
+}
+
+interface ExportedAgent {
+  name: string;
+  avatar: string;
+  description: string;
+  model?: string | null;
+  thinkingBudget?: number | null;
+  systemPrompt: string;
+  enabledTools: string[];
+  mcpServerIds: string[];
+  skillNames: string[];
+  kbIds: string[];
+}
+
+interface ExportedAutomation {
+  name: string;
+  cronExpr: string;
+  prompt: string;
+  model?: string | null;
+  enabled: boolean;
 }
 
 interface ClawBackupPayload {
@@ -80,6 +154,7 @@ interface ClawBackupPayload {
   };
   disabledTools: string[];
   customProviders: Array<{
+    id?: CustomProviderId;
     name: string;
     protocol: 'openai-compatible' | 'anthropic-compatible';
     baseUrl: string;
@@ -95,7 +170,9 @@ interface ClawBackupPayload {
     transport: string;
     command: string;
     args: string[];
+    workingDirectory?: string;
     url?: string;
+    timeoutSecs?: number;
     enabled: boolean;
   }>;
   prompts: Array<{
@@ -103,10 +180,16 @@ interface ClawBackupPayload {
     content: string;
     builtin: number;
   }>;
+  conversations?: ExportedConversation[];
+  memories?: ExportedMemory[];
+  agents?: ExportedAgent[];
+  automations?: ExportedAutomation[];
   stats: {
     conversations: number;
     knowledgeBases: number;
     memories: number;
+    agents?: number;
+    automations?: number;
   };
 }
 
@@ -126,35 +209,92 @@ function sanitizeStringArray(value: unknown): string[] {
   );
 }
 
-function sanitizeStringArrayRecord(value: unknown): Record<string, string[]> {
+function sanitizeStringArrayRecord(
+  value: unknown,
+  remapKey?: (key: string) => string,
+): Record<string, string[]> {
   if (!isObject(value)) return {};
   const result: Record<string, string[]> = {};
   for (const [key, list] of Object.entries(value)) {
     const cleaned = sanitizeStringArray(list);
     if (cleaned.length > 0) {
-      result[key] = cleaned;
+      const mappedKey = remapKey ? remapKey(key) : key;
+      result[mappedKey] = cleaned;
     }
   }
   return result;
 }
 
+function remapModelReference(
+  rawModelId: string,
+  providerIdMap: ReadonlyMap<string, CustomProviderId>,
+): string {
+  const trimmed = rawModelId.trim();
+  if (!trimmed) return trimmed;
+  if (isCustomModelId(trimmed)) {
+    const parsed = parseCustomModelId(trimmed);
+    if (parsed) {
+      const mapped = providerIdMap.get(parsed.providerId);
+      if (mapped) {
+        return makeCustomModelId(mapped, parsed.rawModelId);
+      }
+    }
+    return trimmed;
+  }
+  if (isCustomProviderId(trimmed)) {
+    return providerIdMap.get(trimmed) ?? trimmed;
+  }
+  return trimmed;
+}
+
+function normalizeBackupTransport(value: unknown): McpTransport {
+  if (value === 'streamable-http' || value === 'sse' || value === 'local-command') {
+    return value;
+  }
+  if (value === 'stdio') return 'local-command';
+  return 'local-command';
+}
+
+function isValidMemoryCategory(value: unknown): value is MemoryCategory {
+  return (
+    value === 'preference' ||
+    value === 'fact' ||
+    value === 'decision' ||
+    value === 'workflow'
+  );
+}
+
 export function DataBackupPanel() {
-  const conversationsCount = useConversationsStore((s) => s.list.length);
+  const conversations = useConversationsStore((s) => s.list);
+  const setConversations = useConversationsStore((s) => s.setList);
   const knowledgeBasesCount = useKnowledgeStore((s) => s.knowledgeBases.length);
   const hydrateKnowledge = useKnowledgeStore((s) => s.hydrate);
-  const memoriesCount = useMemoriesStore((s) => s.memories.length);
+  const memories = useMemoriesStore((s) => s.memories);
   const hydrateMemories = useMemoriesStore((s) => s.hydrate);
+  const agents = useAgentsStore((s) => s.profiles);
+  const hydrateAgents = useAgentsStore((s) => s.hydrate);
+  const automations = useAutomationsStore((s) => s.tasks);
+  const hydrateAutomations = useAutomationsStore((s) => s.hydrate);
   const prompts = usePromptsStore((s) => s.list);
   const customProviders = useCustomProvidersStore((s) => s.providers);
   const hydrateCustom = useCustomProvidersStore((s) => s.hydrate);
   const createCustomProvider = useCustomProvidersStore((s) => s.createProvider);
+  const updateCustomProvider = useCustomProvidersStore((s) => s.updateProvider);
   const mcpServers = useMcpServersStore((s) => s.servers);
   const hydrateMcp = useMcpServersStore((s) => s.hydrate);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [includeConversations, setIncludeConversations] = useState(false);
+  const [includeMemories, setIncludeMemories] = useState(false);
+  const [includeAgents, setIncludeAgents] = useState(false);
+  const [includeAutomations, setIncludeAutomations] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const customAgentsCount = agents.filter((a) => !a.builtin).length;
 
   const refreshStats = async () => {
     setRefreshing(true);
@@ -164,6 +304,8 @@ export function DataBackupPanel() {
         hydrateMemories(undefined, { force: true }),
         hydrateCustom({ force: true }),
         hydrateMcp({ force: true }),
+        hydrateAgents({ force: true }),
+        hydrateAutomations({ force: true }),
       ]);
     } finally {
       setRefreshing(false);
@@ -176,92 +318,199 @@ export function DataBackupPanel() {
       hydrateMemories(),
       hydrateCustom(),
       hydrateMcp(),
+      hydrateAgents(),
+      hydrateAutomations(),
     ]);
-  }, [hydrateCustom, hydrateKnowledge, hydrateMcp, hydrateMemories]);
+  }, [
+    hydrateAgents,
+    hydrateAutomations,
+    hydrateCustom,
+    hydrateKnowledge,
+    hydrateMcp,
+    hydrateMemories,
+  ]);
 
-  const handleExportJson = () => {
+  const handleExportJson = async () => {
     setErrorMessage(null);
-    const s = useSettingsStore.getState();
-    const disabledTools = useToolsStore.getState().disabled;
+    setStatusMessage(null);
+    setExporting(true);
+    try {
+      const s = useSettingsStore.getState();
+      const disabledTools = useToolsStore.getState().disabled;
 
-    const payload: ClawBackupPayload = {
-      schemaVersion: 2,
-      exportedAt: new Date().toISOString(),
-      settings: {
-        theme: s.theme,
-        themePreset: s.themePreset,
-        customCss: s.customCss,
-        defaultModel: s.defaultModel,
-        defaultImageModel: s.defaultImageModel,
-        defaultVideoModel: s.defaultVideoModel,
-        quickModel: s.quickModel,
-        translationModel: s.translationModel,
-        defaultThinkingEnabled: s.defaultThinkingEnabled,
-        defaultThinkingBudget: s.defaultThinkingBudget,
-        defaultApprovalMode: s.defaultApprovalMode,
-        disabledProviders: [...s.disabledProviders],
-        providerHiddenModels: { ...s.providerHiddenModels },
-        providerCustomModels: { ...s.providerCustomModels },
-        providerBaseUrlOverrides: { ...s.providerBaseUrlOverrides },
-        webSearchProvider: s.webSearchProvider,
-        webSearchBaseUrl: s.webSearchBaseUrl,
-        webSearchMaxResults: s.webSearchMaxResults,
-        webFetchEnabled: s.webFetchEnabled,
-        fontSize: s.fontSize,
-        messageDensity: s.messageDensity,
-        sendShortcut: s.sendShortcut,
-        closeToTray: s.closeToTray,
-      },
-      disabledTools: [...disabledTools],
-      customProviders: customProviders.map((p) => ({
-        name: p.name,
-        protocol: p.protocol,
-        baseUrl: p.baseUrl,
-        modelIds: [...p.modelIds],
-        selectedModelId: p.selectedModelId,
-        supportsThinking: p.supportsThinking,
-        supportsTools: p.supportsTools,
-        streamMode: p.streamMode,
-        enabled: p.enabled,
-      })),
-      mcpServers: mcpServers.map((m) => ({
-        name: m.name,
-        transport: m.transport,
-        command: m.command,
-        args: [...m.args],
-        url: m.url,
-        enabled: m.enabled,
-      })),
-      prompts: prompts.map((p) => ({
-        name: p.name,
-        content: p.content,
-        builtin: p.builtin,
-      })),
-      stats: {
-        conversations: conversationsCount,
-        knowledgeBases: knowledgeBasesCount,
-        memories: memoriesCount,
-      },
-    };
+      const payload: ClawBackupPayload = {
+        schemaVersion: 2,
+        exportedAt: new Date().toISOString(),
+        settings: {
+          theme: s.theme,
+          themePreset: s.themePreset,
+          customCss: s.customCss,
+          defaultModel: s.defaultModel,
+          defaultImageModel: s.defaultImageModel,
+          defaultVideoModel: s.defaultVideoModel,
+          quickModel: s.quickModel,
+          translationModel: s.translationModel,
+          defaultThinkingEnabled: s.defaultThinkingEnabled,
+          defaultThinkingBudget: s.defaultThinkingBudget,
+          defaultApprovalMode: s.defaultApprovalMode,
+          disabledProviders: [...s.disabledProviders],
+          providerHiddenModels: { ...s.providerHiddenModels },
+          providerCustomModels: { ...s.providerCustomModels },
+          providerBaseUrlOverrides: { ...s.providerBaseUrlOverrides },
+          webSearchProvider: s.webSearchProvider,
+          webSearchBaseUrl: s.webSearchBaseUrl,
+          webSearchMaxResults: s.webSearchMaxResults,
+          webFetchEnabled: s.webFetchEnabled,
+          fontSize: s.fontSize,
+          messageDensity: s.messageDensity,
+          sendShortcut: s.sendShortcut,
+          closeToTray: s.closeToTray,
+        },
+        disabledTools: [...disabledTools],
+        customProviders: customProviders.map((p) => ({
+          id: p.id,
+          name: p.name,
+          protocol: p.protocol,
+          baseUrl: p.baseUrl,
+          modelIds: [...p.modelIds],
+          selectedModelId: p.selectedModelId,
+          supportsThinking: p.supportsThinking,
+          supportsTools: p.supportsTools,
+          streamMode: p.streamMode,
+          enabled: p.enabled,
+        })),
+        mcpServers: mcpServers.map((m) => ({
+          name: m.name,
+          transport: m.transport,
+          command: m.command,
+          args: [...m.args],
+          workingDirectory: m.workingDirectory,
+          url: m.url,
+          timeoutSecs: m.timeoutSecs,
+          enabled: m.enabled,
+        })),
+        prompts: prompts.map((p) => ({
+          name: p.name,
+          content: p.content,
+          builtin: p.builtin,
+        })),
+        stats: {
+          conversations: conversations.length,
+          knowledgeBases: knowledgeBasesCount,
+          memories: memories.length,
+          agents: customAgentsCount,
+          automations: automations.length,
+        },
+      };
 
-    const json = JSON.stringify(payload, null, 2);
-    const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    const dateStamp = new Date().toISOString().slice(0, 10);
-    link.href = url;
-    link.download = `claw-backup-${dateStamp}.json`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+      const extraSummary: string[] = [];
 
-    setStatusMessage(`已导出配置备份文件 claw-backup-${dateStamp}.json（已自动脱敏，不含 API 密钥）`);
+      if (includeConversations) {
+        const convList = await conversationApi.list().catch(() => conversations);
+        const exportedConvs: ExportedConversation[] = [];
+        for (const conv of Array.isArray(convList) ? convList : []) {
+          const msgs = await messageApi.list(conv.id).catch(() => []);
+          exportedConvs.push({
+            id: conv.id,
+            title: conv.title,
+            model: conv.model,
+            system_prompt: conv.system_prompt,
+            thinking_enabled: conv.thinking_enabled,
+            thinking_budget: conv.thinking_budget,
+            approval_mode: conv.approval_mode,
+            pinned: conv.pinned,
+            tags: conv.tags,
+            created_at: conv.created_at,
+            messages: (Array.isArray(msgs) ? msgs : []).map((m) => ({
+              id: m.id,
+              parent_id: m.parent_id,
+              role: m.role,
+              content: m.content,
+              thinking: m.thinking,
+              tool_calls: m.tool_calls,
+              tool_results: m.tool_results,
+              attachments: m.attachments,
+              model: m.model,
+              usage: m.usage,
+              created_at: m.created_at,
+            })),
+          });
+        }
+        payload.conversations = exportedConvs;
+        extraSummary.push(`${exportedConvs.length} 条会话`);
+      }
+
+      if (includeMemories) {
+        payload.memories = memories.map((m) => ({
+          scope: m.scope,
+          category: m.category,
+          content: m.content,
+          enabled: m.enabled,
+        }));
+        extraSummary.push(`${payload.memories.length} 条记忆`);
+      }
+
+      if (includeAgents) {
+        const customAgents = agents.filter((a) => !a.builtin);
+        payload.agents = customAgents.map((a) => ({
+          name: a.name,
+          avatar: a.avatar,
+          description: a.description,
+          model: a.model ?? null,
+          thinkingBudget: a.thinkingBudget ?? null,
+          systemPrompt: a.systemPrompt,
+          enabledTools: [...a.enabledTools],
+          mcpServerIds: [...a.mcpServerIds],
+          skillNames: [...a.skillNames],
+          kbIds: [...a.kbIds],
+        }));
+        extraSummary.push(`${payload.agents.length} 个 Agent`);
+      }
+
+      if (includeAutomations) {
+        payload.automations = automations.map((t) => ({
+          name: t.name,
+          cronExpr: t.cronExpr,
+          prompt: t.prompt,
+          model: t.model ?? null,
+          enabled: t.enabled,
+        }));
+        extraSummary.push(`${payload.automations.length} 个自动化`);
+      }
+
+      const json = JSON.stringify(payload, null, 2);
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      const fileName = `claw-backup-${dateStamp}.json`;
+
+      const saved = await saveTextFileWithDialog({
+        defaultPath: fileName,
+        content: json,
+        filters: [{ name: 'JSON 备份文件', extensions: ['json'] }],
+      });
+
+      if (!saved) {
+        setStatusMessage('已取消导出备份文件');
+        return;
+      }
+
+      setStatusMessage(
+        extraSummary.length > 0
+          ? `已导出配置备份文件 ${fileName}（含 ${extraSummary.join('、')}；已自动脱敏，不含 API 密钥）`
+          : `已导出配置备份文件 ${fileName}（已自动脱敏，不含 API 密钥）`,
+      );
+    } catch (err) {
+      setErrorMessage(
+        `导出失败：${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setExporting(false);
+    }
   };
 
   const handleImportFile = async (file: File) => {
     setErrorMessage(null);
     setStatusMessage(null);
+    setImporting(true);
     try {
       const text = await file.text();
       const parsed: unknown = JSON.parse(text);
@@ -271,6 +520,113 @@ export function DataBackupPanel() {
 
       const incoming = parsed.settings;
       const store = useSettingsStore.getState();
+
+      // ── 阶段 1：先恢复自定义服务商并建立 oldId -> newId 映射表，完整还原 enabled 状态 ──
+      const providerIdMap = new Map<string, CustomProviderId>();
+      let importedProviders = 0;
+
+      if (Array.isArray(parsed.customProviders)) {
+        const currentProviders = useCustomProvidersStore.getState().providers;
+        const byId = new Map(currentProviders.map((p) => [p.id, p]));
+        const byName = new Map(currentProviders.map((p) => [p.name, p]));
+
+        for (const item of parsed.customProviders) {
+          if (!isObject(item)) continue;
+          if (
+            typeof item.name !== 'string' ||
+            typeof item.baseUrl !== 'string' ||
+            !Array.isArray(item.modelIds)
+          ) {
+            continue;
+          }
+          const trimmedName = item.name.trim();
+          const modelIds = item.modelIds
+            .filter((id): id is string => typeof id === 'string')
+            .map((id) => id.trim())
+            .filter(Boolean);
+          if (!trimmedName || modelIds.length === 0) continue;
+
+          const oldId =
+            typeof item.id === 'string' && isCustomProviderId(item.id)
+              ? item.id
+              : null;
+          const existing = (oldId ? byId.get(oldId) : undefined) ?? byName.get(trimmedName);
+
+          if (existing) {
+            if (oldId) providerIdMap.set(oldId, existing.id);
+            if (typeof item.enabled === 'boolean' && existing.enabled !== item.enabled) {
+              await updateCustomProvider(existing.id, { enabled: item.enabled });
+            }
+            continue;
+          }
+
+          const created = await createCustomProvider({
+            name: trimmedName,
+            protocol:
+              item.protocol === 'anthropic-compatible'
+                ? 'anthropic-compatible'
+                : 'openai-compatible',
+            baseUrl: item.baseUrl,
+            modelIds,
+            selectedModelId:
+              typeof item.selectedModelId === 'string' &&
+              modelIds.includes(item.selectedModelId)
+                ? item.selectedModelId
+                : modelIds[0]!,
+            supportsThinking: Boolean(item.supportsThinking),
+            supportsTools: Boolean(item.supportsTools),
+            streamMode:
+              item.streamMode === 'stream' || item.streamMode === 'non-stream'
+                ? item.streamMode
+                : 'auto',
+          });
+          if (oldId) providerIdMap.set(oldId, created.id);
+          byId.set(created.id, created);
+          byName.set(created.name, created);
+
+          if (item.enabled === false) {
+            await updateCustomProvider(created.id, { enabled: false });
+          }
+          importedProviders += 1;
+        }
+      }
+
+      const remapProviderKey = (pid: string): string =>
+        providerIdMap.get(pid) ?? pid;
+
+      // ── 阶段 2：先恢复服务商自定义/隐藏/禁用映射，再按新 UUID 重写各角色模型引用 ──
+      if (isObject(incoming.providerBaseUrlOverrides)) {
+        for (const [providerId, url] of Object.entries(
+          incoming.providerBaseUrlOverrides,
+        )) {
+          if (typeof url === 'string') {
+            store.setProviderBaseUrlOverride(remapProviderKey(providerId), url);
+          }
+        }
+      }
+      if (Array.isArray(incoming.disabledProviders)) {
+        useSettingsStore.setState({
+          disabledProviders: sanitizeStringArray(incoming.disabledProviders).map(
+            remapProviderKey,
+          ),
+        });
+      }
+      if (isObject(incoming.providerHiddenModels)) {
+        useSettingsStore.setState({
+          providerHiddenModels: sanitizeStringArrayRecord(
+            incoming.providerHiddenModels,
+            remapProviderKey,
+          ),
+        });
+      }
+      if (isObject(incoming.providerCustomModels)) {
+        useSettingsStore.setState({
+          providerCustomModels: sanitizeStringArrayRecord(
+            incoming.providerCustomModels,
+            remapProviderKey,
+          ),
+        });
+      }
 
       if (
         incoming.theme === 'light' ||
@@ -285,26 +641,34 @@ export function DataBackupPanel() {
       if (typeof incoming.customCss === 'string') {
         store.setCustomCss(incoming.customCss);
       }
-      if (typeof incoming.defaultModel === 'string' && incoming.defaultModel) {
-        store.setDefaultModel(incoming.defaultModel);
+      if (typeof incoming.defaultModel === 'string' && incoming.defaultModel.trim()) {
+        store.setDefaultModel(
+          remapModelReference(incoming.defaultModel, providerIdMap),
+        );
       }
       if (
         typeof incoming.defaultImageModel === 'string' &&
         incoming.defaultImageModel.trim()
       ) {
-        store.setDefaultImageModel(incoming.defaultImageModel);
+        store.setDefaultImageModel(
+          remapModelReference(incoming.defaultImageModel, providerIdMap),
+        );
       }
       if (
         typeof incoming.defaultVideoModel === 'string' &&
         incoming.defaultVideoModel.trim()
       ) {
-        store.setDefaultVideoModel(incoming.defaultVideoModel);
+        store.setDefaultVideoModel(
+          remapModelReference(incoming.defaultVideoModel, providerIdMap),
+        );
       }
       if (typeof incoming.quickModel === 'string') {
-        store.setQuickModel(incoming.quickModel);
+        store.setQuickModel(remapModelReference(incoming.quickModel, providerIdMap));
       }
       if (typeof incoming.translationModel === 'string') {
-        store.setTranslationModel(incoming.translationModel);
+        store.setTranslationModel(
+          remapModelReference(incoming.translationModel, providerIdMap),
+        );
       }
       if (typeof incoming.defaultThinkingEnabled === 'boolean') {
         store.setDefaultThinkingEnabled(incoming.defaultThinkingEnabled);
@@ -313,7 +677,9 @@ export function DataBackupPanel() {
         typeof incoming.defaultThinkingBudget === 'number' &&
         incoming.defaultThinkingBudget >= 1024
       ) {
-        store.setDefaultThinkingBudget(incoming.defaultThinkingBudget);
+        store.setDefaultThinkingBudget(
+          Math.min(64000, Math.round(incoming.defaultThinkingBudget)),
+        );
       }
       if (
         incoming.defaultApprovalMode === 'read-only' ||
@@ -337,9 +703,6 @@ export function DataBackupPanel() {
       if (typeof incoming.webSearchMaxResults === 'number') {
         store.setWebSearchMaxResults(incoming.webSearchMaxResults);
       }
-      if (typeof incoming.webFetchEnabled === 'boolean') {
-        store.setWebFetchEnabled(incoming.webFetchEnabled);
-      }
       if (
         incoming.fontSize === 'sm' ||
         incoming.fontSize === 'md' ||
@@ -362,99 +725,315 @@ export function DataBackupPanel() {
       if (typeof incoming.closeToTray === 'boolean') {
         store.setCloseToTray(incoming.closeToTray);
       }
-      if (isObject(incoming.providerBaseUrlOverrides)) {
-        for (const [providerId, url] of Object.entries(
-          incoming.providerBaseUrlOverrides,
-        )) {
-          if (typeof url === 'string') {
-            store.setProviderBaseUrlOverride(providerId, url);
+
+      // 统一恢复 disabledTools 与 webFetchEnabled（确保两处开关同步）
+      if (Array.isArray(parsed.disabledTools)) {
+        const cleanDisabled = new Set(
+          parsed.disabledTools.filter(
+            (item): item is string => typeof item === 'string' && item.trim().length > 0,
+          ),
+        );
+        if (incoming.webFetchEnabled === false) {
+          cleanDisabled.add('web_fetch');
+        } else if (incoming.webFetchEnabled === true) {
+          cleanDisabled.delete('web_fetch');
+        }
+        useToolsStore.setState({ disabled: Array.from(cleanDisabled) });
+        store.setWebFetchEnabled(!cleanDisabled.has('web_fetch'));
+      } else if (typeof incoming.webFetchEnabled === 'boolean') {
+        store.setWebFetchEnabled(incoming.webFetchEnabled);
+        useToolsStore.getState().setDisabled('web_fetch', !incoming.webFetchEnabled);
+      }
+
+      // ── 阶段 3：完整恢复 MCP 服务器与提示词预设 ──
+      let importedMcp = 0;
+      if (Array.isArray(parsed.mcpServers)) {
+        const mcpStore = useMcpServersStore.getState();
+        const existingNames = new Set(
+          mcpStore.servers.map((s) => s.name.trim().toLowerCase()),
+        );
+        for (const item of parsed.mcpServers) {
+          if (!isObject(item) || typeof item.name !== 'string') continue;
+          const name = item.name.trim();
+          if (!name || existingNames.has(name.toLowerCase())) continue;
+
+          const transport = normalizeBackupTransport(item.transport);
+          const isRemote = transport === 'streamable-http' || transport === 'sse';
+          const command = typeof item.command === 'string' ? item.command.trim() : '';
+          const url = typeof item.url === 'string' ? item.url.trim() : '';
+          if (!isRemote && !command) continue;
+          if (isRemote && !url) continue;
+
+          try {
+            await mcpStore.createServer({
+              name,
+              transport,
+              command: isRemote ? '' : command,
+              args: isRemote ? [] : sanitizeStringArray(item.args),
+              workingDirectory:
+                !isRemote && typeof item.workingDirectory === 'string'
+                  ? item.workingDirectory.trim() || undefined
+                  : undefined,
+              env: {},
+              ...(isRemote ? { url, headers: {} } : {}),
+              ...(typeof item.timeoutSecs === 'number' && item.timeoutSecs > 0
+                ? { timeoutSecs: Math.floor(item.timeoutSecs) }
+                : {}),
+              enabled: typeof item.enabled === 'boolean' ? item.enabled : true,
+            });
+            existingNames.add(name.toLowerCase());
+            importedMcp += 1;
+          } catch {
+            // 单条 MCP 配置异常不阻断其余备份恢复
           }
         }
       }
-      if (Array.isArray(incoming.disabledProviders)) {
-        useSettingsStore.setState({
-          disabledProviders: sanitizeStringArray(incoming.disabledProviders),
-        });
-      }
-      if (isObject(incoming.providerHiddenModels)) {
-        useSettingsStore.setState({
-          providerHiddenModels: sanitizeStringArrayRecord(
-            incoming.providerHiddenModels,
-          ),
-        });
-      }
-      if (isObject(incoming.providerCustomModels)) {
-        useSettingsStore.setState({
-          providerCustomModels: sanitizeStringArrayRecord(
-            incoming.providerCustomModels,
-          ),
-        });
-      }
 
-      if (Array.isArray(parsed.disabledTools)) {
-        const cleanDisabled = parsed.disabledTools.filter(
-          (item): item is string => typeof item === 'string',
+      let importedPrompts = 0;
+      if (Array.isArray(parsed.prompts)) {
+        const promptsStore = usePromptsStore.getState();
+        const existingPromptNames = new Set(
+          promptsStore.list.map((p) => p.name.trim().toLowerCase()),
         );
-        useToolsStore.setState({ disabled: cleanDisabled });
+        for (const item of parsed.prompts) {
+          if (!isObject(item)) continue;
+          if (item.builtin === 1 || item.builtin === true) continue;
+          if (typeof item.name !== 'string' || typeof item.content !== 'string') {
+            continue;
+          }
+          const name = item.name.trim();
+          const content = item.content.trim();
+          if (!name || !content || existingPromptNames.has(name.toLowerCase())) {
+            continue;
+          }
+          try {
+            const created = await promptApi.create({
+              name,
+              content,
+              builtin: false,
+            });
+            promptsStore.upsert({ ...created, builtin: 0 });
+            existingPromptNames.add(name.toLowerCase());
+            importedPrompts += 1;
+          } catch {
+            // 忽略单条失败
+          }
+        }
       }
 
-      let importedProviders = 0;
-      if (Array.isArray(parsed.customProviders)) {
-        const existingNames = new Set(customProviders.map((p) => p.name));
-        for (const item of parsed.customProviders) {
-          if (!isObject(item)) continue;
+      // ── 阶段 4：可选恢复对话、长期记忆、Agent 角色与定时自动化 ──
+      let importedMemories = 0;
+      if (Array.isArray(parsed.memories)) {
+        const memStore = useMemoriesStore.getState();
+        const existingMemKeys = new Set(
+          memStore.memories.map((m) => `${m.scope}|${m.category}|${m.content.trim()}`),
+        );
+        for (const item of parsed.memories) {
+          if (!isObject(item) || typeof item.content !== 'string') continue;
+          const content = item.content.trim();
+          if (!content) continue;
+          const scope: MemoryScope = item.scope === 'workspace' ? 'workspace' : 'global';
+          const category: MemoryCategory = isValidMemoryCategory(item.category)
+            ? item.category
+            : 'fact';
+          const dedupKey = `${scope}|${category}|${content}`;
+          if (existingMemKeys.has(dedupKey)) continue;
+          try {
+            await memStore.saveMemory({
+              scope,
+              category,
+              content,
+              enabled: typeof item.enabled === 'boolean' ? item.enabled : true,
+            });
+            existingMemKeys.add(dedupKey);
+            importedMemories += 1;
+          } catch {
+            // 忽略单条失败
+          }
+        }
+      }
+
+      let importedAgents = 0;
+      if (Array.isArray(parsed.agents)) {
+        const agentStore = useAgentsStore.getState();
+        const existingAgentNames = new Set(
+          agentStore.profiles.map((p) => p.name.trim().toLowerCase()),
+        );
+        for (const item of parsed.agents) {
+          if (!isObject(item) || typeof item.name !== 'string') continue;
+          const name = item.name.trim();
+          if (!name || existingAgentNames.has(name.toLowerCase())) continue;
+          try {
+            await agentStore.upsertProfile({
+              name,
+              avatar: typeof item.avatar === 'string' && item.avatar.trim() ? item.avatar : '🤖',
+              description: typeof item.description === 'string' ? item.description : '',
+              model:
+                typeof item.model === 'string' && item.model.trim()
+                  ? remapModelReference(item.model, providerIdMap)
+                  : null,
+              thinkingBudget:
+                typeof item.thinkingBudget === 'number' ? item.thinkingBudget : null,
+              systemPrompt: typeof item.systemPrompt === 'string' ? item.systemPrompt : '',
+              enabledTools: sanitizeStringArray(item.enabledTools),
+              mcpServerIds: sanitizeStringArray(item.mcpServerIds),
+              skillNames: sanitizeStringArray(item.skillNames),
+              kbIds: sanitizeStringArray(item.kbIds),
+              builtin: false,
+            });
+            existingAgentNames.add(name.toLowerCase());
+            importedAgents += 1;
+          } catch {
+            // 忽略单条失败
+          }
+        }
+      }
+
+      let importedAutomations = 0;
+      if (Array.isArray(parsed.automations)) {
+        const autoStore = useAutomationsStore.getState();
+        const existingAutoNames = new Set(
+          autoStore.tasks.map((t) => t.name.trim().toLowerCase()),
+        );
+        for (const item of parsed.automations) {
           if (
+            !isObject(item) ||
             typeof item.name !== 'string' ||
-            typeof item.baseUrl !== 'string' ||
-            !Array.isArray(item.modelIds) ||
-            existingNames.has(item.name)
+            typeof item.cronExpr !== 'string' ||
+            typeof item.prompt !== 'string'
           ) {
             continue;
           }
-          const modelIds = item.modelIds.filter(
-            (id): id is string => typeof id === 'string' && id.trim().length > 0,
-          );
-          if (modelIds.length === 0) continue;
-          await createCustomProvider({
-            name: item.name,
-            protocol:
-              item.protocol === 'anthropic-compatible'
-                ? 'anthropic-compatible'
-                : 'openai-compatible',
-            baseUrl: item.baseUrl,
-            modelIds,
-            selectedModelId:
-              typeof item.selectedModelId === 'string' &&
-              modelIds.includes(item.selectedModelId)
-                ? item.selectedModelId
-                : modelIds[0]!,
-            supportsThinking: Boolean(item.supportsThinking),
-            supportsTools: Boolean(item.supportsTools),
-            streamMode:
-              item.streamMode === 'stream' || item.streamMode === 'non-stream'
-                ? item.streamMode
-                : 'auto',
-          });
-          importedProviders += 1;
+          const name = item.name.trim();
+          if (!name || existingAutoNames.has(name.toLowerCase())) continue;
+          try {
+            await autoStore.upsertTask({
+              name,
+              cronExpr: item.cronExpr.trim(),
+              prompt: item.prompt,
+              model:
+                typeof item.model === 'string' && item.model.trim()
+                  ? remapModelReference(item.model, providerIdMap)
+                  : null,
+              enabled: typeof item.enabled === 'boolean' ? item.enabled : false,
+            });
+            existingAutoNames.add(name.toLowerCase());
+            importedAutomations += 1;
+          } catch {
+            // 忽略单条失败
+          }
         }
       }
 
+      let importedConversations = 0;
+      if (Array.isArray(parsed.conversations)) {
+        const existingConvs = useConversationsStore.getState().list;
+        const existingConvKeys = new Set(
+          existingConvs.map((c) => `${c.title}|${c.created_at}`),
+        );
+        for (const item of parsed.conversations) {
+          if (!isObject(item) || typeof item.title !== 'string') continue;
+          const dedupKey = `${item.title}|${String(item.created_at ?? '')}`;
+          if (existingConvKeys.has(dedupKey)) continue;
+          try {
+            const rawModel =
+              typeof item.model === 'string' && item.model.trim()
+                ? remapModelReference(item.model, providerIdMap)
+                : useSettingsStore.getState().defaultModel;
+            const createdConv = await conversationApi.create({
+              title: item.title,
+              model: rawModel,
+              system_prompt:
+                typeof item.system_prompt === 'string' ? item.system_prompt : null,
+              thinking_enabled: Boolean(item.thinking_enabled),
+              thinking_budget:
+                typeof item.thinking_budget === 'number' ? item.thinking_budget : null,
+              approval_mode:
+                item.approval_mode === 'read-only' ||
+                item.approval_mode === 'ask' ||
+                item.approval_mode === 'workspace-auto' ||
+                item.approval_mode === 'full-auto'
+                  ? item.approval_mode
+                  : undefined,
+              pinned: Boolean(item.pinned),
+              tags: typeof item.tags === 'string' ? item.tags : null,
+            });
+
+            if (Array.isArray(item.messages)) {
+              const msgIdMap = new Map<string, string>();
+              for (const rawMsg of item.messages) {
+                if (!isObject(rawMsg) || typeof rawMsg.content !== 'string') continue;
+                const role = rawMsg.role === 'assistant' ? 'assistant' : 'user';
+                const newMsgId = uuid();
+                if (typeof rawMsg.id === 'string' && rawMsg.id) {
+                  msgIdMap.set(rawMsg.id, newMsgId);
+                }
+                const mappedParent =
+                  typeof rawMsg.parent_id === 'string' && rawMsg.parent_id
+                    ? (msgIdMap.get(rawMsg.parent_id) ?? null)
+                    : null;
+                await messageApi.save({
+                  id: newMsgId,
+                  conversation_id: createdConv.id,
+                  parent_id: mappedParent,
+                  role,
+                  content: rawMsg.content,
+                  thinking: typeof rawMsg.thinking === 'string' ? rawMsg.thinking : null,
+                  tool_calls:
+                    typeof rawMsg.tool_calls === 'string' ? rawMsg.tool_calls : null,
+                  tool_results:
+                    typeof rawMsg.tool_results === 'string' ? rawMsg.tool_results : null,
+                  attachments:
+                    typeof rawMsg.attachments === 'string' ? rawMsg.attachments : null,
+                  model:
+                    typeof rawMsg.model === 'string'
+                      ? remapModelReference(rawMsg.model, providerIdMap)
+                      : null,
+                  usage: typeof rawMsg.usage === 'string' ? rawMsg.usage : null,
+                });
+              }
+            }
+            existingConvKeys.add(dedupKey);
+            importedConversations += 1;
+          } catch {
+            // 忽略单条会话失败
+          }
+        }
+        if (importedConversations > 0) {
+          const refreshedConvs = await conversationApi.list().catch(() => null);
+          if (Array.isArray(refreshedConvs)) {
+            setConversations(refreshedConvs);
+          }
+        }
+      }
+
+      const details: string[] = [];
+      if (importedProviders > 0) details.push(`${importedProviders} 个自定义服务商`);
+      if (importedMcp > 0) details.push(`${importedMcp} 个 MCP 服务`);
+      if (importedPrompts > 0) details.push(`${importedPrompts} 条提示词`);
+      if (importedConversations > 0) details.push(`${importedConversations} 条会话`);
+      if (importedMemories > 0) details.push(`${importedMemories} 条记忆`);
+      if (importedAgents > 0) details.push(`${importedAgents} 个 Agent`);
+      if (importedAutomations > 0) details.push(`${importedAutomations} 个自动化`);
+
       setStatusMessage(
-        importedProviders > 0
-          ? `备份恢复成功：已同步偏好设置并新增 ${importedProviders} 个自定义服务商`
+        details.length > 0
+          ? `备份恢复成功：已同步偏好设置并新增 ${details.join('、')}`
           : '备份恢复成功：偏好设置与工具开关已同步生效',
       );
     } catch (err) {
       setErrorMessage(
         `导入失败：${err instanceof Error ? err.message : String(err)}`,
       );
+    } finally {
+      setImporting(false);
     }
   };
 
   const statCards = [
     {
       label: '本地会话',
-      value: conversationsCount,
+      value: conversations.length,
       icon: MessageSquareIcon,
       tone: 'text-primary bg-primary/10',
     },
@@ -466,7 +1045,7 @@ export function DataBackupPanel() {
     },
     {
       label: '长期记忆',
-      value: memoriesCount,
+      value: memories.length,
       icon: BrainCircuitIcon,
       tone: 'text-indigo-600 bg-indigo-500/10 dark:text-indigo-400',
     },
@@ -487,6 +1066,49 @@ export function DataBackupPanel() {
       value: mcpServers.length,
       icon: PlugIcon,
       tone: 'text-violet-600 bg-violet-500/10 dark:text-violet-400',
+    },
+    {
+      label: '自定义 Agent',
+      value: customAgentsCount,
+      icon: BotIcon,
+      tone: 'text-rose-600 bg-rose-500/10 dark:text-rose-400',
+    },
+    {
+      label: '定时自动化',
+      value: automations.length,
+      icon: CalendarClockIcon,
+      tone: 'text-teal-600 bg-teal-500/10 dark:text-teal-400',
+    },
+  ];
+
+  const optionalExportItems = [
+    {
+      id: 'backup-opt-conversations',
+      label: '对话与消息记录',
+      count: conversations.length,
+      checked: includeConversations,
+      onChange: setIncludeConversations,
+    },
+    {
+      id: 'backup-opt-memories',
+      label: '长期记忆',
+      count: memories.length,
+      checked: includeMemories,
+      onChange: setIncludeMemories,
+    },
+    {
+      id: 'backup-opt-agents',
+      label: '自定义 Agent 角色',
+      count: customAgentsCount,
+      checked: includeAgents,
+      onChange: setIncludeAgents,
+    },
+    {
+      id: 'backup-opt-automations',
+      label: '定时自动化任务',
+      count: automations.length,
+      checked: includeAutomations,
+      onChange: setIncludeAutomations,
     },
   ];
 
@@ -512,7 +1134,7 @@ export function DataBackupPanel() {
           </Button>
         </div>
 
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
           {statCards.map((card) => {
             const Icon = card.icon;
             return (
@@ -544,21 +1166,54 @@ export function DataBackupPanel() {
         <div className="space-y-1">
           <h4 className="text-sm font-semibold">配置备份与迁移</h4>
           <p className="text-xs text-muted-foreground">
-            一键导出当前全部模型路由、显示偏好、内置工具开关与自定义服务商清单为 JSON 文件，或从备份文件无损恢复。
+            一键导出当前全部模型路由、显示偏好、内置工具开关、自定义服务商、MCP 服务器与提示词预设；导入时自动保留并重映射自定义模型引用。
           </p>
         </div>
 
+        {/* Optional Workspace Data Export Scope */}
+        <div className="space-y-2 rounded-lg border bg-surface-subtle/50 p-3">
+          <div className="text-xs font-medium text-foreground">
+            可选附带工作台数据（导出时勾选，导入含该字段的备份时自动去重恢复）
+          </div>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {optionalExportItems.map((item) => (
+              <label
+                key={item.id}
+                htmlFor={item.id}
+                className="flex cursor-pointer items-center gap-2 rounded-md border border-border/70 bg-background px-2.5 py-1.5 text-xs transition-colors hover:border-primary/40"
+              >
+                <input
+                  id={item.id}
+                  type="checkbox"
+                  checked={item.checked}
+                  onChange={(e) => item.onChange(e.target.checked)}
+                  className="size-3.5 accent-primary"
+                />
+                <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+                  {item.count}
+                </span>
+              </label>
+            ))}
+          </div>
+        </div>
+
         <div className="flex flex-wrap items-center gap-3">
-          <Button type="button" onClick={handleExportJson}>
-            <DownloadIcon className="size-4" />
+          <Button
+            type="button"
+            disabled={exporting || importing}
+            onClick={() => void handleExportJson()}
+          >
+            {exporting ? <Spinner size="sm" /> : <DownloadIcon className="size-4" />}
             导出 JSON 备份
           </Button>
           <Button
             type="button"
             variant="outline"
+            disabled={exporting || importing}
             onClick={() => fileInputRef.current?.click()}
           >
-            <UploadIcon className="size-4" />
+            {importing ? <Spinner size="sm" /> : <UploadIcon className="size-4" />}
             从 JSON 备份恢复
           </Button>
           <input
@@ -578,7 +1233,7 @@ export function DataBackupPanel() {
         <div className="flex items-start gap-2 rounded-lg border bg-surface-subtle/70 px-3 py-2.5 text-xs text-muted-foreground">
           <ShieldAlertIcon className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
           <span>
-            出于安全考虑，导出的 JSON 备份<strong>不会包含任何明文 API 密钥、MCP 环境变量或请求头凭证</strong>。迁移到新设备后请在「模型服务」中重新填写密钥。
+            出于安全考虑，导出的 JSON 备份<strong>不会包含任何明文 API 密钥、MCP 环境变量或请求头凭证</strong>。迁移到新设备后请在「模型服务」与「网络搜索」中重新填写密钥。
           </span>
         </div>
 

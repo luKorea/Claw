@@ -33,7 +33,6 @@ import {
   type MediaKind,
 } from '@/types/media';
 import type { CustomProvider } from '@/stores/customProviders';
-import { inferModelModality } from '@/components/settings/providerCatalog';
 import { cn } from '@/lib/utils';
 
 import { Badge } from '@/components/ui/badge';
@@ -56,6 +55,7 @@ import { Spinner } from '@/components/ui/spinner';
 
 import {
   getAspectRatioPreset,
+  getVisibleCustomProviderModels,
   IMAGE_ASPECT_RATIOS,
   IMAGE_COUNTS,
   IMAGE_RESOLUTIONS,
@@ -120,8 +120,11 @@ function AnimatedInlineTray({
 export interface MediaCapsuleComposerProps {
   activeTab: MediaKind;
   submitting: boolean;
+  polishing?: boolean;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   enabledCustomProviders: readonly CustomProvider[];
+  providerCustomModels?: Readonly<Record<string, readonly string[]>>;
+  providerHiddenModels?: Readonly<Record<string, readonly string[]>>;
   // Notices & errors
   visibleError: string | null;
   formError: string | null;
@@ -132,7 +135,7 @@ export interface MediaCapsuleComposerProps {
   // Prompt & actions
   prompt: string;
   onChangePrompt: (val: string) => void;
-  onPolish: () => void;
+  onPolish: () => Promise<void> | void;
   onSubmit: () => Promise<void> | void;
   // Image parameters
   imageProvider: string;
@@ -180,8 +183,11 @@ export interface MediaCapsuleComposerProps {
 export function MediaCapsuleComposer({
   activeTab,
   submitting,
+  polishing = false,
   textareaRef,
   enabledCustomProviders,
+  providerCustomModels = {},
+  providerHiddenModels = {},
   visibleError,
   formError,
   notice,
@@ -259,13 +265,27 @@ export function MediaCapsuleComposer({
 
   const selectedCustomModels = useMemo(() => {
     const provider = enabledCustomProviders.find((p) => p.id === activeProvider);
-    if (!provider || provider.modelIds.length === 0) return [];
-    const targetModality = isImage ? 'image' : 'video';
-    const matched = provider.modelIds.filter(
-      (id) => inferModelModality(id) === targetModality,
+    if (!provider) return [];
+    const targetModality: MediaKind = isImage ? 'image' : 'video';
+    const matched = getVisibleCustomProviderModels(
+      provider,
+      providerCustomModels,
+      providerHiddenModels,
+      targetModality,
     );
-    return matched.length > 0 ? matched : provider.modelIds;
-  }, [activeProvider, enabledCustomProviders, isImage]);
+    if (matched.length > 0) return matched;
+    return getVisibleCustomProviderModels(
+      provider,
+      providerCustomModels,
+      providerHiddenModels,
+    );
+  }, [
+    activeProvider,
+    enabledCustomProviders,
+    isImage,
+    providerCustomModels,
+    providerHiddenModels,
+  ]);
 
   const handleLoadFile = async (
     file: File | undefined,
@@ -425,7 +445,11 @@ export function MediaCapsuleComposer({
           e.preventDefault();
           setComposerDragOver(true);
         }}
-        onDragLeave={() => setComposerDragOver(false)}
+        onDragLeave={(e) => {
+          const related = e.relatedTarget as Node | null;
+          if (related && e.currentTarget.contains(related)) return;
+          setComposerDragOver(false);
+        }}
         onDrop={handleComposerDrop}
         className={cn(
           '@container mx-auto w-full max-w-3xl rounded-2xl border border-border bg-card p-2.5 shadow-xs transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/12 @[600px]:p-3',
@@ -1256,13 +1280,18 @@ export function MediaCapsuleComposer({
               type="button"
               variant="ghost"
               size="sm"
+              disabled={polishing || submitting}
               aria-label="AI 润色"
               title="AI 润色提示词"
-              onClick={onPolish}
+              onClick={() => void onPolish()}
               className="h-7 gap-1 rounded-full px-2 text-xs whitespace-nowrap text-muted-foreground hover:bg-primary/10 hover:text-primary @[600px]:h-8 @[600px]:px-2.5"
             >
-              <SparklesIcon className="size-3.5 shrink-0 text-primary" />
-              <span>AI 润色</span>
+              {polishing ? (
+                <Spinner className="size-3.5 shrink-0 text-primary" />
+              ) : (
+                <SparklesIcon className="size-3.5 shrink-0 text-primary" />
+              )}
+              <span>{polishing ? '润色中…' : 'AI 润色'}</span>
             </Button>
 
             <Button

@@ -89,7 +89,7 @@ describe('hooks/useAvailableModels', () => {
     expect(result.current.configuredProviders.has('openai')).toBe(false);
     expect(result.current.grouped['OpenAI']).toBeUndefined();
     expect(result.current.isModelAvailable('gpt-5')).toBe(false);
-    expect(result.current.isModelAvailable('claude-opus-4-8')).toBe(true);
+    expect(result.current.isModelAvailable('claude-opus-4-6')).toBe(true);
 
     act(() => {
       useSettingsStore.getState().toggleProviderEnabled('openai', true);

@@ -276,6 +276,7 @@ async fn full_claw_2_backend_live_e2e() {
         content: "Prefer qwen-image-2.0 for fast T2I and wan3.0-video for video studio.".to_string(),
         source_conversation_id: Some(conv.id.clone()),
         enabled: true,
+        pinned: false,
     })
     .await
     .expect("save_memory");

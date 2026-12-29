@@ -192,4 +192,28 @@ describe('ChatHeader', () => {
       'LLM · deepseek-v4-pro（LLM · 自定义）',
     );
   });
+
+  it('关闭模型选择器清空搜索词，并支持 ↑/↓/Enter 键盘选择模型', () => {
+    renderHeader();
+
+    const picker = screen.getByTestId('header-model-picker');
+    fireEvent.click(picker);
+
+    const searchInput = screen.getByLabelText('搜索模型');
+    fireEvent.change(searchInput, { target: { value: 'MiniMax' } });
+    expect(searchInput).toHaveValue('MiniMax');
+
+    // 关闭弹窗后重新打开，搜索词应自动清空
+    fireEvent.click(picker);
+    fireEvent.click(picker);
+    const reopenedInput = screen.getByLabelText('搜索模型');
+    expect(reopenedInput).toHaveValue('');
+
+    // 按 ↓ 选中第二项后按 Enter 确认选择
+    fireEvent.keyDown(reopenedInput, { key: 'ArrowDown' });
+    fireEvent.keyDown(reopenedInput, { key: 'Enter' });
+    expect(selectModel).toHaveBeenCalledWith(
+      'custom-model:llm:Coding-Doubao-Seed-2.0',
+    );
+  });
 });

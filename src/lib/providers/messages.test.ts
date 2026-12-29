@@ -41,14 +41,14 @@ describe('providers/messages', () => {
       expect(out).toEqual([{ role: 'user', content: 'hi' }]);
     });
 
-    it('tool_result 拆成独立 tool 消息', () => {
+    it('tool_result 拆成独立 tool 消息并保留 is_error', () => {
       const out = chatMessageToAdapter(
         userMsg([
-          { type: 'tool_result', tool_use_id: 't1', content: 'r1', is_error: false },
+          { type: 'tool_result', tool_use_id: 't1', content: 'r1', is_error: true },
         ]),
       );
       expect(out).toEqual([
-        { role: 'tool', content: 'r1', tool_call_id: 't1' },
+        { role: 'tool', content: 'r1', tool_call_id: 't1', is_error: true },
       ]);
     });
 
@@ -62,8 +62,8 @@ describe('providers/messages', () => {
       );
       expect(out).toEqual([
         { role: 'user', content: '看看' },
-        { role: 'tool', content: 'r1', tool_call_id: 't1' },
-        { role: 'tool', content: 'r2', tool_call_id: 't2' },
+        { role: 'tool', content: 'r1', tool_call_id: 't1', is_error: false },
+        { role: 'tool', content: 'r2', tool_call_id: 't2', is_error: false },
       ]);
     });
 
@@ -138,15 +138,21 @@ describe('providers/messages', () => {
       expect(out[0]?.tool_calls).toHaveLength(1);
     });
 
-    it('thinking block 不进 tool_calls(在 chatMessageToAdapter 内部丢弃)', () => {
+    it('thinking 与 redacted_thinking 保留到 reasoning_content 和 thinkingBlocks 供多轮回传', () => {
       const out = chatMessageToAdapter(
         asstMsg([
-          { type: 'thinking', thinking: 'reasoning' },
+          { type: 'thinking', thinking: 'reasoning', signature: 'sig_123' },
+          { type: 'redacted_thinking', data: 'enc_blob' },
           { type: 'text', text: 'final' },
         ]),
       );
       expect(out[0]?.content).toBe('final');
       expect(out[0]?.tool_calls).toEqual([]);
+      expect(out[0]?.reasoning_content).toBe('reasoning');
+      expect(out[0]?.thinkingBlocks).toEqual([
+        { type: 'thinking', thinking: 'reasoning', signature: 'sig_123' },
+        { type: 'redacted_thinking', data: 'enc_blob' },
+      ]);
     });
 
     it('空 content → tool_calls 空数组', () => {

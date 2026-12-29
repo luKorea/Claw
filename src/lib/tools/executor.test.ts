@@ -357,16 +357,32 @@ describe('lib/tools/executor', () => {
       mockedInvoke.mockResolvedValueOnce({
         path: '/Users/dev/proj/src/new.ts',
         bytes_written: 10,
+        checkpoint_id: 'cp_write_1',
+        diff: '+export {};',
       });
+      const onCheckpointCreated = vi.fn();
       await executeBuiltinTool(
         'write_file',
         { path: 'src/new.ts', content: 'export {};' },
-        { workspaceRoot: '/Users/dev/proj/' },
+        {
+          workspaceRoot: '/Users/dev/proj/',
+          conversationId: 'conv_1',
+          messageId: 'msg_1',
+          onCheckpointCreated,
+        },
       );
       expect(mockedInvoke).toHaveBeenLastCalledWith('write_text_file', {
         path: '/Users/dev/proj/src/new.ts',
         content: 'export {};',
+        workspaceRoot: '/Users/dev/proj/',
+        conversationId: 'conv_1',
+        messageId: 'msg_1',
       });
+      expect(onCheckpointCreated).toHaveBeenCalledWith(
+        'cp_write_1',
+        '/Users/dev/proj/src/new.ts',
+        '+export {};',
+      );
 
       mockedInvoke.mockResolvedValueOnce({
         path: '/Users/dev/proj/src/App.tsx',

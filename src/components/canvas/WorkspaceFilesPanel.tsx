@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AtSignIcon,
   CheckIcon,
@@ -18,18 +18,47 @@ import {
 } from 'lucide-react';
 
 import {
+  buildSafeShikiLineFragments,
   countTreeFiles,
   filterFileTree,
   formatBytes,
+  inferCodeLanguageFromFilename,
 } from '@/components/canvas/canvas-utils';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
+import { highlightCodeToHtml } from '@/lib/shiki-highlighter';
 import { tauriInvoke } from '@/lib/tauri-bridge';
 import { cn } from '@/lib/utils';
 import { extractAttachmentText } from '@/lib/workstation';
+import { useSettingsStore } from '@/stores/settings';
 import { useWorkspacesStore } from '@/stores/workspaces';
 import type { FileTreeNode } from '@/types/workstation';
+
+function FilePreviewCodeLine({
+  fragment,
+  fallback,
+}: {
+  fragment: DocumentFragment | null;
+  fallback: string;
+}) {
+  const ref = useRef<HTMLSpanElement | null>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !fragment) return;
+    el.replaceChildren(fragment.cloneNode(true));
+  }, [fragment]);
+
+  return (
+    <span
+      ref={ref}
+      className="min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-foreground/90"
+    >
+      {fragment ? null : fallback || ' '}
+    </span>
+  );
+}
 
 function renderFileIcon(node: FileTreeNode, expanded: boolean) {
   if (node.isDir) {
@@ -153,10 +182,39 @@ function FileTreeRow({
   );
 }
 
+function findFileNodeAndAncestors(
+  nodes: readonly FileTreeNode[],
+  targetPath: string,
+  ancestors: string[] = [],
+): { node: FileTreeNode; ancestors: string[] } | null {
+  for (const node of nodes) {
+    if (!node.isDir && node.path === targetPath) {
+      return { node, ancestors };
+    }
+    if (node.isDir && node.children && node.children.length > 0) {
+      const found = findFileNodeAndAncestors(node.children, targetPath, [
+        ...ancestors,
+        node.path,
+      ]);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+export interface WorkspaceFilesPanelProps {
+  /** 由 WorkbenchCanvas 提升保持的当前工作区已选文件与缓存内容，切换标签后再切回时不丢失预览 */
+  persistedSelection?: { path: string; content: string } | null;
+  onSelectionChange?: (next: { path: string; content: string } | null) => void;
+}
+
 /**
  * 右侧画布 — 工作区文件树与实时文件预览面板
  */
-export function WorkspaceFilesPanel() {
+export function WorkspaceFilesPanel({
+  persistedSelection = null,
+  onSelectionChange,
+}: WorkspaceFilesPanelProps) {
   const workspaces = useWorkspacesStore((s) => s.workspaces);
   const activeWorkspaceId = useWorkspacesStore((s) => s.activeWorkspaceId);
   const activeContext = useWorkspacesStore((s) => s.activeContext);
@@ -171,11 +229,66 @@ export function WorkspaceFilesPanel() {
 
   const [filterQuery, setFilterQuery] = useState('');
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set());
-  const [selectedFile, setSelectedFile] = useState<FileTreeNode | null>(null);
-  const [previewContent, setPreviewContent] = useState<string>('');
+  const [selectedFile, setSelectedFile] = useState<FileTreeNode | null>(() => {
+    if (!persistedSelection?.path) return null;
+    return findFileNodeAndAncestors(fileTree, persistedSelection.path)?.node ?? null;
+  });
+  const [previewContent, setPreviewContent] = useState<string>(
+    () => persistedSelection?.content ?? '',
+  );
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const [highlightedHtml, setHighlightedHtml] = useState<string | null>(null);
   const [insertedMention, setInsertedMention] = useState(false);
+  const restoredPathRef = useRef<string | null>(
+    persistedSelection?.path && persistedSelection.content ? persistedSelection.path : null,
+  );
+
+  const theme = useSettingsStore((s) => s.theme);
+  const [domDark, setDomDark] = useState<boolean>(() =>
+    typeof document !== 'undefined'
+      ? document.documentElement.classList.contains('dark')
+      : false,
+  );
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') {
+      return;
+    }
+    const root = document.documentElement;
+    const sync = () => setDomDark(root.classList.contains('dark'));
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(root, { attributes: true, attributeFilter: ['class'] });
+    return () => observer.disconnect();
+  }, []);
+
+  const shikiTheme: 'light' | 'dark' =
+    theme === 'dark' ? 'dark' : theme === 'light' ? 'light' : domDark ? 'dark' : 'light';
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!selectedFile || !previewContent) {
+      setHighlightedHtml(null);
+      return;
+    }
+    const lang = inferCodeLanguageFromFilename(selectedFile.name);
+    void highlightCodeToHtml(previewContent, lang, shikiTheme)
+      .then((html) => {
+        if (!cancelled) setHighlightedHtml(html);
+      })
+      .catch(() => {
+        if (!cancelled) setHighlightedHtml(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [previewContent, selectedFile, shikiTheme]);
+
+  const highlightedFragments = useMemo(
+    () => (highlightedHtml ? buildSafeShikiLineFragments(highlightedHtml) : null),
+    [highlightedHtml],
+  );
 
   useEffect(() => {
     if (activeWorkspaceId && !activeContext && !contextLoading) {
@@ -183,15 +296,65 @@ export function WorkspaceFilesPanel() {
     }
   }, [activeWorkspaceId, activeContext, contextLoading, refreshActiveContext]);
 
-  // 默认展开第一层目录，便于直接浏览工作区结构
+  // 默认展开第一层目录；若存在从画布保留下来的已选文件，自动恢复选中与祖先目录展开态
   useEffect(() => {
     const topDirs = fileTree.filter((n) => n.isDir).map((n) => n.path);
-    if (topDirs.length === 0) return;
+    const persistedMatch = persistedSelection?.path
+      ? findFileNodeAndAncestors(fileTree, persistedSelection.path)
+      : null;
+
     setExpandedDirs((prev) => {
-      if (prev.size > 0) return prev;
-      return new Set(topDirs);
+      const next = new Set(prev);
+      if (next.size === 0) {
+        for (const dir of topDirs) next.add(dir);
+      }
+      if (persistedMatch) {
+        for (const ancestor of persistedMatch.ancestors) next.add(ancestor);
+      }
+      return next.size === prev.size ? prev : next;
     });
-  }, [fileTree]);
+
+    if (!persistedSelection?.path) {
+      if (onSelectionChange && restoredPathRef.current !== null) {
+        restoredPathRef.current = null;
+        setSelectedFile(null);
+        setPreviewContent('');
+      }
+      return;
+    }
+
+    if (persistedMatch && selectedFile?.path !== persistedMatch.node.path) {
+      setSelectedFile(persistedMatch.node);
+      if (persistedSelection.content) {
+        setPreviewContent(persistedSelection.content);
+        restoredPathRef.current = persistedMatch.node.path;
+      } else if (restoredPathRef.current !== persistedMatch.node.path) {
+        restoredPathRef.current = persistedMatch.node.path;
+        let cancelled = false;
+        setPreviewLoading(true);
+        setPreviewError(null);
+        void tauriInvoke<{ path: string; content: string; size: number }>('read_text_file', {
+          path: persistedMatch.node.path,
+          maxBytes: 128_000,
+        })
+          .then((result) => {
+            if (cancelled) return;
+            setPreviewContent(result.content);
+            onSelectionChange?.({ path: persistedMatch.node.path, content: result.content });
+          })
+          .catch(() => {
+            if (!cancelled) setPreviewContent('');
+          })
+          .finally(() => {
+            if (!cancelled) setPreviewLoading(false);
+          });
+        return () => {
+          cancelled = true;
+        };
+      }
+    }
+    return undefined;
+  }, [fileTree, onSelectionChange, persistedSelection, selectedFile]);
 
   useEffect(() => {
     if (!insertedMention) return;
@@ -240,9 +403,11 @@ export function WorkspaceFilesPanel() {
 
   const handleSelectFile = async (node: FileTreeNode) => {
     setSelectedFile(node);
+    restoredPathRef.current = node.path;
     setPreviewLoading(true);
     setPreviewError(null);
     setInsertedMention(false);
+    onSelectionChange?.({ path: node.path, content: '' });
 
     try {
       const result = await tauriInvoke<{ path: string; content: string; size: number }>(
@@ -250,10 +415,12 @@ export function WorkspaceFilesPanel() {
         { path: node.path, maxBytes: 128_000 },
       );
       setPreviewContent(result.content);
+      onSelectionChange?.({ path: node.path, content: result.content });
     } catch {
       try {
         const extracted = await extractAttachmentText(node.path);
         setPreviewContent(extracted.extractedText);
+        onSelectionChange?.({ path: node.path, content: extracted.extractedText });
       } catch (fallbackErr) {
         setPreviewContent('');
         setPreviewError(
@@ -477,7 +644,12 @@ export function WorkspaceFilesPanel() {
                 variant="ghost"
                 size="icon-sm"
                 className="claw-press size-7"
-                onClick={() => setSelectedFile(null)}
+                onClick={() => {
+                  restoredPathRef.current = null;
+                  setSelectedFile(null);
+                  setPreviewContent('');
+                  onSelectionChange?.(null);
+                }}
                 aria-label="关闭文件预览"
               >
                 <XIcon className="size-3.5" />
@@ -502,9 +674,10 @@ export function WorkspaceFilesPanel() {
                     <span className="text-right text-[10.5px] text-muted-foreground/60 tabular-nums select-none">
                       {idx + 1}
                     </span>
-                    <span className="min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-foreground/90">
-                      {line || ' '}
-                    </span>
+                    <FilePreviewCodeLine
+                      fragment={highlightedFragments?.[idx] ?? null}
+                      fallback={line}
+                    />
                   </div>
                 ))}
               </div>

@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   BarChart3Icon,
   BookOpenIcon,
@@ -112,6 +112,57 @@ export function ActivityRail({
   const pendingApprovalCount = useApprovalsStore((s) => s.pending.length);
   const theme = useSettingsStore((s) => s.theme);
   const setTheme = useSettingsStore((s) => s.setTheme);
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() => {
+    if (typeof document !== 'undefined' && document.documentElement.classList.contains('dark')) {
+      return true;
+    }
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      return window.matchMedia('(prefers-color-scheme: dark)').matches;
+    }
+    return false;
+  });
+
+  useEffect(() => {
+    if (theme !== 'system') return;
+    const sync = () => {
+      const domDark =
+        typeof document !== 'undefined' &&
+        document.documentElement.classList.contains('dark');
+      const mediaDark =
+        typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+          ? window.matchMedia('(prefers-color-scheme: dark)').matches
+          : false;
+      setSystemPrefersDark(domDark || mediaDark);
+    };
+    sync();
+
+    const mq =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: dark)')
+        : null;
+    if (mq && typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', sync);
+    }
+
+    let observer: MutationObserver | null = null;
+    if (typeof document !== 'undefined' && typeof MutationObserver !== 'undefined') {
+      observer = new MutationObserver(sync);
+      observer.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class'],
+      });
+    }
+
+    return () => {
+      if (mq && typeof mq.removeEventListener === 'function') {
+        mq.removeEventListener('change', sync);
+      }
+      observer?.disconnect();
+    };
+  }, [theme]);
+
+  const isEffectiveDark =
+    theme === 'dark' ? true : theme === 'light' ? false : systemPrefersDark;
   const settingsActive = activeNavView === 'settings';
 
   const navGroupRef = useRef<HTMLDivElement | null>(null);
@@ -337,8 +388,8 @@ export function ActivityRail({
           <TooltipTrigger asChild>
             <button
               type="button"
-              aria-label={theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'}
-              onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+              aria-label={isEffectiveDark ? '切换到浅色主题' : '切换到深色主题'}
+              onClick={() => setTheme(isEffectiveDark ? 'light' : 'dark')}
               className="claw-press flex size-9 items-center justify-center rounded-lg text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]"
             >
               <span className="relative flex size-[18px] items-center justify-center">
@@ -346,7 +397,7 @@ export function ActivityRail({
                   aria-hidden="true"
                   className={cn(
                     'absolute size-[18px] transition-all duration-240 ease-[cubic-bezier(0.34,1.28,0.64,1)]',
-                    theme === 'dark'
+                    isEffectiveDark
                       ? 'scale-0 -rotate-90 opacity-0'
                       : 'scale-100 rotate-0 opacity-100',
                   )}
@@ -355,7 +406,7 @@ export function ActivityRail({
                   aria-hidden="true"
                   className={cn(
                     'absolute size-[18px] transition-all duration-240 ease-[cubic-bezier(0.34,1.28,0.64,1)]',
-                    theme === 'dark'
+                    isEffectiveDark
                       ? 'scale-100 rotate-0 opacity-100'
                       : 'scale-0 rotate-90 opacity-0',
                   )}
@@ -364,7 +415,7 @@ export function ActivityRail({
             </button>
           </TooltipTrigger>
           <TooltipContent side="right" sideOffset={16}>
-            {theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
+            {isEffectiveDark ? '切换到浅色模式' : '切换到深色模式'}
           </TooltipContent>
         </Tooltip>
 

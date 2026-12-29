@@ -31,7 +31,9 @@ import type { RightCanvasTab } from '@/types/workstation';
 
 const DEFAULT_WIDTH = 440;
 const MIN_WIDTH = 340;
+const MIN_COMPACT_WIDTH = 260;
 const MAX_WIDTH = 720;
+const MIN_CHAT_AREA_WIDTH = 420;
 const WIDTH_STORAGE_KEY = 'claw.workbench-canvas-width.v2';
 
 type CanvasPrimaryTab = 'artifacts' | 'files' | 'checkpoints' | 'terminal';
@@ -83,15 +85,37 @@ export function WorkbenchCanvas() {
   const conversationId = currentConversationId ?? chatConversationId;
   const artifactsByConversation = useArtifactsStore((s) => s.byConversation);
   const checkpointsByConversation = useCheckpointsStore((s) => s.byConversation);
+  const activeWorkspaceId = useWorkspacesStore((s) => s.activeWorkspaceId);
   const activeContext = useWorkspacesStore((s) => s.activeContext);
   const shellRuns = useApprovalsStore((s) => s.shellRuns);
+
+  const [selectedFileByWorkspace, setSelectedFileByWorkspace] = useState<
+    Record<string, { path: string; content: string } | null>
+  >({});
+
+  const persistedFileState = activeWorkspaceId
+    ? (selectedFileByWorkspace[activeWorkspaceId] ?? null)
+    : null;
+
+  const handleSelectedFileChange = useCallback(
+    (next: { path: string; content: string } | null) => {
+      if (!activeWorkspaceId) return;
+      setSelectedFileByWorkspace((prev) => ({
+        ...prev,
+        [activeWorkspaceId]: next,
+      }));
+    },
+    [activeWorkspaceId],
+  );
 
   const [width, setWidth] = useState<number>(readPersistedWidth);
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1200,
   );
+  const [containerWidth, setContainerWidth] = useState<number>(0);
   const [resizing, setResizing] = useState(false);
   const [rendered, setRendered] = useState(rightCanvasOpen);
+  const asideRef = useRef<HTMLElement | null>(null);
   const dragOriginRef = useRef<{ startX: number; startWidth: number } | null>(null);
   const tablistRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<Record<CanvasPrimaryTab, HTMLButtonElement | null>>({
@@ -114,18 +138,51 @@ export function WorkbenchCanvas() {
     if (typeof window === 'undefined') return;
     const handleResize = () => {
       setViewportWidth(window.innerWidth);
+      const parent = asideRef.current?.parentElement;
+      if (parent && parent.clientWidth > 0) {
+        setContainerWidth(parent.clientWidth);
+      }
     };
+    handleResize();
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
   }, []);
 
+  useEffect(() => {
+    if (!rendered || typeof ResizeObserver === 'undefined') return;
+    const parent = asideRef.current?.parentElement;
+    if (!parent) return;
+    const sync = () => {
+      if (parent.clientWidth > 0) {
+        setContainerWidth(parent.clientWidth);
+      }
+    };
+    sync();
+    const observer = new ResizeObserver(sync);
+    observer.observe(parent);
+    return () => observer.disconnect();
+  }, [rendered, rightCanvasOpen]);
+
   const isJsdom =
     typeof navigator !== 'undefined' &&
     navigator.userAgent.includes('jsdom');
-  const effectiveWidth =
-    !isJsdom && viewportWidth >= 320 && viewportWidth < 1040
-      ? Math.min(width, Math.max(320, Math.floor(viewportWidth * 0.44)))
-      : width;
+
+  // 动态限制右侧画布最大宽度，确保中间对话区在任意窗口宽度下始终保留 >= 420px
+  const dynamicMaxWidth = useMemo(() => {
+    if (isJsdom) return MAX_WIDTH;
+    const availableParentWidth =
+      containerWidth > 0
+        ? containerWidth
+        : viewportWidth >= 320
+          ? viewportWidth - 56
+          : 0;
+    if (availableParentWidth <= 0) return MAX_WIDTH;
+    const maxForChatGuard = availableParentWidth - MIN_CHAT_AREA_WIDTH;
+    return Math.min(MAX_WIDTH, Math.max(MIN_COMPACT_WIDTH, maxForChatGuard));
+  }, [containerWidth, isJsdom, viewportWidth]);
+
+  const effectiveMinWidth = Math.min(MIN_WIDTH, dynamicMaxWidth);
+  const effectiveWidth = Math.min(dynamicMaxWidth, Math.max(effectiveMinWidth, width));
 
   useEffect(() => {
     if (rightCanvasOpen || !rendered) return;
@@ -154,15 +211,21 @@ export function WorkbenchCanvas() {
     };
   }, [shellRuns]);
 
-  const commitWidth = useCallback((nextWidth: number) => {
-    const clamped = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, Math.round(nextWidth)));
-    setWidth(clamped);
-    try {
-      localStorage.setItem(WIDTH_STORAGE_KEY, String(clamped));
-    } catch {
-      // ignore storage errors
-    }
-  }, []);
+  const commitWidth = useCallback(
+    (nextWidth: number) => {
+      const clamped = Math.min(
+        dynamicMaxWidth,
+        Math.max(effectiveMinWidth, Math.round(nextWidth)),
+      );
+      setWidth(clamped);
+      try {
+        localStorage.setItem(WIDTH_STORAGE_KEY, String(clamped));
+      } catch {
+        // ignore storage errors
+      }
+    },
+    [dynamicMaxWidth, effectiveMinWidth],
+  );
 
   useEffect(() => {
     if (!resizing) return;
@@ -269,6 +332,7 @@ export function WorkbenchCanvas() {
 
   return (
     <aside
+      ref={asideRef}
       aria-label="右侧工作画布"
       aria-hidden={!rightCanvasOpen || undefined}
       data-testid="workbench-canvas"
@@ -288,8 +352,8 @@ export function WorkbenchCanvas() {
         role="separator"
         aria-orientation="vertical"
         aria-label="调整画布宽度"
-        aria-valuemin={MIN_WIDTH}
-        aria-valuemax={MAX_WIDTH}
+        aria-valuemin={effectiveMinWidth}
+        aria-valuemax={dynamicMaxWidth}
         aria-valuenow={effectiveWidth}
         tabIndex={0}
         onMouseDown={(ev) => {
@@ -400,7 +464,12 @@ export function WorkbenchCanvas() {
           className="claw-panel-enter flex min-h-0 flex-1 flex-col overflow-hidden"
         >
           {activeTab === 'artifacts' && <ArtifactPreview />}
-          {activeTab === 'files' && <WorkspaceFilesPanel />}
+          {activeTab === 'files' && (
+            <WorkspaceFilesPanel
+              persistedSelection={persistedFileState}
+              onSelectionChange={handleSelectedFileChange}
+            />
+          )}
           {activeTab === 'checkpoints' && (
             <CheckpointsPanel initialMode={rightCanvasTab === 'diff' ? 'git' : 'checkpoints'} />
           )}

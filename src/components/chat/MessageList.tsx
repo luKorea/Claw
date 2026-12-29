@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircleIcon,
   ArrowLeftRightIcon,
@@ -14,6 +14,7 @@ import {
   GitBranchIcon,
   GitForkIcon,
   ImageIcon,
+  RefreshCwIcon,
   Settings2Icon,
   ShieldCheckIcon,
   WrenchIcon,
@@ -48,6 +49,10 @@ import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Spinner } from '@/components/ui/spinner';
 
+const STICKY_BOTTOM_THRESHOLD_PX = 48;
+const STRIP_ATTACHMENT_TAG_RE =
+  /<attachment\s+name="([^"]+)"[^>]*>[\s\S]*?<\/attachment>\s*/g;
+
 export function MessageList() {
   const conversationId = useChatStore((s) => s.conversationId);
   const messages = useChatStore((s) => s.messages);
@@ -56,24 +61,61 @@ export function MessageList() {
   const error = useChatStore((s) => s.error);
   const pendingApprovals = useApprovalsStore((s) => s.pending);
 
-  const scrollRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const isStickyBottomRef = useRef(true);
   const [showJump, setShowJump] = useState(false);
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages, isStreaming, pendingApprovals.length, activeSubagents.length]);
-
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const onScroll = () => {
-      const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-      setShowJump(distance > 200);
-    };
-    el.addEventListener('scroll', onScroll);
-    return () => el.removeEventListener('scroll', onScroll);
+  const scrollToBottom = useCallback((smooth: boolean) => {
+    const viewport = viewportRef.current;
+    if (viewport && viewport.scrollHeight > 0) {
+      if (smooth && typeof viewport.scrollTo === 'function') {
+        viewport.scrollTo({ top: viewport.scrollHeight, behavior: 'smooth' });
+      } else {
+        viewport.scrollTop = viewport.scrollHeight;
+      }
+      return;
+    }
+    bottomRef.current?.scrollIntoView?.({
+      behavior: smooth ? 'smooth' : 'auto',
+      block: 'end',
+    });
   }, []);
+
+  // 切换会话时重新贴底并复位悬浮按钮
+  useEffect(() => {
+    isStickyBottomRef.current = true;
+    setShowJump(false);
+    scrollToBottom(false);
+  }, [conversationId, scrollToBottom]);
+
+  // 智能贴底：仅当用户位于底部阈值（<= 48px）内时自动跟随，流式期用瞬时 scrollTop 杜绝卡顿抖动
+  useEffect(() => {
+    if (!isStickyBottomRef.current) return;
+    scrollToBottom(false);
+  }, [
+    messages,
+    isStreaming,
+    pendingApprovals.length,
+    activeSubagents.length,
+    error,
+    scrollToBottom,
+  ]);
+
+  const handleViewportScroll = useCallback(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distance <= STICKY_BOTTOM_THRESHOLD_PX;
+    isStickyBottomRef.current = nearBottom;
+    setShowJump(!nearBottom);
+  }, []);
+
+  const handleJumpToBottom = useCallback(() => {
+    isStickyBottomRef.current = true;
+    setShowJump(false);
+    scrollToBottom(true);
+  }, [scrollToBottom]);
 
   const isEmptyWelcomeOnly =
     messages.length === 0 &&
@@ -84,13 +126,16 @@ export function MessageList() {
     <div className="@container relative min-h-0 min-w-0 flex-1 overflow-hidden bg-background">
       <ScrollArea
         className="chat-scroll-area h-full w-full [&_[data-radix-scroll-area-viewport]>div]:!block [&_[data-radix-scroll-area-viewport]>div]:!min-w-0 [&_[data-radix-scroll-area-viewport]>div]:!w-full"
-        ref={scrollRef}
+        viewportRef={viewportRef}
+        onViewportScroll={handleViewportScroll}
       >
         <div
           key={conversationId ?? 'empty'}
           className={cn(
             'claw-panel-enter mx-auto w-full min-w-0 max-w-3xl space-y-6 px-4 @[520px]:px-6',
-            isEmptyWelcomeOnly ? 'py-2 @[520px]:py-3' : 'py-5 pb-16 @[520px]:py-6 @[520px]:pb-20',
+            isEmptyWelcomeOnly
+              ? 'py-2 @[520px]:py-3'
+              : 'py-5 pb-16 @[520px]:py-6 @[520px]:pb-20',
           )}
         >
           {messages.length === 0 ? (
@@ -123,17 +168,30 @@ export function MessageList() {
       </ScrollArea>
 
       {showJump && (
-        <div className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2">
+        <div className="pointer-events-none absolute bottom-4 left-1/2 z-20 -translate-x-1/2">
           <Button
+            type="button"
             variant="outline"
-            size="icon-sm"
+            size={isStreaming ? 'sm' : 'icon-sm'}
             aria-label="滚动到底部"
-            className="claw-panel-enter claw-press pointer-events-auto rounded-full bg-background/95 shadow-md transition-all duration-180 ease-[cubic-bezier(0.16,1,0.3,1)] hover:-translate-y-0.5 hover:shadow-lg"
-            onClick={() =>
-              bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-            }
+            data-testid="jump-to-bottom"
+            className={cn(
+              'claw-panel-enter claw-press pointer-events-auto rounded-full bg-background/95 shadow-md backdrop-blur-xs transition-all duration-180 ease-[cubic-bezier(0.16,1,0.3,1)] hover:-translate-y-0.5 hover:shadow-lg',
+              isStreaming && 'h-8 gap-1.5 border-primary/35 px-3 text-xs font-medium text-accent-foreground',
+            )}
+            onClick={handleJumpToBottom}
           >
-            <ChevronDownIcon className="size-4" />
+            {isStreaming && (
+              <span
+                aria-hidden="true"
+                className="relative flex size-2 shrink-0"
+              >
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary opacity-70" />
+                <span className="relative inline-flex size-2 rounded-full bg-primary" />
+              </span>
+            )}
+            <ChevronDownIcon className="size-4 shrink-0" />
+            {isStreaming && <span>回到底部</span>}
           </Button>
         </div>
       )}
@@ -232,6 +290,8 @@ function pickAlternativeModel(
 }
 
 function ChatErrorBanner({ error }: { error: string }) {
+  const { send, regenerate, isStreaming } = useChat();
+  const messages = useChatStore((s) => s.messages);
   const { flat, selectedModelId, requestedModelId, selectModel } =
     useModelSelection();
 
@@ -244,6 +304,50 @@ function ChatErrorBanner({ error }: { error: string }) {
     );
     return pickAlternativeModel(flat, failedProvider, selectedModelId);
   }, [flat, requestedModelId, selectedModelId]);
+
+  const lastMessage = messages[messages.length - 1] ?? null;
+  const lastUserIndex = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i]?.role === 'user') return i;
+    }
+    return -1;
+  }, [messages]);
+  const lastUserMessage = lastUserIndex >= 0 ? messages[lastUserIndex] ?? null : null;
+  const canRetry = Boolean(lastUserMessage || lastMessage?.role === 'assistant');
+
+  const handleRetryLast = async () => {
+    if (isStreaming || !canRetry) return;
+    useChatStore.getState().setError(null);
+
+    if (lastMessage?.role === 'assistant') {
+      await regenerate(lastMessage.id);
+      return;
+    }
+
+    if (!lastUserMessage) return;
+    const rawText = lastUserMessage.content
+      .filter((b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text')
+      .map((b) => b.text)
+      .join('');
+    const hasNonImageAttachments = Boolean(
+      lastUserMessage.attachments?.some((att) => att.kind !== 'image'),
+    );
+    const cleanedText = hasNonImageAttachments
+      ? rawText.replace(STRIP_ATTACHMENT_TAG_RE, '').trimStart()
+      : rawText;
+    const parentId =
+      lastUserMessage.parentId !== undefined
+        ? lastUserMessage.parentId
+        : lastUserIndex > 0
+          ? (messages[lastUserIndex - 1]?.id ?? null)
+          : null;
+
+    await send({
+      text: cleanedText,
+      attachments: lastUserMessage.attachments,
+      parentId,
+    });
+  };
 
   return (
     <div
@@ -279,13 +383,31 @@ function ChatErrorBanner({ error }: { error: string }) {
       </p>
 
       <div className="flex flex-wrap items-center gap-2 pt-0.5">
+        {canRetry && (
+          <Button
+            type="button"
+            size="sm"
+            variant="default"
+            disabled={isStreaming}
+            data-testid="chat-error-retry"
+            className="h-7 gap-1.5 px-2.5 text-xs"
+            onClick={() => void handleRetryLast()}
+          >
+            <RefreshCwIcon className="size-3" />
+            <span>重试上一条消息</span>
+          </Button>
+        )}
         {alternativeModel && (
           <Button
             type="button"
             size="sm"
+            variant={canRetry ? 'secondary' : 'default'}
             data-testid="chat-error-switch-model"
             className="h-7 gap-1.5 px-2.5 text-xs"
-            onClick={() => selectModel(alternativeModel.id)}
+            onClick={() => {
+              selectModel(alternativeModel.id);
+              useChatStore.getState().setError(null);
+            }}
           >
             <ArrowLeftRightIcon className="size-3" />
             <span className="max-w-[240px] truncate">

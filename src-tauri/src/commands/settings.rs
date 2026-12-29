@@ -28,12 +28,25 @@ fn is_custom_provider(provider: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+fn is_web_search_provider(provider: &str) -> bool {
+    let Some(id) = provider.strip_prefix("web_search_") else {
+        return false;
+    };
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn validate_provider(provider: &str) -> AppResult<()> {
-    if ALL_PROVIDERS.contains(&provider) || is_custom_provider(provider) {
+    if ALL_PROVIDERS.contains(&provider)
+        || is_custom_provider(provider)
+        || is_web_search_provider(provider)
+    {
         Ok(())
     } else {
         Err(AppError::InvalidInput(format!(
-            "未知 provider: {provider}。可选: {} 或 custom:<id>",
+            "未知 provider: {provider}。可选: {}、custom:<id> 或 web_search_<engine>",
             ALL_PROVIDERS.join(", ")
         )))
     }
@@ -226,7 +239,10 @@ async fn delete_api_key_from_pool(pool: &SqlitePool, provider: &str) -> AppResul
     write_metadata_from_secret(pool, provider, None).await
 }
 
-async fn get_api_key_from_pool(pool: &SqlitePool, provider: &str) -> AppResult<Option<String>> {
+pub(crate) async fn get_api_key_from_pool(
+    pool: &SqlitePool,
+    provider: &str,
+) -> AppResult<Option<String>> {
     validate_provider(provider)?;
     let row = sqlx::query_as::<_, (String,)>("SELECT api_key FROM api_keys WHERE provider = ?1")
         .bind(provider)
@@ -354,11 +370,22 @@ mod tests {
     fn validate_provider_accepts_custom_provider_ids() {
         assert!(validate_provider("custom:local_1").is_ok());
         assert!(validate_provider("custom:anthropic-proxy").is_ok());
+        assert!(validate_provider("web_search_tavily").is_ok());
+        assert!(validate_provider("web_search_brave").is_ok());
+        assert!(validate_provider("web_search_searxng").is_ok());
+        assert!(validate_provider("web_search_duckduckgo").is_ok());
     }
 
     #[test]
     fn validate_provider_rejects_malformed_custom_provider_ids() {
-        for p in ["custom:", "custom:../x", "custom:abc/def", "custom:abc def"] {
+        for p in [
+            "custom:",
+            "custom:../x",
+            "custom:abc/def",
+            "custom:abc def",
+            "web_search_",
+            "web_search_../x",
+        ] {
             assert!(validate_provider(p).is_err(), "{p} 应被拒绝");
         }
     }

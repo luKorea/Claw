@@ -172,4 +172,25 @@ describe('ActivityRail', () => {
       'page',
     );
   });
+
+  it('theme 为 system 且当前系统生效深色时，主题按钮单击直接切到浅色而非点两次', () => {
+    document.documentElement.classList.add('dark');
+    useSettingsStore.setState({ theme: 'system' });
+
+    render(
+      <TooltipProvider>
+        <ActivityRail
+          sidebarCollapsed={false}
+          onToggleSidebar={() => {}}
+          onOpenSettings={() => {}}
+        />
+      </TooltipProvider>,
+    );
+
+    const toggleBtn = screen.getByRole('button', { name: '切换到浅色主题' });
+    fireEvent.click(toggleBtn);
+    expect(useSettingsStore.getState().theme).toBe('light');
+
+    document.documentElement.classList.remove('dark');
+  });
 });

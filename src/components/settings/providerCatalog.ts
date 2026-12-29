@@ -223,7 +223,7 @@ export const QUICK_PROVIDER_PRESETS: readonly QuickProviderPreset[] = [
     protocol: 'openai-compatible',
     baseUrl: '',
     defaultModels: [],
-    supportsThinking: false,
+    supportsThinking: true,
     supportsTools: true,
   },
 ];
@@ -335,14 +335,16 @@ export function buildEndpointPreview(
   return `${base}/chat/completions`;
 }
 
-export type ModelModality = 'chat' | 'image' | 'video' | 'embedding' | 'audio';
+export type ModelModality = 'chat' | 'image' | 'video' | 'embedding' | 'audio' | 'other';
+
+const WAN_IMAGE_RE = /(^|[-_/.:])(wanx|wan[\w.-]*-(?:image|img|t2i|i2i))/i;
 
 const VIDEO_MODALITY_RE =
-  /(^|[-_/.:])(sora|veo|kling|hailuo|runway(?:ml)?|luma|pika|seedance|vidu(?:q\d)?|cogvideo\w*|minimax-video|video|t2v|i2v|img2vid|image-to-video|text-to-video)([-_/.0-9:]|$)/i;
-const WAN_VIDEO_RE = /(^|[-_/.:])wan[\w.-]*.*(video|t2v|i2v)/i;
+  /(^|[-_/.:])(sora|veo|kling|hailuo|runway(?:ml)?|luma|pika|seedance|vidu[\w.-]*|cogvideo\w*|minimax-video|minimax-h\d+|happywan|happyhorse[\w.-]*|video|t2v|i2v|img2vid|image-to-video|text-to-video)([-_/.0-9:]|$)/i;
+const WAN_VIDEO_RE = /(^|[-_/.:])wan(?:\d|[\w.-]*(?:video|t2v|i2v))/i;
 
 const IMAGE_MODALITY_RE =
-  /(^|[-_/.:])(image|img|dall-e|dalle|flux|midjourney|ideogram|recraft(?:v\d+)?|seedream|kolors|sdxl|sd3|stable-diffusion|imagen|t2i|i2i|image-to-image|text-to-image)([-_/.0-9:]|$)/i;
+  /(^|[-_/.:])(image|img|gpt-image|dall-e|dalle|flux|midjourney|mj|ideogram|recraft(?:v\d+)?|seedream|kolors|sdxl|sd3|stable-diffusion|imagen|wanx|t2i|i2i|image-to-image|text-to-image)([-_/.0-9:]|$)/i;
 
 const EMBEDDING_MODALITY_RE =
   /(^|[-_/.:])(embeddings?|embed|bge|rerank(?:er)?)([-_/.0-9:]|$)/i;
@@ -351,13 +353,20 @@ const E5_MODALITY_RE = /(^|[-_/.:])e5-/i;
 const AUDIO_MODALITY_RE =
   /(^|[-_/.:])(tts|whisper|speech|audio|music|suno|udio|transcribe|transcription)([-_/.0-9:]|$)/i;
 
+const OTHER_NON_CHAT_RE =
+  /(^|[-_/.:])(moderation|realtime|ocr)([-_/.0-9:]|$)/i;
+
 /**
- * 根据模型 ID 推断模型模态（对话 / 生图 / 生视频 / 向量 / 语音）。
- * 优先识别视频与图像生成、向量检索与语音模型，避免将其混入聊天选择器或标注无效的对话工具能力。
+ * 根据模型 ID 推断模型模态（对话 / 生图 / 生视频 / 向量 / 语音 / 其他非对话）。
+ * 优先识别视频与图像生成、向量检索、语音与审核/实时/OCR 模型，避免将其混入聊天选择器或标注无效的对话工具能力。
  */
 export function inferModelModality(modelId: string): ModelModality {
   const lower = modelId.trim().toLowerCase();
   if (!lower) return 'chat';
+  // 先拦截 wan2.7-image / wanx-* 等明确生图模型，避免被 wan* 视频规则误捕
+  if (WAN_IMAGE_RE.test(lower)) {
+    return 'image';
+  }
   if (
     VIDEO_MODALITY_RE.test(lower) ||
     WAN_VIDEO_RE.test(lower) ||
@@ -385,6 +394,9 @@ export function inferModelModality(modelId: string): ModelModality {
   if (AUDIO_MODALITY_RE.test(lower)) {
     return 'audio';
   }
+  if (OTHER_NON_CHAT_RE.test(lower)) {
+    return 'other';
+  }
   return 'chat';
 }
 
@@ -404,7 +416,13 @@ const STATIC_MODEL_BY_ID = new Map<string, ModelInfo>(
   ALL_MODELS.map((model) => [model.id, model]),
 );
 
-function inferFamilyFromId(modelId: string): string {
+const THINKING_MODEL_RE =
+  /(?:reasoner|\br1\b|deepseek-v4|deepseek-flash|qwq|qwen3|qwen4|thinking|(?:^|\/)o[134](?:[-_.]|$)|opus-4|sonnet-4|claude-4|claude-3[.-]7|gpt-5|kimi-k2|kimi-k3|glm-5|glm-4\.5|glm-z1|doubao-seed|minimax-m2\.5|minimax-m2\.7|minimax-m3|minimax-m4|\bm2\.5\b|\bm2\.7\b|\bm3\b|\bm4\b|gemini-2\.5|gemini-3)/i;
+
+const VISION_MODEL_RE =
+  /(?:gpt-4o|gpt-4\.1|gpt-5|claude-3|claude-4|claude-opus|claude-sonnet|claude-haiku|vision|-vl|gemini|doubao-seed|kimi-k2\.5|kimi-k3|glm-4v|glm-4\.5v|glm-5|minimax-m2\.7|minimax-m3|minimax-m4|\bm2\.7\b|\bm3\b|\bm4\b)/i;
+
+export function inferFamilyFromId(modelId: string): string {
   const lower = modelId.toLowerCase();
   if (lower.includes('claude')) {
     if (lower.includes('opus')) return 'Claude Opus';
@@ -412,16 +430,30 @@ function inferFamilyFromId(modelId: string): string {
     if (lower.includes('haiku')) return 'Claude Haiku';
     return 'Claude';
   }
+  if (lower.includes('gpt-image')) return 'GPT Image';
   if (lower.includes('gpt-5')) return 'GPT-5';
+  if (lower.includes('gpt-4.1')) return 'GPT-4.1';
   if (lower.includes('gpt-4o')) return 'GPT-4o';
   if (lower.includes('gpt-4')) return 'GPT-4';
   if (/^o\d|\/o\d/.test(lower)) return 'OpenAI o-Series';
   if (lower.includes('deepseek')) return 'DeepSeek';
   if (lower.includes('minimax')) return 'MiniMax';
   if (lower.includes('qwen') || lower.includes('qwq')) return 'Qwen';
+  if (lower.includes('kimi') || lower.includes('moonshot')) return 'Kimi';
+  if (lower.includes('glm') || lower.includes('chatglm')) return 'GLM 智谱';
+  if (lower.includes('doubao') || lower.includes('seedream') || lower.includes('seedance')) {
+    return '豆包 Doubao';
+  }
+  if (lower.includes('mimo')) return 'MiMo';
+  if (lower.includes('happywan') || /(^|[-_/.:])wan(?:x|\d)/i.test(lower)) return 'Wan 万相';
+  if (lower.includes('happyhorse')) return 'HappyHorse';
+  if (/(^|[-_/.:])vidu/i.test(lower)) return 'Vidu';
+  if (lower.includes('kling')) return 'Kling 可灵';
+  if (lower.includes('sora')) return 'Sora';
+  if (lower.includes('veo')) return 'Veo';
+  if (lower.includes('flux')) return 'Flux';
   if (lower.includes('llama')) return 'Llama';
   if (lower.includes('gemini')) return 'Gemini';
-  if (lower.includes('doubao')) return '豆包 Doubao';
   if (lower.includes('mistral') || lower.includes('mixtral')) return 'Mistral';
   const slashIdx = modelId.indexOf('/');
   if (slashIdx > 0) return modelId.slice(0, slashIdx);
@@ -468,14 +500,8 @@ export function inferModelEntry(
 
   const lower = modelId.toLowerCase();
   const inferredThinking =
-    defaults?.supportsThinking ||
-    /reasoner|r1\b|qwq|thinking|^o[134]|\/o[134]|opus-4|sonnet-4|gpt-5|m2\.7|m3/.test(
-      lower,
-    );
-  const inferredVision =
-    /gpt-4o|gpt-5|claude-3|claude-4|claude-opus|claude-sonnet|claude-haiku|vision|-vl|gemini|m2\.7|m3/.test(
-      lower,
-    );
+    Boolean(defaults?.supportsThinking) || THINKING_MODEL_RE.test(lower);
+  const inferredVision = VISION_MODEL_RE.test(lower);
 
   return {
     id: modelId,

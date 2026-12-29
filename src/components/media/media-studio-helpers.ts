@@ -1,4 +1,33 @@
-import type { MediaGeneration } from '@/types/media';
+import { inferModelModality } from '@/components/settings/providerCatalog';
+import type { CustomProvider } from '@/stores/customProviders';
+import type { MediaGeneration, MediaKind } from '@/types/media';
+import { makeCustomModelId } from '@/types/providers';
+
+/** 视频自动轮询最长持续时间（10 分钟后自动暂停并给出友好超时提示） */
+export const VIDEO_POLL_TIMEOUT_MS = 10 * 60 * 1000;
+
+/**
+ * 计算自定义服务商在媒体工坊中的可见模型列表：
+ * 1. 合并 `provider.modelIds` 与设置中心新增的 `providerCustomModels[provider.id]`；
+ * 2. 过滤掉 `providerHiddenModels[provider.id]` 中已隐藏的模型（同时兼容裸 ID 与 custom-model 复合 ID）；
+ * 3. 若指定了 `kind`（`image` / `video`），仅返回推断模态匹配的模型。
+ */
+export function getVisibleCustomProviderModels(
+  provider: CustomProvider,
+  providerCustomModels: Readonly<Record<string, readonly string[]>>,
+  providerHiddenModels: Readonly<Record<string, readonly string[]>>,
+  kind?: MediaKind,
+): string[] {
+  const extra = providerCustomModels[provider.id] ?? [];
+  const merged = Array.from(new Set([...provider.modelIds, ...extra]));
+  const hidden = new Set(providerHiddenModels[provider.id] ?? []);
+  const visible = merged.filter(
+    (rawId) =>
+      !hidden.has(rawId) && !hidden.has(makeCustomModelId(provider.id, rawId)),
+  );
+  if (!kind) return visible;
+  return visible.filter((id) => inferModelModality(id) === kind);
+}
 
 export type MediaStatusFilter = 'all' | 'succeeded' | 'active';
 

@@ -178,7 +178,7 @@ describe('hooks/useModels', () => {
     expect(merged.openai.filter((id: string) => id === 'gpt-5').length).toBe(1);
     expect(merged.anthropic).toEqual(
       expect.arrayContaining([
-        'claude-opus-4-8',
+        'claude-opus-4-6',
         'claude-sonnet-4-6',
         'claude-haiku-4-5-20251001',
       ]),

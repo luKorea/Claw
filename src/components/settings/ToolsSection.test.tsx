@@ -1,12 +1,14 @@
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { ToolsSection } from '@/components/settings/ToolsSection';
+import { useSettingsStore } from '@/stores/settings';
 import { DEFAULT_DISABLED_TOOLS, useToolsStore } from '@/stores/tools';
 
 describe('ToolsSection', () => {
   beforeEach(() => {
     useToolsStore.setState({ disabled: [...DEFAULT_DISABLED_TOOLS] });
+    useSettingsStore.setState({ webFetchEnabled: true });
   });
 
   it('write_file 显示危险标签并使用 destructive 文案颜色', () => {
@@ -55,5 +57,20 @@ describe('ToolsSection', () => {
 
     const grepCard = screen.getByText('grep_search').closest('[data-slot="card"]');
     expect(within(grepCard as HTMLElement).getByText('只读')).toBeInTheDocument();
+  });
+
+  it('切换 web_fetch 工具开关时同步联动 settings.webFetchEnabled', () => {
+    render(<ToolsSection />);
+
+    const webFetchSwitch = screen.getByLabelText('启用工具 web_fetch');
+    expect(webFetchSwitch).toHaveAttribute('aria-checked', 'true');
+
+    fireEvent.click(webFetchSwitch);
+    expect(useToolsStore.getState().disabled).toContain('web_fetch');
+    expect(useSettingsStore.getState().webFetchEnabled).toBe(false);
+
+    fireEvent.click(webFetchSwitch);
+    expect(useToolsStore.getState().disabled).not.toContain('web_fetch');
+    expect(useSettingsStore.getState().webFetchEnabled).toBe(true);
   });
 });

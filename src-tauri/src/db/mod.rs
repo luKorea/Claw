@@ -10,6 +10,7 @@ use crate::error::AppResult;
 
 const INIT_SQL: &str = include_str!("migrations/0001_init.sql");
 const WORKSTATION_SQL: &str = include_str!("migrations/0002_agent_workstation.sql");
+const COMMERCIAL_HARDENING_SQL: &str = include_str!("migrations/0004_commercial_hardening.sql");
 
 async fn table_columns(pool: &SqlitePool, table: &str) -> AppResult<Vec<String>> {
     let pragma = format!("PRAGMA table_info({table})");
@@ -101,6 +102,24 @@ async fn ensure_message_columns(pool: &SqlitePool) -> AppResult<()> {
 
     if !columns.iter().any(|c| c == "attachments") {
         sqlx::query("ALTER TABLE messages ADD COLUMN attachments TEXT")
+            .execute(pool)
+            .await?;
+    }
+
+    Ok(())
+}
+
+async fn ensure_commercial_hardening_columns(pool: &SqlitePool) -> AppResult<()> {
+    let mem_cols = table_columns(pool, "memories").await?;
+    if !mem_cols.iter().any(|c| c == "pinned") {
+        sqlx::query("ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+            .execute(pool)
+            .await?;
+    }
+
+    let media_cols = table_columns(pool, "media_generations").await?;
+    if !media_cols.iter().any(|c| c == "base_url_override") {
+        sqlx::query("ALTER TABLE media_generations ADD COLUMN base_url_override TEXT")
             .execute(pool)
             .await?;
     }
@@ -280,7 +299,7 @@ async fn backfill_messages_fts_if_empty(pool: &SqlitePool) -> AppResult<()> {
     Ok(())
 }
 
-/// 执行 0001 + 0002 全量幂等迁移（同时供生产 `init_pool` 和单元测试调用）。
+/// 执行 0001 + 0002 + 0004 全量幂等迁移（同时供生产 `init_pool` 和单元测试调用）。
 pub async fn apply_migrations(pool: &SqlitePool) -> AppResult<()> {
     sqlx::raw_sql(INIT_SQL).execute(pool).await?;
     ensure_custom_provider_stream_mode(pool).await?;
@@ -289,6 +308,8 @@ pub async fn apply_migrations(pool: &SqlitePool) -> AppResult<()> {
     sqlx::raw_sql(WORKSTATION_SQL).execute(pool).await?;
     ensure_conversation_columns(pool).await?;
     ensure_message_columns(pool).await?;
+    ensure_commercial_hardening_columns(pool).await?;
+    sqlx::raw_sql(COMMERCIAL_HARDENING_SQL).execute(pool).await?;
     seed_builtin_agent_profiles(pool).await?;
     backfill_messages_fts_if_empty(pool).await?;
     Ok(())
@@ -432,6 +453,12 @@ mod tests {
         let msg_cols = table_columns(&pool, "messages").await.unwrap();
         assert!(msg_cols.iter().any(|c| c == "attachments"));
 
+        let mem_cols = table_columns(&pool, "memories").await.unwrap();
+        assert!(mem_cols.iter().any(|c| c == "pinned"));
+
+        let media_cols = table_columns(&pool, "media_generations").await.unwrap();
+        assert!(media_cols.iter().any(|c| c == "base_url_override"));
+
         let profile_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_profiles")
             .fetch_one(&pool)
             .await
@@ -469,5 +496,20 @@ mod tests {
             .unwrap();
             assert_eq!(exists, 1, "missing table {table}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tighten_db_file_permissions_sets_0600_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("claw.db");
+        std::fs::write(&db_file, b"sqlite").unwrap();
+        std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        pool::tighten_db_file_permissions(&db_file);
+
+        let mode = std::fs::metadata(&db_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

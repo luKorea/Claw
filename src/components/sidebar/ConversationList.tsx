@@ -12,6 +12,7 @@ import {
   XIcon,
 } from 'lucide-react';
 
+import { cancelActiveChatStream } from '@/hooks/useChat';
 import { useConversations } from '@/hooks/useConversations';
 import { useChatStore } from '@/stores/chat';
 import type { Conversation } from '@/types/conversation';
@@ -511,6 +512,7 @@ export function ConversationList() {
         description="正在生成回复中，切换会话会中断当前回复。继续?"
         confirmText="继续"
         onConfirm={async () => {
+          cancelActiveChatStream();
           if (pendingSelect) await conv.selectConversation(pendingSelect);
           setPendingSelect(null);
         }}

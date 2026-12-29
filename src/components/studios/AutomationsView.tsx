@@ -12,12 +12,13 @@ import {
   PlusIcon,
   RefreshCwIcon,
   Trash2Icon,
+  XIcon,
 } from 'lucide-react';
 
 import { useAvailableModels } from '@/hooks/useAvailableModels';
+import { executeAutomationTask } from '@/lib/automation-runner';
 import { conversationApi, messageApi } from '@/lib/db';
-import { cn, now, uuid } from '@/lib/utils';
-import { sendDesktopNotification } from '@/lib/workstation';
+import { cn } from '@/lib/utils';
 import { useAgentsStore } from '@/stores/agents';
 import { useAutomationsStore } from '@/stores/automations';
 import { useChatStore } from '@/stores/chat';
@@ -131,11 +132,40 @@ function safeParseJson<T>(raw: string | null | undefined): T | undefined {
 }
 
 function restoreMessage(m: Message): ChatMessage {
+  const parsed = safeParseJson<unknown>(m.content);
+  let blocks: ContentBlock[] = Array.isArray(parsed)
+    ? (parsed as ContentBlock[])
+    : typeof m.content === 'string' && m.content.trim().length > 0
+      ? [{ type: 'text', text: m.content }]
+      : [];
+
+  if (m.thinking && !blocks.some((b) => b.type === 'thinking')) {
+    blocks = [{ type: 'thinking', thinking: m.thinking }, ...blocks];
+  }
+
+  const parsedToolCalls = safeParseJson<ContentBlock[]>(m.tool_calls);
+  if (
+    Array.isArray(parsedToolCalls) &&
+    parsedToolCalls.length > 0 &&
+    !blocks.some((b) => b.type === 'tool_use')
+  ) {
+    blocks = [...blocks, ...parsedToolCalls];
+  }
+
+  const parsedToolResults = safeParseJson<ContentBlock[]>(m.tool_results);
+  if (
+    Array.isArray(parsedToolResults) &&
+    parsedToolResults.length > 0 &&
+    !blocks.some((b) => b.type === 'tool_result')
+  ) {
+    blocks = [...blocks, ...parsedToolResults];
+  }
+
   return {
     id: m.id,
     parentId: m.parent_id,
     role: m.role as ChatMessage['role'],
-    content: safeParseJson<ContentBlock[]>(m.content) ?? [],
+    content: blocks,
     model: m.model ?? undefined,
     attachments: safeParseJson<Attachment[]>(m.attachments),
     usage: safeParseJson<Usage>(m.usage),
@@ -500,13 +530,14 @@ export function AutomationsView() {
   const toggleTask = useAutomationsStore((s) => s.toggleTask);
   const deleteTask = useAutomationsStore((s) => s.deleteTask);
   const loadRuns = useAutomationsStore((s) => s.loadRuns);
-  const recordRun = useAutomationsStore((s) => s.recordRun);
   const markRunning = useAutomationsStore((s) => s.markRunning);
 
   const workspaces = useWorkspacesStore((s) => s.workspaces);
+  const setActiveWorkspace = useWorkspacesStore((s) => s.setActiveWorkspace);
   const agents = useAgentsStore((s) => s.profiles);
   const agentsHydrated = useAgentsStore((s) => s.hydrated);
   const hydrateAgents = useAgentsStore((s) => s.hydrate);
+  const setActiveProfile = useAgentsStore((s) => s.setActiveProfile);
   const setActiveNavView = useWorkstationStore((s) => s.setActiveNavView);
 
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
@@ -515,6 +546,11 @@ export function AutomationsView() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [deletingTask, setDeletingTask] = useState<AutomationTask | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [lastRunBanner, setLastRunBanner] = useState<{
+    taskName: string;
+    summary: string;
+    conversationId: string | null;
+  } | null>(null);
 
   useEffect(() => {
     if (!hydrated) void hydrate();
@@ -561,49 +597,55 @@ export function AutomationsView() {
     setEditorOpen(true);
   };
 
+  const openConversationById = async (conversationId: string) => {
+    setActionError(null);
+    try {
+      const conv = await conversationApi.get(conversationId).catch(() => null);
+      if (!conv) {
+        setActionError('未找到该运行关联的会话记录（可能已被删除）');
+        return;
+      }
+      useConversationsStore.getState().upsert(conv);
+      useConversationsStore.getState().setCurrent(conv.id);
+      if (conv.workspace_id && workspaceById.has(conv.workspace_id)) {
+        setActiveWorkspace(conv.workspace_id);
+      }
+      if (conv.agent_profile_id && agentById.has(conv.agent_profile_id)) {
+        setActiveProfile(conv.agent_profile_id);
+      }
+      const msgs = await messageApi.list(conv.id).catch(() => []);
+      useChatStore.getState().setConversation(conv.id, msgs.map(restoreMessage));
+      setActiveNavView('chat');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleRunNow = async (task: AutomationTask) => {
     if (runningIds.includes(task.id)) return;
     setActionError(null);
+    setLastRunBanner(null);
     markRunning(task.id, true);
-    const runId = `arun_${uuid().slice(0, 8)}`;
-    const startedAt = now();
 
     try {
-      await recordRun({
-        id: runId,
-        automationId: task.id,
-        status: 'running',
-        startedAt,
-      });
-
-      const wsName = task.workspaceId ? workspaceById.get(task.workspaceId)?.name : null;
-      const agentName = task.agentProfileId ? agentById.get(task.agentProfileId)?.name : null;
-      const contextLabel = [wsName ? `工作区 ${wsName}` : null, agentName ? `Agent ${agentName}` : null]
-        .filter(Boolean)
-        .join(' · ');
-
-      const summary = `手动触发完成${contextLabel ? `（${contextLabel}）` : ''}：${task.prompt.slice(0, 120)}`;
-      await recordRun({
-        id: runId,
-        automationId: task.id,
-        status: 'success',
-        startedAt,
-        finishedAt: now(),
-        summary,
-      });
-
-      await sendDesktopNotification(`自动化完成：${task.name}`, summary).catch(() => {});
+      const result = await executeAutomationTask(task);
+      await Promise.all([
+        loadRuns(selectedTask?.id ?? null, 50).catch(() => []),
+        hydrate({ force: true }).catch(() => undefined),
+      ]);
+      if (!result.ok) {
+        setActionError(result.summary || `自动化任务「${task.name}」执行失败`);
+      } else {
+        setLastRunBanner({
+          taskName: task.name,
+          summary: result.summary,
+          conversationId: result.conversationId,
+        });
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setActionError(msg);
-      await recordRun({
-        id: runId,
-        automationId: task.id,
-        status: 'failed',
-        startedAt,
-        finishedAt: now(),
-        errorMessage: msg,
-      }).catch(() => {});
+      await loadRuns(selectedTask?.id ?? null, 50).catch(() => []);
     } finally {
       markRunning(task.id, false);
     }
@@ -611,18 +653,7 @@ export function AutomationsView() {
 
   const handleOpenRunConversation = async (run: AutomationRun) => {
     if (!run.conversationId) return;
-    try {
-      const conv = await conversationApi.get(run.conversationId).catch(() => null);
-      if (conv) {
-        useConversationsStore.getState().upsert(conv);
-      }
-      useConversationsStore.getState().setCurrent(run.conversationId);
-      const msgs = await messageApi.list(run.conversationId).catch(() => []);
-      useChatStore.getState().setConversation(run.conversationId, msgs.map(restoreMessage));
-      setActiveNavView('chat');
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    }
+    await openConversationById(run.conversationId);
   };
 
   return (
@@ -660,8 +691,46 @@ export function AutomationsView() {
       </header>
 
       {(actionError || storeError) && (
-        <div className="claw-panel-enter mx-5 mt-3 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+        <div
+          role="alert"
+          className="claw-panel-enter mx-5 mt-3 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
           {actionError ?? storeError}
+        </div>
+      )}
+
+      {lastRunBanner && (
+        <div
+          role="status"
+          className="claw-panel-enter mx-5 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-200"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <CheckCircle2Icon className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+            <span className="shrink-0 font-medium">「{lastRunBanner.taskName}」执行完成：</span>
+            <span className="min-w-0 truncate">{lastRunBanner.summary}</span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {lastRunBanner.conversationId && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="claw-press h-6 px-2 text-[11px] text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+                onClick={() => void openConversationById(lastRunBanner.conversationId!)}
+              >
+                打开关联会话
+                <ArrowUpRightIcon className="size-3" />
+              </Button>
+            )}
+            <button
+              type="button"
+              aria-label="关闭执行结果提示"
+              onClick={() => setLastRunBanner(null)}
+              className="rounded p-0.5 text-emerald-700/70 hover:bg-emerald-500/15 hover:text-emerald-800 dark:text-emerald-300"
+            >
+              <XIcon className="size-3.5" />
+            </button>
+          </div>
         </div>
       )}
 

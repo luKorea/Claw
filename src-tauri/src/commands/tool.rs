@@ -15,6 +15,7 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::db;
 use crate::error::{AppError, AppResult};
+use crate::util::{is_safe_workspace_root, is_sensitive_system_path};
 
 const MAX_ATTACHMENT_EXTRACT_CHARS: usize = 120_000;
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -89,6 +90,12 @@ fn current_username() -> Option<String> {
 }
 
 fn ensure_allowed(canonical: PathBuf, allowed_roots: &[PathBuf]) -> AppResult<PathBuf> {
+    if is_sensitive_system_path(&canonical) {
+        return Err(AppError::InvalidInput(format!(
+            "拒绝访问受保护的系统或敏感路径: {}",
+            canonical.display()
+        )));
+    }
     for root in allowed_roots {
         let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
         if canonical.starts_with(&canonical_root) {
@@ -171,7 +178,7 @@ fn allowed_roots_with_workspace(workspace_root: Option<&str>) -> Vec<PathBuf> {
             dirs::home_dir().as_deref(),
             current_username().as_deref(),
         );
-        if expanded.is_dir() {
+        if is_safe_workspace_root(&expanded) {
             roots.push(expanded);
         }
     }
@@ -182,11 +189,7 @@ fn safe_resolve(path: &str) -> AppResult<PathBuf> {
     safe_resolve_with(path, &allowed_roots())
 }
 
-fn safe_resolve_for_write(path: &str) -> AppResult<PathBuf> {
-    safe_resolve_for_write_with(path, &allowed_roots())
-}
-
-/// 解析读取/遍历用根目录（支持工作区路径与默认白名单）
+/// 解析读取/遍历用根目录（支持工作区路径与默认白名单，但严格拦截系统敏感目录）
 fn resolve_existing_dir(root_path: &str) -> AppResult<PathBuf> {
     let expanded = expand_path_alias_with(
         root_path,
@@ -199,6 +202,12 @@ fn resolve_existing_dir(root_path: &str) -> AppResult<PathBuf> {
     if !canonical.is_dir() {
         return Err(AppError::InvalidInput(format!(
             "目标不是目录: {}",
+            canonical.display()
+        )));
+    }
+    if is_sensitive_system_path(&canonical) {
+        return Err(AppError::InvalidInput(format!(
+            "拒绝访问受保护的系统或敏感目录: {}",
             canonical.display()
         )));
     }
@@ -295,19 +304,130 @@ pub async fn list_dir(path: String) -> AppResult<ListDirResult> {
 pub struct WriteFileResult {
     pub path: String,
     pub bytes_written: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
 }
 
-#[tauri::command]
-pub async fn write_text_file(path: String, content: String) -> AppResult<WriteFileResult> {
-    let p = safe_resolve_for_write(&path)?;
-    if let Some(parent) = p.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+pub struct WriteTextFileRequest {
+    pub path: String,
+    pub content: String,
+    pub workspace_root: Option<String>,
+    pub conversation_id: Option<String>,
+    pub message_id: Option<String>,
+    pub tool_use_id: Option<String>,
+}
+
+pub async fn write_text_file_in_pool(
+    pool: Option<&SqlitePool>,
+    req: WriteTextFileRequest,
+    roots: &[PathBuf],
+) -> AppResult<WriteFileResult> {
+    let WriteTextFileRequest {
+        path,
+        content,
+        workspace_root,
+        conversation_id,
+        message_id,
+        tool_use_id,
+    } = req;
+    let candidate_path = {
+        let p = Path::new(path.trim());
+        if !p.is_absolute() {
+            if let Some(ws) = workspace_root
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                PathBuf::from(ws).join(p).to_string_lossy().to_string()
+            } else {
+                path.clone()
+            }
+        } else {
+            path.clone()
+        }
+    };
+
+    let p = safe_resolve_for_write_with(&candidate_path, roots)?;
+    let existed_before = p.exists();
+    let mut checkpoint_id: Option<String> = None;
+    let mut diff_out: Option<String> = None;
+
+    // 覆盖已有文件时同步创建可回滚 FileCheckpoint
+    if existed_before {
+        if let Some(db_pool) = pool {
+            let before = tokio::fs::read(&p)
+                .await
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default();
+            let filename = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file");
+            let diff = TextDiff::from_lines(&before, &content)
+                .unified_diff()
+                .context_radius(3)
+                .header(&format!("a/{filename}"), &format!("b/{filename}"))
+                .to_string();
+            let cid = format!("chk_{}", uuid::Uuid::new_v4().simple());
+            let now = chrono::Utc::now().timestamp_millis();
+            let file_path_str = p.to_string_lossy().to_string();
+            sqlx::query(
+                "INSERT INTO file_checkpoints
+                 (id, conversation_id, message_id, tool_use_id, file_path, before_content, after_content,
+                  diff_text, existed_before, reverted, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 0, ?9)",
+            )
+            .bind(&cid)
+            .bind(&conversation_id)
+            .bind(&message_id)
+            .bind(&tool_use_id)
+            .bind(&file_path_str)
+            .bind(Some(before))
+            .bind(&content)
+            .bind(&diff)
+            .bind(now)
+            .execute(db_pool)
+            .await?;
+            checkpoint_id = Some(cid);
+            diff_out = Some(diff);
+        }
     }
-    tokio::fs::write(&p, &content).await?;
+
+    atomic_write_file(&p, &content).await?;
     Ok(WriteFileResult {
         path: p.to_string_lossy().to_string(),
         bytes_written: content.len() as u64,
+        checkpoint_id,
+        diff: diff_out,
     })
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn write_text_file(
+    path: String,
+    content: String,
+    workspace_root: Option<String>,
+    conversation_id: Option<String>,
+    message_id: Option<String>,
+    tool_use_id: Option<String>,
+) -> AppResult<WriteFileResult> {
+    let pool = db::pool().ok();
+    let roots = allowed_roots_with_workspace(workspace_root.as_deref());
+    write_text_file_in_pool(
+        pool.as_ref(),
+        WriteTextFileRequest {
+            path,
+            content,
+            workspace_root,
+            conversation_id,
+            message_id,
+            tool_use_id,
+        },
+        &roots,
+    )
+    .await
 }
 
 /// 用系统对话框让用户选择目录，写入前端 store（简化：仅返回路径）
@@ -1032,7 +1152,7 @@ pub struct GitStatusEntry {
 #[serde(rename_all = "camelCase")]
 pub struct GitStatusResult {
     pub is_repo: bool,
-    pub branch: String,
+    pub branch: Option<String>,
     pub dirty_count: usize,
     pub entries: Vec<GitStatusEntry>,
 }
@@ -1047,7 +1167,7 @@ pub(crate) async fn get_git_status_for_path(root: &Path) -> GitStatusResult {
     let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(5), output_fut).await else {
         return GitStatusResult {
             is_repo: false,
-            branch: String::new(),
+            branch: None,
             dirty_count: 0,
             entries: Vec::new(),
         };
@@ -1056,29 +1176,31 @@ pub(crate) async fn get_git_status_for_path(root: &Path) -> GitStatusResult {
     if !output.status.success() {
         return GitStatusResult {
             is_repo: false,
-            branch: String::new(),
+            branch: None,
             dirty_count: 0,
             entries: Vec::new(),
         };
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut branch = String::new();
+    let mut branch: Option<String> = None;
     let mut entries = Vec::new();
 
     for line in stdout.lines() {
         if let Some(rest) = line.strip_prefix("## ") {
-            if let Some(after) = rest.strip_prefix("No commits yet on ") {
-                branch = after.trim().to_string();
+            let parsed = if let Some(after) = rest.strip_prefix("No commits yet on ") {
+                after.trim().to_string()
             } else {
-                branch = rest
-                    .split("...")
+                rest.split("...")
                     .next()
                     .unwrap_or(rest)
                     .split_whitespace()
                     .next()
                     .unwrap_or("")
-                    .to_string();
+                    .to_string()
+            };
+            if !parsed.is_empty() {
+                branch = Some(parsed);
             }
             continue;
         }
@@ -1535,6 +1657,12 @@ pub async fn extract_attachment_text(path: String) -> AppResult<ExtractedAttachm
         let canonical = expanded
             .canonicalize()
             .map_err(|e| AppError::InvalidInput(format!("附件路径无效: {e}")))?;
+        if is_sensitive_system_path(&canonical) {
+            return Err(AppError::InvalidInput(format!(
+                "拒绝读取受保护的系统或敏感路径: {}",
+                canonical.display()
+            )));
+        }
         extract_text_from_path(&canonical)
     })
     .await
@@ -1940,5 +2068,53 @@ mod tests {
         let xlsx_ext = extract_text_from_path(&xlsx_path).unwrap();
         assert!(xlsx_ext.extracted_text.contains("Model\tTokens"));
         assert!(xlsx_ext.extracted_text.contains("Claude\t128000"));
+    }
+
+    #[tokio::test]
+    async fn write_text_file_overwriting_existing_creates_revertable_checkpoint() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::apply_migrations(&pool).await.unwrap();
+
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        fs::write(&file, "original content\n").unwrap();
+
+        let res = write_text_file_in_pool(
+            Some(&pool),
+            WriteTextFileRequest {
+                path: file.to_string_lossy().to_string(),
+                content: "updated content\n".to_string(),
+                workspace_root: Some(dir.path().to_string_lossy().to_string()),
+                conversation_id: Some("conv_write".to_string()),
+                message_id: Some("msg_write".to_string()),
+                tool_use_id: Some("tu_write".to_string()),
+            },
+            &roots(&dir),
+        )
+        .await
+        .unwrap();
+
+        let cid = res.checkpoint_id.expect("overwrite must create checkpoint");
+        assert!(res.diff.as_deref().unwrap().contains("-original content"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "updated content\n");
+
+        let rev = revert_file_checkpoint_in_pool(&pool, &cid).await.unwrap();
+        assert!(rev.restored);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original content\n");
+    }
+
+    #[test]
+    fn resolve_existing_dir_and_workspace_root_reject_sensitive_paths() {
+        #[cfg(unix)]
+        {
+            assert!(resolve_existing_dir("/").is_err());
+            assert!(resolve_existing_dir("/etc").is_err());
+            let roots_with_slash = allowed_roots_with_workspace(Some("/"));
+            assert!(!roots_with_slash.iter().any(|p| p == Path::new("/")));
+        }
     }
 }

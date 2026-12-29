@@ -5,7 +5,7 @@
  * - 提供格式化百分比、压缩建议阈值及结构化 `/compact` 摘要 prompt。
  */
 
-import { getModelInfo } from '@/types/providers';
+import { getModelInfo, migrateLegacyModelId, parseCustomModelId } from '@/types/providers';
 import type { ChatMessage, ContentBlock } from '@/types/claude';
 import { now, uuid } from '@/lib/utils';
 
@@ -49,6 +49,7 @@ export function estimateContentBlockTokens(block: ContentBlock): number {
     case 'text':
       return estimateTextTokens(block.text);
     case 'thinking':
+    case 'redacted_thinking':
       // thinking 不随后续历史发回模型，仅记极小元数据开销
       return 0;
     case 'tool_use':
@@ -81,9 +82,37 @@ export function estimateConversationTokens(
   return total;
 }
 
-/** 查询模型最大上下文窗口（未知模型默认 128k）。 */
+/** 查询模型最大上下文窗口（支持 `custom-model:*` 拆解与主流模型家族窗口表，未知默认 128k）。 */
 export function getModelContextLimit(modelId: string): number {
-  return getModelInfo(modelId)?.maxContextTokens ?? DEFAULT_CONTEXT_LIMIT;
+  const parsed = parseCustomModelId(modelId);
+  const raw = migrateLegacyModelId((parsed ? parsed.rawModelId : modelId).trim());
+  if (!raw) return DEFAULT_CONTEXT_LIMIT;
+
+  const staticLimit = getModelInfo(raw)?.maxContextTokens;
+  if (staticLimit) return staticLimit;
+
+  const lower = raw.toLowerCase();
+  if (lower.includes('gpt-4.1')) return 1_047_576;
+  if (lower.includes('gemini-1.5') || lower.includes('gemini-2') || lower.includes('gemini-3')) {
+    return 1_000_000;
+  }
+  if (lower.includes('gpt-5')) return 400_000;
+  if (lower.includes('kimi-k2') || lower.includes('kimi-k3')) return 256_000;
+  if (lower.includes('claude-')) return 200_000;
+  if (/(?:^|\/)o[134](?:[-_.]|$)/.test(lower)) return 200_000;
+  if (lower.includes('deepseek-v4')) return 128_000;
+  if (lower.includes('deepseek')) return 64_000;
+  if (
+    lower.includes('qwen') ||
+    lower.includes('qwq') ||
+    lower.includes('glm') ||
+    lower.includes('doubao') ||
+    lower.includes('minimax') ||
+    lower.includes('gpt-4o')
+  ) {
+    return 128_000;
+  }
+  return DEFAULT_CONTEXT_LIMIT;
 }
 
 /** 计算并格式化当前上下文占用率。 */

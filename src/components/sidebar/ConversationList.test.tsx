@@ -1,5 +1,13 @@
+const { mockCancelActiveChatStream } = vi.hoisted(() => ({
+  mockCancelActiveChatStream: vi.fn(),
+}));
+
 vi.mock('@/hooks/useConversations', () => ({
   useConversations: vi.fn(),
+}));
+
+vi.mock('@/hooks/useChat', () => ({
+  cancelActiveChatStream: mockCancelActiveChatStream,
 }));
 
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -35,6 +43,7 @@ describe('ConversationList', () => {
 
   beforeEach(() => {
     removeMany.mockReset();
+    mockCancelActiveChatStream.mockReset();
     useChatStore.setState({ isStreaming: false });
     mockedUseConversations.mockReturnValue({
       list: [makeConversation('a', '会话 A'), makeConversation('b', '会话 B')],
@@ -63,11 +72,29 @@ describe('ConversationList', () => {
     });
   });
 
-  it('流式生成中禁用选择模式入口', () => {
+  it('流式生成中禁用选择模式入口，确认切换其他会话时会先中止当前流', async () => {
+    const selectConversation = vi.fn().mockResolvedValue(undefined);
     useChatStore.setState({ isStreaming: true });
+    mockedUseConversations.mockReturnValue({
+      list: [makeConversation('a', '会话 A'), makeConversation('b', '会话 B')],
+      currentId: 'a',
+      selectConversation,
+      update: vi.fn(),
+      remove: vi.fn(),
+      removeMany,
+    } as unknown as ReturnType<typeof useConversations>);
     render(<ConversationList />);
 
     expect(screen.getByRole('button', { name: '选择' })).toBeDisabled();
+
+    fireEvent.click(screen.getByText('会话 B'));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: '继续' }));
+
+    await waitFor(() => {
+      expect(mockCancelActiveChatStream).toHaveBeenCalledTimes(1);
+      expect(selectConversation).toHaveBeenCalledWith('b');
+    });
   });
 
   it('按 已置顶 / 今天 / 昨天 / 近 7 天 / 更早 分组展示会话', () => {

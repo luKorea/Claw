@@ -27,6 +27,7 @@ import { Button } from '@/components/ui/button';
 import { useAvailableModels } from '@/hooks/useAvailableModels';
 import { cn } from '@/lib/utils';
 import { useArenaStore } from '@/stores/arena';
+import { useSettingsStore } from '@/stores/settings';
 import { useWorkstationStore } from '@/stores/workstation';
 
 interface QuickCompareCard {
@@ -75,10 +76,13 @@ export function ArenaView() {
   const removeColumn = useArenaStore((s) => s.removeColumn);
   const setColumnModel = useArenaStore((s) => s.setColumnModel);
   const runAll = useArenaStore((s) => s.runAll);
+  const retryColumn = useArenaStore((s) => s.retryColumn);
   const cancelColumn = useArenaStore((s) => s.cancelColumn);
   const cancelAll = useArenaStore((s) => s.cancelAll);
   const promoteWinnerToChat = useArenaStore((s) => s.promoteWinnerToChat);
   const reset = useArenaStore((s) => s.reset);
+
+  const sendShortcut = useSettingsStore((s) => s.sendShortcut);
 
   const localModels = useWorkstationStore((s) => s.localModels);
   const localModelsLoading = useWorkstationStore((s) => s.localModelsLoading);
@@ -216,10 +220,10 @@ export function ArenaView() {
       data-testid="arena-view"
       className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background"
     >
-      {/* 52px 单行静谧顶栏：标题 + 分栏预设切换器 + 添加模型 Popover + 同步滚动与本地探测 */}
-      <header className="@container flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-background px-3.5 @[900px]:gap-3 @[900px]:px-4">
-        <div className="flex min-w-0 items-center gap-2 @[900px]:gap-2.5">
-          <div className="flex shrink-0 items-center gap-2">
+      {/* 52px 静谧顶栏：窄屏（800-960px）自动弹性紧凑与换行，防止右侧控件溢流裁切 */}
+      <header className="@container flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-border/70 bg-background px-3 py-1.5 @[900px]:h-[52px] @[900px]:flex-nowrap @[900px]:gap-3 @[900px]:px-4 @[900px]:py-0">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 @[900px]:flex-nowrap @[900px]:gap-2.5">
+          <div className="flex min-w-0 shrink-0 items-center gap-1.5 @[900px]:gap-2">
             <h1 className="truncate text-sm font-semibold tracking-tight whitespace-nowrap text-foreground">
               多模型对比
             </h1>
@@ -251,17 +255,19 @@ export function ArenaView() {
                   key={count}
                   type="button"
                   disabled={running}
+                  aria-label={label}
+                  title={label}
                   aria-pressed={active}
                   onClick={() => void handleSelectLayoutCount(count)}
                   className={cn(
-                    'claw-press relative z-10 inline-flex h-6 cursor-pointer items-center justify-center gap-1 rounded-md px-2 text-[11.5px] font-medium whitespace-nowrap transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50',
+                    'claw-press relative z-10 inline-flex h-6 cursor-pointer items-center justify-center gap-1 rounded-md px-1.5 text-[11.5px] font-medium whitespace-nowrap transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50 @[780px]:px-2',
                     active
                       ? 'text-foreground'
                       : 'text-muted-foreground hover:text-foreground',
                   )}
                 >
                   <Icon className="size-3.5 shrink-0" />
-                  <span>{label}</span>
+                  <span className="hidden @[680px]:inline">{label}</span>
                 </button>
               );
             })}
@@ -282,13 +288,13 @@ export function ArenaView() {
                 className="claw-panel-enter claw-press inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-dashed border-border bg-surface-subtle/60 px-2 text-xs font-medium whitespace-nowrap text-foreground transition-all duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] hover:border-primary/45 hover:bg-primary/8 data-[state=open]:border-primary/50 data-[state=open]:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-50 @[900px]:px-2.5"
               >
                 <PlusIcon className="size-3.5 shrink-0 text-primary" />
-                <span>添加模型</span>
+                <span className="hidden @[760px]:inline">添加模型</span>
               </button>
             </ArenaModelPopover>
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1 @[840px]:gap-1.5">
           <button
             type="button"
             aria-label="同步滚动"
@@ -296,7 +302,7 @@ export function ArenaView() {
             aria-pressed={syncScroll}
             onClick={() => setSyncScroll((prev) => !prev)}
             className={cn(
-              'claw-press inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border px-2.5 text-xs font-medium whitespace-nowrap transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]',
+              'claw-press inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border px-2 text-xs font-medium whitespace-nowrap transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] @[860px]:px-2.5',
               syncScroll
                 ? 'border-primary/35 bg-primary/10 text-accent-foreground ring-1 ring-primary/15 dark:bg-primary/15'
                 : 'border-border/80 bg-surface-subtle text-muted-foreground hover:border-border hover:text-foreground',
@@ -308,21 +314,23 @@ export function ArenaView() {
                 syncScroll && 'text-primary',
               )}
             />
-            <span className="hidden sm:inline">同步滚动</span>
+            <span className="hidden @[860px]:inline">同步滚动</span>
           </button>
 
           <Button
             type="button"
             variant="outline"
             size="sm"
-            className="h-7 gap-1.5 px-2.5 text-xs whitespace-nowrap"
+            aria-label="探测本地模型"
+            title="探测本地 Ollama / LM Studio 模型"
+            className="h-7 gap-1.5 px-2 text-xs whitespace-nowrap @[860px]:px-2.5"
             disabled={localModelsLoading}
             onClick={() => void refreshLocalModels()}
           >
             <RefreshCwIcon
               className={cn('size-3.5 shrink-0', localModelsLoading && 'animate-spin')}
             />
-            <span>探测本地模型</span>
+            <span className="hidden @[820px]:inline">探测本地模型</span>
             {localModelCount > 0 && (
               <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-emerald-700 tabular-nums dark:text-emerald-300">
                 <span className="size-1.5 rounded-full bg-emerald-500" />
@@ -336,11 +344,13 @@ export function ArenaView() {
               type="button"
               variant="ghost"
               size="sm"
-              className="claw-panel-enter h-7 gap-1 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+              aria-label="清空"
+              title="清空对比结果"
+              className="claw-panel-enter h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground @[860px]:px-2.5"
               onClick={reset}
             >
               <RotateCcwIcon className="size-3.5" />
-              <span>清空</span>
+              <span className="hidden @[780px]:inline">清空</span>
             </Button>
           )}
         </div>
@@ -387,6 +397,7 @@ export function ArenaView() {
               onChangeModel={(colId, optId) => void handleChangeColumnModel(colId, optId)}
               onRemove={removeColumn}
               onCancel={cancelColumn}
+              onRetry={(colId) => void retryColumn(colId)}
               onPromote={(colId) => void handlePromote(colId)}
             />
           ))}
@@ -425,16 +436,22 @@ export function ArenaView() {
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             onKeyDown={(e) => {
-              if (
-                e.key === 'Enter' &&
-                !e.nativeEvent.isComposing &&
-                (e.metaKey || e.ctrlKey || !e.shiftKey)
-              ) {
+              if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+              const isModEnter = e.metaKey || e.ctrlKey;
+              const shouldSend =
+                sendShortcut === 'mod+enter'
+                  ? isModEnter
+                  : isModEnter || !e.shiftKey;
+              if (shouldSend) {
                 e.preventDefault();
                 void handleSubmit();
               }
             }}
-            placeholder="输入同一条提示词，并行发送至上方所有模型对比…（Enter 发送，Shift+Enter 换行）"
+            placeholder={
+              sendShortcut === 'mod+enter'
+                ? '输入同一条提示词，并行发送至上方所有模型对比…（⌘+Enter 发送，Enter 换行）'
+                : '输入同一条提示词，并行发送至上方所有模型对比…（Enter 发送，Shift+Enter 换行）'
+            }
             className="max-h-36 min-h-[42px] w-full resize-none bg-transparent px-0.5 text-sm leading-[21px] text-foreground outline-none placeholder:text-muted-foreground/75"
           />
 
@@ -464,7 +481,7 @@ export function ArenaView() {
               </button>
 
               <span className="hidden text-[11px] text-muted-foreground tabular-nums sm:inline">
-                {columns.length} 路并发 · Enter 发送
+                {columns.length} 路并发 · {sendShortcut === 'mod+enter' ? '⌘+Enter 发送' : 'Enter 发送'}
               </span>
             </div>
 

@@ -116,4 +116,36 @@ describe('SettingsWorkspace', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Jump Providers' }));
     expect(onSectionChange).toHaveBeenCalledWith('providers');
   });
+
+  it('宽屏展开态保持 w-[216px] shrink-0 不压扁，并支持手动收起至 56px 图标轨与重新展开', () => {
+    const onBack = vi.fn();
+    render(
+      <SettingsWorkspace
+        activeSection="providers"
+        onSectionChange={vi.fn()}
+        onBack={onBack}
+      />,
+    );
+
+    const layout = screen.getByTestId('settings-layout');
+    const aside = layout.querySelector('aside')!;
+    expect(aside).toHaveAttribute('data-collapsed', 'false');
+    expect(aside.className).toContain('shrink-0');
+    expect(aside.className).toContain('@[920px]:w-[216px]');
+    expect(aside.className).not.toContain('w-14');
+
+    // 收起 -> 严格切换为 w-14 icon-only 且返回按钮仍可点击不被遮挡
+    fireEvent.click(screen.getByLabelText('收起设置导航'));
+    expect(aside).toHaveAttribute('data-collapsed', 'true');
+    expect(aside.className).toContain('w-14');
+    expect(screen.getByLabelText('展开设置导航')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '返回' }));
+    expect(onBack).toHaveBeenCalledTimes(1);
+
+    // 重新展开 -> 恢复完整宽度
+    fireEvent.click(screen.getByLabelText('展开设置导航'));
+    expect(aside).toHaveAttribute('data-collapsed', 'false');
+    expect(aside.className).toContain('@[920px]:w-[216px]');
+    expect(screen.getByLabelText('收起设置导航')).toBeInTheDocument();
+  });
 });

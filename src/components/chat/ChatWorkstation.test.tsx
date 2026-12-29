@@ -633,4 +633,71 @@ describe('Claw 2.0 Chat & Workstation Upgrades', () => {
     expect(screen.getByText('普通临时调试')).toBeInTheDocument();
     expect(screen.queryByText('架构规范置顶会话')).not.toBeInTheDocument();
   });
+
+  it('MessageInput 流式期间允许提前输入追问、发送首步抛错自动回滚草稿且欢迎页可使用预设按钮', async () => {
+    mockedUseChat.mockReturnValue({
+      send,
+      cancel,
+      compactConversation,
+      editAndFork,
+      regenerate,
+      switchBranch,
+      isStreaming: true,
+      error: null,
+    });
+    mockedUseConversations.mockReturnValue({
+      list: [],
+      currentId: null,
+      current: null,
+      loading: false,
+      refresh: vi.fn(),
+      selectConversation: vi.fn(),
+      createNew,
+      update: updateConv,
+      remove: vi.fn(),
+      removeMany: vi.fn(),
+    });
+
+    const { rerender } = render(
+      <TooltipProvider>
+        <MessageInput />
+      </TooltipProvider>,
+    );
+
+    const streamingTextarea = screen.getByPlaceholderText(/回复生成中/);
+    expect(streamingTextarea).not.toBeDisabled();
+    fireEvent.change(streamingTextarea, { target: { value: '下一条追问草稿' } });
+    expect(streamingTextarea).toHaveValue('下一条追问草稿');
+    expect(screen.getByRole('button', { name: '停止生成' })).toBeInTheDocument();
+
+    // 结束流式，模拟发送首步抛错 -> 回滚草稿不丢失；且欢迎页 (!current) 预设按钮可用
+    send.mockRejectedValueOnce(new Error('请先配置 API Key'));
+    mockedUseChat.mockReturnValue({
+      send,
+      cancel,
+      compactConversation,
+      editAndFork,
+      regenerate,
+      switchBranch,
+      isStreaming: false,
+      error: null,
+    });
+
+    rerender(
+      <TooltipProvider>
+        <MessageInput />
+      </TooltipProvider>,
+    );
+
+    expect(screen.getByRole('button', { name: '应用提示词预设' })).not.toBeDisabled();
+
+    fireEvent.click(screen.getByRole('button', { name: '发送消息' }));
+
+    await waitFor(() => {
+      expect(send).toHaveBeenCalledWith(
+        expect.objectContaining({ text: '下一条追问草稿' }),
+      );
+      expect(screen.getByPlaceholderText(/向 Claw 提问/)).toHaveValue('下一条追问草稿');
+    });
+  });
 });

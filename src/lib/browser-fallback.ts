@@ -617,7 +617,7 @@ function createSeedState(): BrowserDemoState {
         name: '代码审计专家',
         avatar: '🛡️',
         description: '专注安全漏洞、竞态条件、SQL 注入与权限边界审查（偏只读工具集）。',
-        model: 'claude-opus-4-8',
+        model: 'claude-opus-4-6',
         thinkingBudget: 16_000,
         systemPrompt:
           '你是一位顶级安全与代码审计专家。优先排查注入、路径穿越、越权和状态竞态，输出带行号证据的修复补丁。',
@@ -804,7 +804,7 @@ function createSeedState(): BrowserDemoState {
         prompt: '审计 package.json 与 Cargo.toml 关键依赖版本，梳理值得关注的安全补丁与升级风险。',
         workspaceId: wsMainId,
         agentProfileId: 'agent_auditor',
-        model: 'claude-opus-4-8',
+        model: 'claude-opus-4-6',
         enabled: true,
         lastRunAt: ts - 3 * dayMs,
         nextRunAt: ts + 4 * dayMs,
@@ -1826,9 +1826,35 @@ export async function handleBrowserFallbackInvoke<T>(
     case 'write_text_file': {
       const path = String(args.path ?? '');
       const content = String(args.content ?? '');
+      const existing = state.virtualFiles[path];
+      let checkpointId: string | undefined;
+      let diff: string | undefined;
+      if (existing) {
+        diff = buildSimpleDiff(path, existing.content, content);
+        checkpointId = `cp_${uuid().slice(0, 8)}`;
+        state.checkpoints.unshift({
+          id: checkpointId,
+          conversationId:
+            typeof args.conversationId === 'string' && args.conversationId
+              ? args.conversationId
+              : (state.conversations[0]?.id ?? 'default'),
+          messageId: typeof args.messageId === 'string' ? args.messageId : null,
+          toolUseId: typeof args.toolUseId === 'string' ? args.toolUseId : null,
+          filePath: path,
+          diffText: diff,
+          existedBefore: true,
+          reverted: false,
+          createdAt: now(),
+          previousContent: existing.content,
+        });
+      }
       state.virtualFiles[path] = { path, content, updatedAt: now() };
       persistState();
-      return { path, bytes_written: content.length } as T;
+      return {
+        path,
+        bytes_written: content.length,
+        ...(checkpointId ? { checkpoint_id: checkpointId, diff } : {}),
+      } as T;
     }
     case 'edit_file_patch': {
       const input = args.input as EditFilePatchInput;
@@ -2205,6 +2231,13 @@ export async function handleBrowserFallbackInvoke<T>(
       persistState();
       return summary as T;
     }
+    case 'delete_local_skill': {
+      const path = String(args.path ?? '');
+      state.skills = state.skills.filter((s) => s.path !== path);
+      delete state.skillBodies[path];
+      persistState();
+      return undefined as T;
+    }
 
     // ── Artifacts ───────────────────────────────────────────────────────────
     case 'list_artifacts': {
@@ -2362,10 +2395,17 @@ export async function handleBrowserFallbackInvoke<T>(
     // ── Memories ────────────────────────────────────────────────────────────
     case 'list_memories': {
       const workspaceId = args.workspaceId ? String(args.workspaceId) : null;
-      if (!workspaceId) return [...state.memories] as T;
-      return state.memories.filter(
-        (m) => m.scope === 'global' || m.workspaceId === workspaceId,
-      ) as T;
+      const filtered = !workspaceId
+        ? [...state.memories]
+        : state.memories.filter(
+            (m) => m.scope === 'global' || m.workspaceId === workspaceId,
+          );
+      filtered.sort((a, b) => {
+        const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+        if (pinDiff !== 0) return pinDiff;
+        return b.updatedAt - a.updatedAt;
+      });
+      return filtered as T;
     }
     case 'save_memory': {
       const input = args.input as MemoryInput;
@@ -2378,6 +2418,7 @@ export async function handleBrowserFallbackInvoke<T>(
         content: input.content,
         sourceConversationId: input.sourceConversationId ?? null,
         enabled: input.enabled ?? true,
+        pinned: Boolean(input.pinned),
         createdAt: ts,
         updatedAt: ts,
       };
@@ -2396,6 +2437,21 @@ export async function handleBrowserFallbackInvoke<T>(
         ...(input.category !== undefined ? { category: input.category } : {}),
         ...(input.content !== undefined ? { content: input.content } : {}),
         ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+        ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+        updatedAt: now(),
+      };
+      state.memories[idx] = updated;
+      persistState();
+      return updated as T;
+    }
+    case 'toggle_memory_pin': {
+      const id = String(args.id ?? '');
+      const pinned = Boolean(args.pinned);
+      const idx = state.memories.findIndex((m) => m.id === id);
+      if (idx === -1) throw new Error(`记忆条目不存在: ${id}`);
+      const updated: MemoryEntry = {
+        ...state.memories[idx]!,
+        pinned,
         updatedAt: now(),
       };
       state.memories[idx] = updated;
@@ -2491,11 +2547,18 @@ export async function handleBrowserFallbackInvoke<T>(
         emitEvent('spotlight-promote', {
           prompt: String(args.prompt ?? ''),
           reply: args.reply ? String(args.reply) : null,
+          ...(args.model !== undefined ? { model: args.model ? String(args.model) : null } : {}),
+          ...(args.thinkingEnabled !== undefined
+            ? { thinkingEnabled: Boolean(args.thinkingEnabled) }
+            : {}),
         });
       }
       return undefined as T;
     }
     case 'send_desktop_notification':
+    case 'set_close_to_tray':
+    case 'open_external_url':
+    case 'save_text_file':
       return undefined as T;
 
     default:

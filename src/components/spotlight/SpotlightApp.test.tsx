@@ -30,6 +30,7 @@ describe('SpotlightApp', () => {
     resetWorkstationStoreForTest();
     useSettingsStore.setState({
       defaultModel: 'claude-sonnet-4-6',
+      defaultThinkingEnabled: true,
       quickModel: '',
       translationModel: '',
     });
@@ -45,18 +46,20 @@ describe('SpotlightApp', () => {
     });
   });
 
-  it('渲染输入栏、4 个即时芯片并支持流式回答', async () => {
+  it('渲染多行输入栏、4 个即时芯片并支持 Enter 提交与流式回答', async () => {
     render(<SpotlightApp onClose={vi.fn()} />);
 
     const input = screen.getByLabelText('Spotlight 快速提问输入');
+    expect(input.tagName).toBe('TEXTAREA');
     expect(input).toHaveFocus();
     expect(screen.getByRole('button', { name: '解释剪贴板' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '中英精准互译' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '代码审查' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '提炼核心要点' })).toBeInTheDocument();
 
-    fireEvent.change(input, { target: { value: '解释 React Compiler 原理' } });
-    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    fireEvent.change(input, { target: { value: 'line 1\n解释 React Compiler 原理' } });
+    expect(input).toHaveValue('line 1\n解释 React Compiler 原理');
+    fireEvent.keyDown(input, { key: 'Enter' });
 
     const strongEl = await screen.findByText('流式回答');
     expect(strongEl.tagName).toBe('STRONG');
@@ -78,7 +81,7 @@ describe('SpotlightApp', () => {
     expect(await screen.findByText(/也是完整结论。/)).toBeInTheDocument();
   });
 
-  it('点击转入主工作台调用 promoteSpotlightToMain 并写入 pendingSpotlightPrompt', async () => {
+  it('预览浮层态转入主工作台直接写入 store（含实际模型与思考配置）且不双重触发 Tauri 事件', async () => {
     const onClose = vi.fn();
     useWorkstationStore.setState({ activeNavView: 'analytics', spotlightPreviewOpen: true });
 
@@ -90,18 +93,37 @@ describe('SpotlightApp', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /转入主工作台/ }));
 
-    await waitFor(() => {
-      expect(mockedInvoke).toHaveBeenCalledWith('promote_spotlight_to_main', {
-        prompt: '整理一份上线清单',
-        reply: '这是 **流式回答** 第一段，也是完整结论。',
-      });
-    });
+    expect(mockedInvoke).not.toHaveBeenCalledWith(
+      'promote_spotlight_to_main',
+      expect.anything(),
+    );
     expect(useWorkstationStore.getState().activeNavView).toBe('chat');
     expect(useWorkstationStore.getState().pendingSpotlightPrompt).toEqual({
       prompt: '整理一份上线清单',
       reply: '这是 **流式回答** 第一段，也是完整结论。',
+      model: 'claude-sonnet-4-6',
+      thinkingEnabled: true,
     });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('独立窗口态转入主工作台调用 promote_spotlight_to_main IPC 并透传模型与思考状态', async () => {
+    render(<SpotlightApp />);
+    const input = screen.getByLabelText('Spotlight 快速提问输入');
+    fireEvent.change(input, { target: { value: '独立窗口提问' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await screen.findByText(/也是完整结论。/);
+
+    fireEvent.click(screen.getByRole('button', { name: /转入主工作台/ }));
+
+    await waitFor(() => {
+      expect(mockedInvoke).toHaveBeenCalledWith('promote_spotlight_to_main', {
+        prompt: '独立窗口提问',
+        reply: '这是 **流式回答** 第一段，也是完整结论。',
+        model: 'claude-sonnet-4-6',
+        thinkingEnabled: true,
+      });
+    });
   });
 
   it('按 Esc 关闭浮层或在独立窗口模式下隐藏窗口', async () => {
@@ -116,6 +138,23 @@ describe('SpotlightApp', () => {
     await waitFor(() => {
       expect(mockedInvoke).toHaveBeenCalledWith('toggle_spotlight_window');
     });
+  });
+
+  it('请求失败时展示错误与「重试」按钮，点击即可重新发起请求', async () => {
+    mockedRunChatTurn.mockImplementationOnce(async function* () {
+      yield { type: 'error' as const, message: 'HTTP 503 upstream busy', recoverable: true };
+    });
+
+    render(<SpotlightApp onClose={vi.fn()} />);
+    const input = screen.getByLabelText('Spotlight 快速提问输入');
+    fireEvent.change(input, { target: { value: '检查发布状态' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+
+    const retryBtn = await screen.findByTestId('spotlight-retry-button');
+    expect(screen.getByText(/HTTP 503 upstream busy/)).toBeInTheDocument();
+
+    fireEvent.click(retryBtn);
+    expect(await screen.findByText(/也是完整结论。/)).toBeInTheDocument();
   });
 
   it('普通 Spotlight 提问优先路由到 quickModel，并在顶部展示解析后的模型名', async () => {

@@ -92,7 +92,7 @@ describe('McpServersTab', () => {
     mockedInvoke.mockImplementation(handleDefaultInvoke);
   });
 
-  it('展示 MCP Server 列表和 New MCP Server 行', async () => {
+  it('展示 MCP Server 列表和新建 MCP 服务行（且列表项支持键盘无障碍聚焦）', async () => {
     mockedInvoke.mockImplementation(async (command, args) => {
       if (command === 'list_mcp_servers') {
         return [makeServer()];
@@ -102,14 +102,16 @@ describe('McpServersTab', () => {
 
     render(<McpServersTab />);
 
-    expect(await screen.findByText('Installed MCP Servers')).toBeInTheDocument();
-    expect(await screen.findByText('Filesystem')).toBeInTheDocument();
-    expect(screen.getByText('Not tested')).toBeInTheDocument();
-    expect(screen.getByText('New MCP Server')).toBeInTheDocument();
-    expect(screen.getByText('Add a Custom MCP Server')).toBeInTheDocument();
+    expect(await screen.findByText('已安装 MCP 服务')).toBeInTheDocument();
+    const sidebar = screen.getByTestId('mcp-master-detail').querySelector('aside')!;
+    const serverBtn = await within(sidebar).findByRole('button', { name: /Filesystem/ });
+    expect(serverBtn).toBeInTheDocument();
+    expect(screen.getByText('未测试')).toBeInTheDocument();
+    expect(screen.getByText('新建 MCP 服务')).toBeInTheDocument();
+    expect(screen.getByText('通过 JSON 或表单添加自定义服务')).toBeInTheDocument();
   });
 
-  it('点击 New MCP Server 打开包含已有 MCP 的完整 JSON 弹窗', async () => {
+  it('点击新建 MCP 服务默认打开可视化表单，切换至 JSON 配置可查看已有 MCP，关闭重开后重置回可视化表单', async () => {
     mockedInvoke.mockImplementation(async (command, args) => {
       if (command === 'list_mcp_servers') {
         return [makeServer()];
@@ -119,10 +121,15 @@ describe('McpServersTab', () => {
 
     render(<McpServersTab />);
 
-    fireEvent.click(await screen.findByText('New MCP Server'));
+    fireEvent.click(await screen.findByText('新建 MCP 服务'));
 
     const dialog = screen.getByRole('dialog');
-    expect(within(dialog).getByText('New MCP Server')).toBeInTheDocument();
+    expect(within(dialog).getByText('新建 MCP 服务')).toBeInTheDocument();
+    // 默认打开可视化表单
+    expect(within(dialog).getByLabelText('Server 名称')).toBeInTheDocument();
+
+    // 切换至 JSON 配置可查看已有 MCP
+    fireEvent.click(within(dialog).getByRole('button', { name: 'JSON 配置' }));
     const textarea = within(dialog).getByLabelText('MCP JSON') as HTMLTextAreaElement;
     expect(JSON.parse(textarea.value)).toEqual({
       mcpServers: {
@@ -133,6 +140,13 @@ describe('McpServersTab', () => {
         },
       },
     });
+
+    // 关闭后重新打开「新建 MCP 服务」，Tab 应重置回「可视化表单」
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }));
+    fireEvent.click(screen.getByText('新建 MCP 服务'));
+    const reopened = screen.getByRole('dialog');
+    expect(within(reopened).getByLabelText('Server 名称')).toBeInTheDocument();
+    expect(within(reopened).queryByLabelText('MCP JSON')).not.toBeInTheDocument();
   });
 
   it('保存新增 JSON 时只创建新 server，不删除已有 server', async () => {
@@ -145,8 +159,9 @@ describe('McpServersTab', () => {
 
     render(<McpServersTab />);
 
-    fireEvent.click(await screen.findByText('New MCP Server'));
+    fireEvent.click(await screen.findByText('新建 MCP 服务'));
     const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'JSON 配置' }));
     const textarea = within(dialog).getByLabelText('MCP JSON');
     fireEvent.change(textarea, {
       target: {
@@ -268,7 +283,7 @@ describe('McpServersTab', () => {
 
     render(<McpServersTab />);
 
-    fireEvent.click(await screen.findByText('Error - Show Output'));
+    fireEvent.click(await screen.findByRole('button', { name: /连接异常 · 展开错误输出/ }));
 
     expect(screen.getByText('stderr: [secret] could not start')).toBeInTheDocument();
   });
@@ -343,8 +358,9 @@ describe('McpServersTab', () => {
   it('非法 JSON 留在弹窗中并展示错误', async () => {
     render(<McpServersTab />);
 
-    fireEvent.click(await screen.findByText('New MCP Server'));
+    fireEvent.click(await screen.findByText('新建 MCP 服务'));
     const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'JSON 配置' }));
     fireEvent.change(within(dialog).getByLabelText('MCP JSON'), {
       target: { value: '{bad json' },
     });
@@ -430,11 +446,73 @@ describe('McpServersTab', () => {
 
     render(<McpServersTab />);
 
-    const inspectorToggle = await screen.findByText(/1 Resources · 1 Prompts/);
+    const inspectorToggle = await screen.findByRole('button', {
+      name: /1 资源 · 1 提示词/,
+    });
     fireEvent.click(inspectorToggle);
 
     expect(await screen.findByText('Spec Doc')).toBeInTheDocument();
     expect(screen.getByText('summarize_repo')).toBeInTheDocument();
+  });
+
+  it('编辑弹窗可视化表单与 JSON Tab 支持双向同步，且详情页修改显示未保存脏态与切换确认', async () => {
+    mockedInvoke.mockImplementation(async (command, args) => {
+      if (command === 'list_mcp_servers') {
+        return [
+          makeServer(),
+          makeServer({
+            id: 'mcp_github',
+            name: 'GitHub',
+            command: 'node',
+            args: ['github-mcp.js'],
+          }),
+        ];
+      }
+      return handleDefaultInvoke(command, args);
+    });
+
+    render(<McpServersTab />);
+
+    // 1. 打开远程添加表单，填写后切到 JSON Tab 自动同步
+    fireEvent.click(await screen.findByRole('button', { name: '添加远程 MCP' }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('Server 名称'), {
+      target: { value: 'SyncedDocs' },
+    });
+    fireEvent.change(within(dialog).getByLabelText('远程端点 URL'), {
+      target: { value: 'https://docs.example.com/mcp' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'JSON 配置' }));
+    const jsonArea = within(dialog).getByLabelText('MCP JSON') as HTMLTextAreaElement;
+    expect(JSON.parse(jsonArea.value).mcpServers.SyncedDocs).toMatchObject({
+      transport: 'streamable-http',
+      url: 'https://docs.example.com/mcp',
+    });
+
+    // 修改 JSON 后切回表单，表单字段同步更新
+    const parsedJson = JSON.parse(jsonArea.value);
+    parsedJson.mcpServers.SyncedDocs.url = 'https://docs-v2.example.com/mcp';
+    fireEvent.change(jsonArea, {
+      target: { value: JSON.stringify(parsedJson, null, 2) },
+    });
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: /可视化表单/ }),
+    );
+    expect(
+      (within(dialog).getByLabelText('远程端点 URL') as HTMLInputElement).value,
+    ).toBe('https://docs-v2.example.com/mcp');
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }));
+
+    // 2. 详情页修改启动命令后出现未保存提示，切到另一台服务器时弹出确认弹窗
+    const cmdInput = await screen.findByLabelText('启动命令');
+    fireEvent.change(cmdInput, { target: { value: 'uvx' } });
+    expect(screen.getByTestId('mcp-unsaved-banner')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /GitHub/ }));
+    const confirmDialog = await screen.findByRole('dialog');
+    expect(confirmDialog).toHaveTextContent('存在未保存的 MCP 配置修改');
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '放弃修改并切换' }));
+    expect((screen.getByLabelText('启动命令') as HTMLInputElement).value).toBe('node');
   });
 
   it('可从精选模板库一键添加 MCP Server', async () => {

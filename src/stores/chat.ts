@@ -212,7 +212,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const baseAll = s.allMessages.length > 0 ? s.allMessages : s.messages;
       const nextAll = baseAll.map((m) =>
         m.id === messageId
-          ? { ...m, content: [...m.content, block], streaming: true }
+          ? { ...m, content: [...m.content, block] }
           : m,
       );
       return {

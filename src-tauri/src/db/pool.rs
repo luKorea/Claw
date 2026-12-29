@@ -30,11 +30,41 @@ pub async fn init(app: &AppHandle) -> AppResult<SqlitePool> {
         .connect_with(opts)
         .await?;
 
+    tighten_db_file_permissions(&db_path);
+
     POOL.set(pool.clone())
         .map_err(|_| AppError::Other("db pool already initialized".into()))?;
 
     Ok(pool)
 }
+
+#[cfg(unix)]
+pub(crate) fn tighten_db_file_permissions(db_path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut targets = vec![db_path.to_path_buf()];
+    if let Some(name) = db_path.file_name().and_then(|n| n.to_str()) {
+        if let Some(parent) = db_path.parent() {
+            targets.push(parent.join(format!("{name}-wal")));
+            targets.push(parent.join(format!("{name}-shm")));
+        }
+    }
+
+    for path in targets {
+        if !path.exists() {
+            continue;
+        }
+        if let Err(err) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
+            log::warn!(
+                "failed to tighten sqlite permissions to 0600 for {}: {err}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn tighten_db_file_permissions(_db_path: &std::path::Path) {}
 
 pub fn pool() -> AppResult<SqlitePool> {
     POOL.get()

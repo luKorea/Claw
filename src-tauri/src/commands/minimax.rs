@@ -1,16 +1,55 @@
-use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::ipc::Channel;
+use tokio::sync::Notify;
 
 use crate::error::{AppError, AppResult};
+use crate::util::{sanitize_secret, Utf8StreamDecoder};
 
 pub const MINIMAX_ANTHROPIC_MESSAGES_URL: &str = "https://api.minimax.io/anthropic/v1/messages";
+const MINIMAX_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const MINIMAX_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
-static CANCELLED_STREAMS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+pub(crate) struct StreamCancelHandle {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl StreamCancelHandle {
+    pub(crate) fn new(cancelled: bool) -> Self {
+        Self {
+            cancelled: AtomicBool::new(cancelled),
+            notify: Notify::new(),
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) async fn wait_cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+static CANCEL_HANDLES: OnceLock<Mutex<HashMap<String, Arc<StreamCancelHandle>>>> = OnceLock::new();
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +81,8 @@ pub struct MiniMaxUsage {
 pub enum MiniMaxStreamEvent {
     TextDelta { text: String },
     ThinkingDelta { thinking: String },
+    ThinkingSignatureDelta { signature: String },
+    RedactedThinking { data: String },
     ToolUseStart { id: String, name: String },
     ToolUseDelta { id: String, input_delta: String },
     ToolUseEnd { id: String, input: Value },
@@ -55,39 +96,64 @@ pub struct MiniMaxParseState {
     index_to_tool_id: HashMap<i64, String>,
     tool_input_acc: HashMap<String, String>,
     done_seen: bool,
+    last_input_tokens: u64,
+    last_cache_read_input_tokens: Option<u64>,
+    last_cache_creation_input_tokens: Option<u64>,
 }
 
-fn cancel_registry() -> &'static Mutex<HashSet<String>> {
-    CANCELLED_STREAMS.get_or_init(|| Mutex::new(HashSet::new()))
+fn cancel_registry() -> &'static Mutex<HashMap<String, Arc<StreamCancelHandle>>> {
+    CANCEL_HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn with_cancel_registry<T>(f: impl FnOnce(&mut HashSet<String>) -> T) -> AppResult<T> {
+fn with_cancel_registry<T>(
+    f: impl FnOnce(&mut HashMap<String, Arc<StreamCancelHandle>>) -> T,
+) -> AppResult<T> {
     let mut guard = cancel_registry()
         .lock()
         .map_err(|_| AppError::Other("MiniMax cancel registry poisoned".to_string()))?;
     Ok(f(&mut guard))
 }
 
-pub fn register_minimax_stream(request_id: &str) -> AppResult<()> {
-    with_cancel_registry(|set| {
-        set.remove(request_id);
+fn register_minimax_stream_handle(request_id: &str) -> AppResult<Arc<StreamCancelHandle>> {
+    with_cancel_registry(|map| {
+        let handle = Arc::new(StreamCancelHandle::new(false));
+        map.insert(request_id.to_string(), handle.clone());
+        handle
     })
 }
 
+#[cfg(test)]
+pub fn register_minimax_stream(request_id: &str) -> AppResult<()> {
+    let _ = register_minimax_stream_handle(request_id)?;
+    Ok(())
+}
+
 pub fn mark_minimax_stream_cancelled(request_id: &str) -> AppResult<()> {
-    with_cancel_registry(|set| {
-        set.insert(request_id.to_string());
+    with_cancel_registry(|map| {
+        if let Some(handle) = map.get(request_id) {
+            handle.cancel();
+        } else {
+            map.insert(
+                request_id.to_string(),
+                Arc::new(StreamCancelHandle::new(true)),
+            );
+        }
     })
 }
 
 pub fn clear_minimax_stream(request_id: &str) -> AppResult<()> {
-    with_cancel_registry(|set| {
-        set.remove(request_id);
+    with_cancel_registry(|map| {
+        map.remove(request_id);
     })
 }
 
+#[cfg(test)]
 pub fn is_minimax_stream_cancelled(request_id: &str) -> AppResult<bool> {
-    with_cancel_registry(|set| set.contains(request_id))
+    with_cancel_registry(|map| {
+        map.get(request_id)
+            .map(|h| h.is_cancelled())
+            .unwrap_or(false)
+    })
 }
 
 fn send_event(on_event: &Channel<MiniMaxStreamEvent>, event: MiniMaxStreamEvent) -> AppResult<()> {
@@ -97,10 +163,7 @@ fn send_event(on_event: &Channel<MiniMaxStreamEvent>, event: MiniMaxStreamEvent)
 }
 
 fn sanitize_error(message: &str, api_key: &str) -> String {
-    if api_key.is_empty() {
-        return message.to_string();
-    }
-    message.replace(api_key, "[secret]")
+    sanitize_secret(message, api_key)
 }
 
 fn ensure_streaming_body(body: &Value) -> AppResult<Value> {
@@ -174,9 +237,17 @@ pub fn parse_minimax_sse_block(
         "message_start" => value
             .pointer("/message/usage")
             .map(|usage| {
-                vec![MiniMaxStreamEvent::Usage {
-                    usage: usage_from_value(usage),
-                }]
+                let parsed = usage_from_value(usage);
+                if parsed.input_tokens > 0 {
+                    state.last_input_tokens = parsed.input_tokens;
+                }
+                if parsed.cache_read_input_tokens.is_some() {
+                    state.last_cache_read_input_tokens = parsed.cache_read_input_tokens;
+                }
+                if parsed.cache_creation_input_tokens.is_some() {
+                    state.last_cache_creation_input_tokens = parsed.cache_creation_input_tokens;
+                }
+                vec![MiniMaxStreamEvent::Usage { usage: parsed }]
             })
             .unwrap_or_default(),
         "content_block_start" => parse_content_block_start(state, &value),
@@ -215,21 +286,51 @@ fn parse_content_block_start(
                 }]
             })
             .unwrap_or_default(),
-        Some("thinking") => block
-            .get("thinking")
-            .and_then(Value::as_str)
-            .filter(|thinking| !thinking.is_empty())
-            .map(|thinking| {
-                vec![MiniMaxStreamEvent::ThinkingDelta {
+        Some("thinking") => {
+            let mut events = Vec::new();
+            if let Some(thinking) = block
+                .get("thinking")
+                .and_then(Value::as_str)
+                .filter(|thinking| !thinking.is_empty())
+            {
+                events.push(MiniMaxStreamEvent::ThinkingDelta {
                     thinking: thinking.to_string(),
+                });
+            }
+            if let Some(signature) = block
+                .get("signature")
+                .and_then(Value::as_str)
+                .filter(|sig| !sig.is_empty())
+            {
+                events.push(MiniMaxStreamEvent::ThinkingSignatureDelta {
+                    signature: signature.to_string(),
+                });
+            }
+            events
+        }
+        Some("redacted_thinking") => block
+            .get("data")
+            .and_then(Value::as_str)
+            .filter(|data| !data.is_empty())
+            .map(|data| {
+                vec![MiniMaxStreamEvent::RedactedThinking {
+                    data: data.to_string(),
                 }]
             })
             .unwrap_or_default(),
         Some("tool_use") => {
-            let Some(id) = block.get("id").and_then(Value::as_str) else {
+            let Some(id) = block
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
                 return Vec::new();
             };
-            let Some(name) = block.get("name").and_then(Value::as_str) else {
+            let Some(name) = block
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
                 return Vec::new();
             };
             if let Some(index) = value.get("index").and_then(Value::as_i64) {
@@ -268,6 +369,16 @@ fn parse_content_block_delta(
             .map(|thinking| {
                 vec![MiniMaxStreamEvent::ThinkingDelta {
                     thinking: thinking.to_string(),
+                }]
+            })
+            .unwrap_or_default(),
+        Some("signature_delta") => delta
+            .get("signature")
+            .and_then(Value::as_str)
+            .filter(|sig| !sig.is_empty())
+            .map(|sig| {
+                vec![MiniMaxStreamEvent::ThinkingSignatureDelta {
+                    signature: sig.to_string(),
                 }]
             })
             .unwrap_or_default(),
@@ -313,9 +424,23 @@ fn parse_content_block_stop(
 fn parse_message_delta(state: &mut MiniMaxParseState, value: &Value) -> Vec<MiniMaxStreamEvent> {
     let mut events = Vec::new();
     if let Some(usage) = value.get("usage") {
-        events.push(MiniMaxStreamEvent::Usage {
-            usage: usage_from_value(usage),
-        });
+        let mut merged = usage_from_value(usage);
+        if merged.input_tokens == 0 && state.last_input_tokens > 0 {
+            merged.input_tokens = state.last_input_tokens;
+        } else if merged.input_tokens > 0 {
+            state.last_input_tokens = merged.input_tokens;
+        }
+        if merged.cache_read_input_tokens.is_none() {
+            merged.cache_read_input_tokens = state.last_cache_read_input_tokens;
+        } else {
+            state.last_cache_read_input_tokens = merged.cache_read_input_tokens;
+        }
+        if merged.cache_creation_input_tokens.is_none() {
+            merged.cache_creation_input_tokens = state.last_cache_creation_input_tokens;
+        } else {
+            state.last_cache_creation_input_tokens = merged.cache_creation_input_tokens;
+        }
+        events.push(MiniMaxStreamEvent::Usage { usage: merged });
     }
     if let Some(stop_reason) = value.pointer("/delta/stop_reason") {
         state.done_seen = true;
@@ -329,6 +454,7 @@ fn parse_message_delta(state: &mut MiniMaxParseState, value: &Value) -> Vec<Mini
 async fn stream_minimax_inner(
     input: &MiniMaxStreamInput,
     on_event: &Channel<MiniMaxStreamEvent>,
+    cancel: &StreamCancelHandle,
 ) -> AppResult<()> {
     if input.request_id.trim().is_empty() {
         return Err(AppError::InvalidInput("requestId 不能为空".to_string()));
@@ -338,25 +464,47 @@ async fn stream_minimax_inner(
             "MiniMax API Key 不能为空".to_string(),
         ));
     }
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
 
     let body = ensure_streaming_body(&input.body)?;
+    // 不设置 120s 总时长上限（避免深度推理中途被掐断），改为建连 30s + 逐块 180s 空闲超时
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
+        .connect_timeout(MINIMAX_CONNECT_TIMEOUT)
         .build()
         .map_err(|e| AppError::Other(format!("MiniMax reqwest client build failed: {e}")))?;
 
-    let response = client
+    let send_fut = client
         .post(MINIMAX_ANTHROPIC_MESSAGES_URL)
         .header("x-api-key", input.api_key.trim())
         .header("anthropic-version", "2023-06-01")
         .json(&body)
-        .send()
-        .await
-        .map_err(|e| AppError::Other(format!("MiniMax request failed: {e}")))?;
+        .send();
+
+    let response = tokio::select! {
+        biased;
+        _ = cancel.wait_cancelled() => return Ok(()),
+        res = tokio::time::timeout(MINIMAX_CHUNK_IDLE_TIMEOUT, send_fut) => {
+            res.map_err(|_| {
+                AppError::Other(format!(
+                    "MiniMax request timed out waiting for response headers after {}s",
+                    MINIMAX_CHUNK_IDLE_TIMEOUT.as_secs()
+                ))
+            })?
+            .map_err(|e| AppError::Other(format!("MiniMax request failed: {e}")))?
+        }
+    };
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = tokio::select! {
+            biased;
+            _ = cancel.wait_cancelled() => return Ok(()),
+            res = tokio::time::timeout(Duration::from_secs(30), response.text()) => {
+                res.ok().and_then(|r| r.ok()).unwrap_or_default()
+            }
+        };
         return Err(AppError::Other(format!(
             "MiniMax HTTP {status}: {}",
             body.chars().take(500).collect::<String>()
@@ -364,18 +512,31 @@ async fn stream_minimax_inner(
     }
 
     let mut buffer = String::new();
+    let mut decoder = Utf8StreamDecoder::new();
     let mut state = MiniMaxParseState::default();
     let mut response = response;
 
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| AppError::Other(format!("MiniMax stream read failed: {e}")))?
-    {
-        if is_minimax_stream_cancelled(&input.request_id)? {
+    loop {
+        let chunk_opt = tokio::select! {
+            biased;
+            _ = cancel.wait_cancelled() => return Ok(()),
+            res = tokio::time::timeout(MINIMAX_CHUNK_IDLE_TIMEOUT, response.chunk()) => {
+                res.map_err(|_| {
+                    AppError::Other(format!(
+                        "MiniMax stream idle timeout after {}s without chunks",
+                        MINIMAX_CHUNK_IDLE_TIMEOUT.as_secs()
+                    ))
+                })?
+                .map_err(|e| AppError::Other(format!("MiniMax stream read failed: {e}")))?
+            }
+        };
+        let Some(chunk) = chunk_opt else {
+            break;
+        };
+        if cancel.is_cancelled() {
             return Ok(());
         }
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        buffer.push_str(&decoder.push(&chunk));
         while let Some((sep, sep_len)) = find_sse_separator(&buffer) {
             let block = buffer[..sep].to_string();
             buffer = buffer[sep + sep_len..].to_string();
@@ -385,6 +546,7 @@ async fn stream_minimax_inner(
         }
     }
 
+    buffer.push_str(&decoder.finish());
     if !buffer.trim().is_empty() {
         for event in parse_minimax_sse_block(&mut state, &buffer) {
             send_event(on_event, event)?;
@@ -403,13 +565,15 @@ pub async fn stream_minimax_anthropic(
     input: MiniMaxStreamInput,
     on_event: Channel<MiniMaxStreamEvent>,
 ) -> AppResult<()> {
-    register_minimax_stream(&input.request_id)?;
-    let result = stream_minimax_inner(&input, &on_event).await;
+    let cancel_handle = register_minimax_stream_handle(&input.request_id)?;
+    let result = stream_minimax_inner(&input, &on_event, &cancel_handle).await;
     let _ = clear_minimax_stream(&input.request_id);
 
     if let Err(err) = result {
-        let message = sanitize_error(&err.to_string(), &input.api_key);
-        send_event(&on_event, MiniMaxStreamEvent::Error { message })?;
+        if !cancel_handle.is_cancelled() {
+            let message = sanitize_error(&err.to_string(), &input.api_key);
+            send_event(&on_event, MiniMaxStreamEvent::Error { message })?;
+        }
     }
 
     Ok(())
@@ -441,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_thinking_delta_events() {
+    fn parses_thinking_delta_signature_and_redacted_thinking_events() {
         let mut state = MiniMaxParseState::default();
         let events = parse_minimax_sse_block(
             &mut state,
@@ -452,6 +616,71 @@ mod tests {
             vec![MiniMaxStreamEvent::ThinkingDelta {
                 thinking: "hmm".to_string()
             }]
+        );
+
+        let sig_events = parse_minimax_sse_block(
+            &mut state,
+            r#"data: {"type":"content_block_delta","delta":{"type":"signature_delta","signature":"sig_abc123"}}"#,
+        );
+        assert_eq!(
+            sig_events,
+            vec![MiniMaxStreamEvent::ThinkingSignatureDelta {
+                signature: "sig_abc123".to_string()
+            }]
+        );
+
+        let redacted_events = parse_minimax_sse_block(
+            &mut state,
+            r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"encrypted_blob"}}"#,
+        );
+        assert_eq!(
+            redacted_events,
+            vec![MiniMaxStreamEvent::RedactedThinking {
+                data: "encrypted_blob".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn preserves_input_tokens_and_cache_fields_across_message_start_and_message_delta() {
+        let mut state = MiniMaxParseState::default();
+        let start_events = parse_minimax_sse_block(
+            &mut state,
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":1250,"output_tokens":1,"cache_read_input_tokens":400,"cache_creation_input_tokens":200}}}"#,
+        );
+        assert_eq!(
+            start_events,
+            vec![MiniMaxStreamEvent::Usage {
+                usage: MiniMaxUsage {
+                    input_tokens: 1250,
+                    output_tokens: 1,
+                    reasoning_tokens: None,
+                    cache_read_input_tokens: Some(400),
+                    cache_creation_input_tokens: Some(200),
+                }
+            }]
+        );
+
+        let delta_events = parse_minimax_sse_block(
+            &mut state,
+            r#"data: {"type":"message_delta","usage":{"output_tokens":88},"delta":{"stop_reason":"end_turn"}}"#,
+        );
+        assert_eq!(
+            delta_events,
+            vec![
+                MiniMaxStreamEvent::Usage {
+                    usage: MiniMaxUsage {
+                        input_tokens: 1250,
+                        output_tokens: 88,
+                        reasoning_tokens: None,
+                        cache_read_input_tokens: Some(400),
+                        cache_creation_input_tokens: Some(200),
+                    }
+                },
+                MiniMaxStreamEvent::Done {
+                    stop_reason: Some("end_turn".to_string())
+                }
+            ]
         );
     }
 
@@ -538,5 +767,25 @@ mod tests {
         assert!(is_minimax_stream_cancelled(request_id).unwrap());
         clear_minimax_stream(request_id).unwrap();
         assert!(!is_minimax_stream_cancelled(request_id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn cancel_handle_wakes_waiter_immediately() {
+        let handle = register_minimax_stream_handle("test-notify-wake").unwrap();
+        let waiter = tokio::spawn({
+            let h = handle.clone();
+            async move {
+                h.wait_cancelled().await;
+                true
+            }
+        });
+        tokio::task::yield_now().await;
+        mark_minimax_stream_cancelled("test-notify-wake").unwrap();
+        let woken = tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(woken);
+        clear_minimax_stream("test-notify-wake").unwrap();
     }
 }

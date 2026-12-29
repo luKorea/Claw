@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { DownloadIcon, RefreshCcwIcon, RotateCwIcon } from 'lucide-react';
 
+import { Markdown } from '@/components/chat/Markdown';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -143,8 +144,10 @@ export function UpdatePrompt({
           </div>
 
           {update.body && (
-            <div className="max-h-32 overflow-y-auto rounded-md border p-3 text-muted-foreground">
-              {update.body}
+            <div className="max-h-40 overflow-y-auto rounded-md border bg-surface-subtle/50 p-3 text-muted-foreground">
+              <Markdown className="text-xs leading-relaxed text-muted-foreground">
+                {update.body}
+              </Markdown>
             </div>
           )}
 

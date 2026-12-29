@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 
 import { MediaStudioView } from '@/components/media/MediaStudioView';
+import type * as MediaLib from '@/lib/media';
 import {
   generateImage,
   generateVideo,
@@ -30,6 +31,33 @@ import {
 import type { GenerateImageInput, GenerateVideoInput, MediaGeneration } from '@/types/media';
 
 const mockedInvoke = vi.mocked(invoke);
+
+const enrichPromptOverride = vi.hoisted(() => ({
+  fn: null as
+    | ((prompt: string, kind: 'image' | 'video') => Promise<{ prompt: string; usedLlm: boolean }>)
+    | null,
+}));
+
+vi.mock('@/lib/media', async (importOriginal) => {
+  const actual = await importOriginal<typeof MediaLib>();
+  return {
+    ...actual,
+    enrichMediaPromptWithLlm: (prompt: string, kind: 'image' | 'video') => {
+      if (enrichPromptOverride.fn) {
+        return enrichPromptOverride.fn(prompt, kind);
+      }
+      if (typeof actual.enrichMediaPromptWithLlm === 'function') {
+        return actual.enrichMediaPromptWithLlm(prompt, kind);
+      }
+      return Promise.resolve({
+        prompt: prompt.trim()
+          ? `${prompt.trim()}，电影级柔光棚拍布光`
+          : '极简包豪斯建筑美术馆中庭，电影级柔光棚拍布光',
+        usedLlm: false,
+      });
+    },
+  };
+});
 
 const SAMPLE_IMAGE_DATA_URL =
   'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiBmaWxsPSIjMTBCOTgxIi8+PC9zdmc+';
@@ -82,6 +110,7 @@ describe('MediaStudioView (2-Pane Studio Architecture + Capsule Composer)', () =
   beforeEach(() => {
     localStorage.clear();
     mockedInvoke.mockReset();
+    enrichPromptOverride.fn = null;
     resetMediaStoreForTest();
     resetCustomProvidersStoreForTest();
     resetProviderKeysStoreForTest();
@@ -109,6 +138,8 @@ describe('MediaStudioView (2-Pane Studio Architecture + Capsule Composer)', () =
       defaultImageModel: 'gpt-image-1',
       defaultVideoModel: 'MiniMax-Hailuo-02',
       disabledProviders: [],
+      providerCustomModels: {},
+      providerHiddenModels: {},
       providerBaseUrlOverrides: {},
     });
   });
@@ -246,11 +277,13 @@ describe('MediaStudioView (2-Pane Studio Architecture + Capsule Composer)', () =
       target: { value: '模糊, 水印' },
     });
 
-    // 5. 输入描述并点击 AI 润色
+    // 5. 输入描述并点击 AI 润色（异步调用 enrichMediaPromptWithLlm）
     const promptBox = screen.getByLabelText('画面描述') as HTMLTextAreaElement;
     fireEvent.change(promptBox, { target: { value: '极简玻璃建筑雕塑' } });
     fireEvent.click(screen.getByRole('button', { name: /AI 润色/ }));
-    expect(promptBox.value).toContain('电影级柔光棚拍布光');
+    await waitFor(() => {
+      expect(promptBox.value).toContain('电影级柔光棚拍布光');
+    });
 
     // 6. 提交生成图片并在主画布及左侧历史侧栏呈现
     fireEvent.click(screen.getByRole('button', { name: '生成图片' }));
@@ -591,10 +624,22 @@ describe('MediaStudioView (2-Pane Studio Architecture + Capsule Composer)', () =
       'flux-pro-1.1',
     );
 
-    // 重新打开 Lightbox 并删除
+    // 重新打开 Lightbox，验证方向键切换变体 + 删除必须经过 ConfirmDialog 二次确认
     fireEvent.click(screen.getByRole('button', { name: /放大检视：双图批次展示作品/ }));
     const dialogAgain = await screen.findByRole('dialog');
+    expect(within(dialogAgain).getByText('1 / 2')).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    expect(within(dialogAgain).getByText('2 / 2')).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'ArrowLeft' });
+    expect(within(dialogAgain).getByText('1 / 2')).toBeInTheDocument();
+
     fireEvent.click(within(dialogAgain).getByRole('button', { name: /删除该作品/ }));
+    // 未确认前绝不直接删除
+    expect(deletedIds).toEqual([]);
+    const confirmHeading = await screen.findByText('确认删除图像作品？');
+    const confirmDialog = confirmHeading.closest('[role="dialog"]') as HTMLElement;
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '删除' }));
     await waitFor(() => {
       expect(deletedIds).toEqual(['img-box']);
       expect(
@@ -1069,5 +1114,268 @@ describe('MediaStudioView (2-Pane Studio Architecture + Capsule Composer)', () =
     });
     expect(billingFail.status).toBe('failed');
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('AI 润色接入真实 LLM 展示 loading 与真实来源提示，且同步 providerCustomModels/providerHiddenModels 与删除服务商自动回退', async () => {
+    let resolvePolish: ((v: { prompt: string; usedLlm: boolean }) => void) | null = null;
+    enrichPromptOverride.fn = () =>
+      new Promise((resolve) => {
+        resolvePolish = resolve;
+      });
+
+    useCustomProvidersStore.setState({
+      hydrated: true,
+      providers: [
+        {
+          id: 'custom:quwork',
+          name: 'QuWork',
+          protocol: 'openai-compatible',
+          baseUrl: 'https://llm.quwork.cn/v1',
+          modelIds: ['qwen-image-2.0', 'seedream-legacy'],
+          selectedModelId: 'qwen-image-2.0',
+          enabled: true,
+          supportsThinking: true,
+          supportsTools: true,
+          streamMode: 'auto',
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+    useSettingsStore.setState({
+      providerCustomModels: { 'custom:quwork': ['flux-2-ultra-image'] },
+      providerHiddenModels: { 'custom:quwork': ['seedream-legacy'] },
+    });
+
+    mockedInvoke.mockImplementation(async (command) => {
+      if (command === 'list_media_generations') return [];
+      if (command === 'list_custom_providers') {
+        return useCustomProvidersStore.getState().providers;
+      }
+      return undefined;
+    });
+
+    render(<MediaStudioView />);
+    await waitFor(() => expect(useMediaStore.getState().hydrated).toBe(true));
+
+    // 1. 验证 providerCustomModels 露出 & providerHiddenModels 隐藏
+    fireEvent.click(screen.getByRole('button', { name: '选择生成模型' }));
+    expect(await screen.findByRole('button', { name: 'flux-2-ultra-image' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'seedream-legacy' })).not.toBeInTheDocument();
+
+    // 手动点选 QuWork 令 imageProviderTouched = true，随后删除 QuWork 验证自动回退可用渠道
+    fireEvent.click(screen.getByRole('button', { name: 'flux-2-ultra-image' }));
+    fireEvent.click(screen.getByRole('button', { name: '选择生成模型' }));
+    act(() => {
+      useCustomProvidersStore.setState({ providers: [] });
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '选择生成模型' })).toHaveTextContent('gpt-image-1');
+    });
+
+    // 2. 点击 AI 润色验证 loading 态与 LLM 真实润色提示
+    fireEvent.change(screen.getByLabelText('画面描述'), {
+      target: { value: '极简陶艺工作室' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /AI 润色/ }));
+    expect(screen.getByRole('button', { name: /AI 润色/ })).toBeDisabled();
+    expect(screen.getByText('润色中…')).toBeInTheDocument();
+
+    act(() => {
+      resolvePolish?.({
+        prompt: '自然侧窗光下的极简陶艺工作室，手工釉面质感，中画幅 50mm 镜头',
+        usedLlm: true,
+      });
+    });
+
+    await waitFor(() => {
+      expect((screen.getByLabelText('画面描述') as HTMLTextAreaElement).value).toContain(
+        '手工釉面质感',
+      );
+      expect(screen.getByRole('status')).toHaveTextContent('已由模型润色提示词');
+    });
+  });
+
+  it('支持失败记录一键重试生成、视频轮询手动停止/恢复以及画布与历史栏删除二次确认', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let retryCount = 0;
+    let pollCalls = 0;
+    const deletedIds: string[] = [];
+
+    mockedInvoke.mockImplementation(async (command, args) => {
+      if (command === 'list_media_generations') {
+        return [
+          makeImageItem({
+            id: 'img-failed-1',
+            status: 'failed',
+            progress: 0,
+            outputUrls: [],
+            thumbnailUrl: undefined,
+            prompt: '重试生图测试',
+            errorMessage: '上游限流 429',
+          }),
+          makeVideoItem({
+            id: 'vid-poll-ctrl',
+            status: 'running',
+            progress: 20,
+            outputUrls: [],
+            prompt: '可取消轮询的视频任务',
+          }),
+        ];
+      }
+      if (command === 'list_custom_providers') return [];
+      if (command === 'generate_image') {
+        retryCount += 1;
+        const input = (args as { input: GenerateImageInput }).input;
+        return makeImageItem({
+          id: 'img-retried-ok',
+          prompt: input.prompt,
+          status: 'succeeded',
+        });
+      }
+      if (command === 'poll_video_generation') {
+        pollCalls += 1;
+        return makeVideoItem({
+          id: 'vid-poll-ctrl',
+          status: 'running',
+          progress: 20 + pollCalls * 10,
+          outputUrls: [],
+          prompt: '可取消轮询的视频任务',
+        });
+      }
+      if (command === 'delete_media_generation') {
+        deletedIds.push((args as { id: string }).id);
+        return undefined;
+      }
+      return undefined;
+    });
+
+    render(<MediaStudioView />);
+    await waitFor(() => expect(screen.getByText('上游限流 429')).toBeInTheDocument());
+
+    // 1. 失败记录支持一键「重试生成」
+    fireEvent.click(screen.getByRole('button', { name: '重试生成' }));
+    await waitFor(() => {
+      expect(retryCount).toBe(1);
+      expect(screen.getByRole('status')).toHaveTextContent('重试成功');
+    });
+
+    // 2. 顶栏删除按钮触发 ConfirmDialog 二次确认
+    fireEvent.click(screen.getByRole('button', { name: '删除作品' }));
+    expect(deletedIds).toEqual([]);
+    const confirmHeading = await screen.findByText('确认删除图像作品？');
+    const confirmDialog = confirmHeading.closest('[role="dialog"]') as HTMLElement;
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: '删除' }));
+    await waitFor(() => {
+      expect(deletedIds).toEqual(['img-retried-ok']);
+    });
+
+    // 3. 切到视频任务，测试手动停止轮询与恢复轮询
+    fireEvent.click(screen.getByRole('tab', { name: /AI 生视频/ }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '停止自动轮询' })).toBeInTheDocument(),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '停止自动轮询' }));
+    expect(screen.getByText('已暂停自动轮询')).toBeInTheDocument();
+    const callsBeforeWait = pollCalls;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4500);
+    });
+    expect(pollCalls).toBe(callsBeforeWait);
+
+    // 点击「恢复自动轮询」立即触发刷新
+    fireEvent.click(screen.getByRole('button', { name: '恢复自动轮询' }));
+    await waitFor(() => {
+      expect(pollCalls).toBeGreaterThan(callsBeforeWait);
+    });
+  });
+
+  it('Lightbox 在单图与多变体混合画廊中支持左右按钮及 ArrowLeft/ArrowRight 跨作品翻页、首尾边界禁用且缩放态无裁切', async () => {
+    mockedInvoke.mockImplementation(async (command) => {
+      if (command === 'list_media_generations') {
+        return [
+          makeImageItem({
+            id: 'img-single-1',
+            prompt: '画廊作品一（单图）',
+            outputUrls: [SAMPLE_IMAGE_DATA_URL],
+            thumbnailUrl: SAMPLE_IMAGE_DATA_URL,
+          }),
+          makeImageItem({
+            id: 'img-multi-2',
+            prompt: '画廊作品二（双变体）',
+            outputUrls: [SAMPLE_IMAGE_DATA_URL, SAMPLE_IMAGE_2_DATA_URL],
+            thumbnailUrl: SAMPLE_IMAGE_DATA_URL,
+          }),
+          makeImageItem({
+            id: 'img-single-3',
+            prompt: '画廊作品三（单图）',
+            outputUrls: [SAMPLE_IMAGE_2_DATA_URL],
+            thumbnailUrl: SAMPLE_IMAGE_2_DATA_URL,
+          }),
+        ];
+      }
+      if (command === 'list_custom_providers') return [];
+      return undefined;
+    });
+
+    render(<MediaStudioView />);
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: /放大检视：画廊作品一（单图）/ }),
+      ).toBeInTheDocument(),
+    );
+
+    // 打开首张单图作品的灯箱：上一张边界禁用，下一张可用，显示「作品 1 / 3」
+    fireEvent.click(screen.getByRole('button', { name: /放大检视：画廊作品一（单图）/ }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('作品 1 / 3')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: '上一张' })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: '下一张' })).toBeEnabled();
+
+    // 放大模式下校验可滚动视口无 scale-[1.55] 居中裁切，且仍可按 ArrowRight 切到下一项作品
+    fireEvent.click(within(dialog).getByRole('button', { name: '放大画面' }));
+    const viewport = within(dialog).getByTestId('lightbox-image-viewport');
+    expect(viewport).toHaveClass('overflow-auto');
+    expect(viewport).not.toHaveClass('items-center');
+
+    // ArrowRight -> 进入作品二（第 1 变体），自动退出缩放
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    await waitFor(() => {
+      expect(within(dialog).getByText('作品 2 / 3')).toBeInTheDocument();
+      expect(within(dialog).getByText('1 / 2')).toBeInTheDocument();
+    });
+    expect(within(dialog).getByRole('button', { name: '上一张' })).toBeEnabled();
+
+    // ArrowRight -> 切到作品二第 2 变体
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    expect(within(dialog).getByText('2 / 2')).toBeInTheDocument();
+
+    // 点击「下一张」按钮 -> 进入末尾作品三（单图），下一张边界禁用
+    fireEvent.click(within(dialog).getByRole('button', { name: '下一张' }));
+    await waitFor(() => {
+      expect(within(dialog).getByText('作品 3 / 3')).toBeInTheDocument();
+      expect(within(dialog).getByRole('button', { name: '下一张' })).toBeDisabled();
+    });
+
+    // 在末尾作品再按 ArrowRight 保持边界不越界
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    expect(within(dialog).getByText('作品 3 / 3')).toBeInTheDocument();
+
+    // ArrowLeft -> 回到作品二（第 2 变体）
+    fireEvent.keyDown(window, { key: 'ArrowLeft' });
+    await waitFor(() => {
+      expect(within(dialog).getByText('作品 2 / 3')).toBeInTheDocument();
+      expect(within(dialog).getByText('2 / 2')).toBeInTheDocument();
+    });
+
+    // ArrowLeft -> 作品二第 1 变体；再 ArrowLeft -> 作品一（首边界禁用）
+    fireEvent.keyDown(window, { key: 'ArrowLeft' });
+    expect(within(dialog).getByText('1 / 2')).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'ArrowLeft' });
+    await waitFor(() => {
+      expect(within(dialog).getByText('作品 1 / 3')).toBeInTheDocument();
+      expect(within(dialog).getByRole('button', { name: '上一张' })).toBeDisabled();
+    });
   });
 });

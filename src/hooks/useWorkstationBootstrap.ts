@@ -26,13 +26,14 @@ import {
   sendDesktopNotification,
 } from '@/lib/workstation';
 import { now, uuid } from '@/lib/utils';
-import type { AutomationDueEvent } from '@/types/workstation';
+import type { AutomationTask } from '@/types/workstation';
 
 export interface WorkstationBootstrapOptions {
-  /** 可选：收到 `automation-due` 事件时的自定义执行回调（未传则记录运行日志并通知） */
-  onExecuteAutomation?: (event: AutomationDueEvent) => Promise<{
-    summary?: string;
-    conversationId?: string | null;
+  /** 收到 `automation-due` 事件时的真实任务执行器（通常注入 `executeAutomationTask`） */
+  onExecuteAutomation?: (task: AutomationTask) => Promise<{
+    ok: boolean;
+    summary: string;
+    conversationId: string | null;
   }>;
 }
 
@@ -108,63 +109,50 @@ export function useWorkstationBootstrap(options: WorkstationBootstrapOptions = {
       const offAutomation = await onAutomationDue(async (event) => {
         if (!active) return;
         const autoStore = useAutomationsStore.getState();
+        const existingTask = autoStore.tasks.find((t) => t.id === event.automationId);
+        const task: AutomationTask = existingTask ?? {
+          id: event.automationId,
+          name: event.name,
+          cronExpr: '',
+          prompt: event.prompt,
+          workspaceId: event.workspaceId ?? null,
+          agentProfileId: event.agentProfileId ?? null,
+          model: event.model ?? null,
+          enabled: true,
+          createdAt: now(),
+          updatedAt: now(),
+        };
+
+        if (onExecuteRef.current) {
+          try {
+            const result = await onExecuteRef.current(task);
+            await sendDesktopNotification(
+              result.ok ? `自动化完成：${task.name}` : `自动化失败：${task.name}`,
+              result.summary || (result.ok ? '任务已成功执行' : '执行失败'),
+            ).catch(() => {});
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            await sendDesktopNotification(
+              `自动化失败：${task.name}`,
+              message,
+            ).catch(() => {});
+          }
+          return;
+        }
+
+        // 未注入执行器时的降级兜底：明确标为失败而非伪造成功
         const runId = `arun_${uuid().slice(0, 8)}`;
         const startedAt = now();
-        autoStore.markRunning(event.automationId, true);
-
         await autoStore
           .recordRun({
             id: runId,
             automationId: event.automationId,
-            status: 'running',
+            status: 'failed',
             startedAt,
+            finishedAt: now(),
+            errorMessage: '未配置自动化任务执行器',
           })
           .catch(() => {});
-
-        try {
-          const result = onExecuteRef.current
-            ? await onExecuteRef.current(event)
-            : {
-                summary: `已触发定时任务「${event.name}」：${event.prompt.slice(0, 120)}`,
-                conversationId: null,
-              };
-
-          await autoStore
-            .recordRun({
-              id: runId,
-              automationId: event.automationId,
-              status: 'success',
-              startedAt,
-              finishedAt: now(),
-              summary: result.summary ?? '执行完成',
-              conversationId: result.conversationId ?? null,
-            })
-            .catch(() => {});
-
-          await sendDesktopNotification(
-            `自动化完成：${event.name}`,
-            result.summary ?? '任务已成功执行',
-          ).catch(() => {});
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          await autoStore
-            .recordRun({
-              id: runId,
-              automationId: event.automationId,
-              status: 'failed',
-              startedAt,
-              finishedAt: now(),
-              errorMessage: message,
-            })
-            .catch(() => {});
-
-          await sendDesktopNotification(
-            `自动化失败：${event.name}`,
-            message,
-          ).catch(() => {});
-        } finally {
-          autoStore.markRunning(event.automationId, false);
-        }
       });
       unlisteners.push(offAutomation);
     };

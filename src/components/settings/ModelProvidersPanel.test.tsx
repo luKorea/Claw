@@ -215,11 +215,18 @@ describe('ModelProvidersPanel', () => {
 
     // 点击「推理」筛选
     fireEvent.click(within(modal).getByRole('button', { name: '推理' }));
-    expect(within(modal).getByText('Claude Opus 4.8')).toBeInTheDocument();
+    expect(within(modal).getByText('Claude Opus 4.6')).toBeInTheDocument();
     expect(within(modal).queryByText('Claude Haiku 4.5')).not.toBeInTheDocument();
 
-    // 切回「全部」并点击绿色 + 恢复 claude-haiku-4-5-20251001
-    fireEvent.click(within(modal).getByRole('button', { name: '全部' }));
+    // 搜索无结果时展示「重置筛选」按钮，一键清空搜索词并切回「全部」
+    const searchInput = within(modal).getByPlaceholderText('搜索模型 ID 或系列名称…');
+    fireEvent.change(searchInput, { target: { value: 'definitely-no-match' } });
+    expect(within(modal).getByText('当前筛选条件下没有匹配的模型')).toBeInTheDocument();
+    fireEvent.click(within(modal).getByRole('button', { name: '重置筛选' }));
+    expect((searchInput as HTMLInputElement).value).toBe('');
+    expect(within(modal).getByText('Claude Haiku 4.5')).toBeInTheDocument();
+
+    // 点击绿色 + 恢复 claude-haiku-4-5-20251001
     fireEvent.click(
       within(modal).getByLabelText('添加模型 claude-haiku-4-5-20251001'),
     );
@@ -695,5 +702,135 @@ describe('ModelProvidersPanel', () => {
         'false',
       );
     });
+  });
+
+  it('AddProviderModal 支持 API Key 显隐切换、默认思考/工具开关、字段级红字校验与一步测试连接拉取模型', async () => {
+    const prevImpl = mockedInvoke.getMockImplementation();
+    mockedInvoke.mockImplementation(async (command, args) => {
+      if (command === 'list_custom_provider_models') {
+        return ['qwen3.8-flash', 'deepseek-v4-pro'];
+      }
+      if (command === 'test_custom_provider_chat') {
+        return {
+          endpoint: 'https://llm.quwork.cn/v1/chat/completions',
+          protocol: 'openai-compatible',
+          streamMode: 'auto',
+          hasText: true,
+          hasThinking: true,
+          preview: 'OK',
+        };
+      }
+      return prevImpl ? prevImpl(command, args) : undefined;
+    });
+
+    render(<ModelProvidersPanel />);
+
+    fireEvent.click(await screen.findByRole('button', { name: '添加' }));
+    const dialog = await screen.findByRole('dialog');
+
+    // 选择通用自定义服务商 -> 默认开启深度思考与工具调用，并展示即时校验红字而非静默禁用
+    fireEvent.click(within(dialog).getByRole('button', { name: /自定义服务商/ }));
+    expect(within(dialog).getByLabelText('支持深度思考')).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+    expect(within(dialog).getByLabelText('支持工具调用')).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+    expect(within(dialog).getByText(/请填写服务商名称/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/请填写 API 地址/)).toBeInTheDocument();
+
+    // API Key 显隐切换按钮正常工作
+    const keyInput = within(dialog).getByLabelText(/API 密钥/) as HTMLInputElement;
+    expect(keyInput.type).toBe('password');
+    fireEvent.click(within(dialog).getByLabelText('显示密钥'));
+    expect(keyInput.type).toBe('text');
+
+    // 填写中转站地址与 Key 并一键「测试连接并拉取模型」
+    fireEvent.change(within(dialog).getByLabelText('服务商名称'), {
+      target: { value: 'QuWork 中转' },
+    });
+    fireEvent.change(within(dialog).getByLabelText('API 地址 (Base URL)'), {
+      target: { value: 'https://llm.quwork.cn' },
+    });
+    fireEvent.change(keyInput, { target: { value: 'sk-quwork-test' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '测试连接并拉取模型' }));
+
+    expect(await within(dialog).findByText(/连接正常.*已拉取 2 个模型/)).toBeInTheDocument();
+    expect(
+      (within(dialog).getByLabelText(/初始模型列表/) as HTMLInputElement).value,
+    ).toContain('qwen3.8-flash');
+  });
+
+  it('自定义服务商未配 Key 显示「未配 Key」而非 ON，编辑未保存提示离开确认，且搜索空状态与管理弹窗删最后模型弹窗内报错', async () => {
+    const unconfiguredProvider = makeCustomProvider(
+      {
+        name: 'NoKeyRelay',
+        protocol: 'openai-compatible',
+        baseUrl: 'https://relay.example.com/v1',
+        modelIds: ['qwen3.8-flash'],
+        selectedModelId: 'qwen3.8-flash',
+        supportsThinking: true,
+        supportsTools: true,
+        streamMode: 'auto',
+      },
+      'custom:nokey',
+    );
+
+    const prevImpl = mockedInvoke.getMockImplementation();
+    mockedInvoke.mockImplementation(async (command, args) => {
+      if (command === 'list_custom_providers') {
+        return [unconfiguredProvider];
+      }
+      if (command === 'get_api_key_status') {
+        const provider = (args as { provider: string }).provider;
+        if (provider === 'custom:nokey') {
+          return { configured: false, preview: null, metadataKnown: true };
+        }
+      }
+      return prevImpl ? prevImpl(command, args) : undefined;
+    });
+
+    render(<ModelProvidersPanel />);
+
+    // 侧栏显示「未配 Key」，绝不误显 ON
+    const sidebar = screen.getByTestId('model-providers-panel').querySelector('aside')!;
+    const nokeyBtn = await within(sidebar).findByRole('button', { name: /NoKeyRelay/ });
+    expect(nokeyBtn).toHaveTextContent('未配 Key');
+    expect(within(nokeyBtn).queryByText('ON')).not.toBeInTheDocument();
+
+    fireEvent.click(nokeyBtn);
+    expect(await screen.findByRole('heading', { name: 'NoKeyRelay' })).toBeInTheDocument();
+
+    // 模型搜索无命中时展示空状态与「清空搜索」按钮
+    fireEvent.change(screen.getByPlaceholderText('筛选模型…'), {
+      target: { value: 'non-existent-model' },
+    });
+    expect(screen.getByText(/未找到匹配「non-existent-model」的模型/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '清空搜索' }));
+    expect(screen.getByTestId('model-row-qwen3.8-flash')).toBeInTheDocument();
+
+    // 管理弹窗移除最后一个模型时直接在弹窗内展示错误提示
+    fireEvent.click(screen.getByRole('button', { name: '管理' }));
+    const modal = await screen.findByTestId('manage-models-modal');
+    fireEvent.click(within(modal).getByLabelText('移除模型 qwen3.8-flash'));
+    expect(
+      await within(modal).findByText('至少保留一个模型，无法移除最后一个模型'),
+    ).toBeInTheDocument();
+    // 关闭管理弹窗
+    fireEvent.keyDown(modal, { key: 'Escape' });
+
+    // 修改 Base URL 出现未保存提醒条，切换至 OpenAI 时弹出离开确认
+    fireEvent.change(screen.getByLabelText('API Base URL'), {
+      target: { value: 'https://relay-v2.example.com/v1' },
+    });
+    expect(screen.getByTestId('unsaved-provider-meta-banner')).toBeInTheDocument();
+
+    fireEvent.click(within(sidebar).getByRole('button', { name: /OpenAI/ }));
+    const leaveDialog = await screen.findByRole('dialog');
+    expect(leaveDialog).toHaveTextContent('存在未保存的服务商配置修改');
+    fireEvent.click(within(leaveDialog).getByRole('button', { name: '放弃修改并切换' }));
+    expect(await screen.findByRole('heading', { name: 'OpenAI' })).toBeInTheDocument();
   });
 });

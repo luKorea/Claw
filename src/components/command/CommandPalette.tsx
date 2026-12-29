@@ -23,8 +23,9 @@ import {
 } from 'lucide-react';
 
 import { useConversations } from '@/hooks/useConversations';
-import { useChat } from '@/hooks/useChat';
+import { cancelActiveChatStream, useChat } from '@/hooks/useChat';
 import { useAgentsStore } from '@/stores/agents';
+import { useChatStore } from '@/stores/chat';
 import { useKnowledgeStore } from '@/stores/knowledge';
 import { useMediaStore } from '@/stores/media';
 import { useSettingsStore } from '@/stores/settings';
@@ -84,6 +85,54 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
   const knowledgeBases = useKnowledgeStore((s) => s.knowledgeBases);
   const theme = useSettingsStore((s) => s.theme);
   const setTheme = useSettingsStore((s) => s.setTheme);
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() => {
+    if (typeof document !== 'undefined' && document.documentElement.classList.contains('dark')) {
+      return true;
+    }
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      return window.matchMedia('(prefers-color-scheme: dark)').matches;
+    }
+    return false;
+  });
+
+  useEffect(() => {
+    if (theme !== 'system') return;
+    const sync = () => {
+      const domDark =
+        typeof document !== 'undefined' &&
+        document.documentElement.classList.contains('dark');
+      const mediaDark =
+        typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+          ? window.matchMedia('(prefers-color-scheme: dark)').matches
+          : false;
+      setSystemPrefersDark(domDark || mediaDark);
+    };
+    sync();
+    const mq =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: dark)')
+        : null;
+    if (mq && typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', sync);
+    }
+    let observer: MutationObserver | null = null;
+    if (typeof document !== 'undefined' && typeof MutationObserver !== 'undefined') {
+      observer = new MutationObserver(sync);
+      observer.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class'],
+      });
+    }
+    return () => {
+      if (mq && typeof mq.removeEventListener === 'function') {
+        mq.removeEventListener('change', sync);
+      }
+      observer?.disconnect();
+    };
+  }, [theme, open]);
+
+  const isEffectiveDark =
+    theme === 'dark' ? true : theme === 'light' ? false : systemPrefersDark;
 
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -164,6 +213,9 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
         icon: MessageSquarePlusIcon,
         keywords: 'new chat 新建 会话 对话',
         onSelect: async () => {
+          if (useChatStore.getState().isStreaming) {
+            cancelActiveChatStream();
+          }
           setActiveNavView('chat');
           await conv.createNew({
             workspaceId: activeWorkspaceId,
@@ -292,10 +344,10 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
       {
         id: 'action-theme',
         group: '快速操作',
-        label: theme === 'dark' ? '切换到浅色主题' : '切换到深色主题',
-        icon: theme === 'dark' ? SunIcon : MoonIcon,
+        label: isEffectiveDark ? '切换到浅色主题' : '切换到深色主题',
+        icon: isEffectiveDark ? SunIcon : MoonIcon,
         keywords: 'theme dark light 主题 深色 浅色',
-        onSelect: () => setTheme(theme === 'dark' ? 'light' : 'dark'),
+        onSelect: () => setTheme(isEffectiveDark ? 'light' : 'dark'),
       },
       {
         id: 'action-settings',
@@ -318,6 +370,9 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
       icon: SearchIcon,
       keywords: hit.snippet,
       onSelect: async () => {
+        if (useChatStore.getState().isStreaming) {
+          cancelActiveChatStream();
+        }
         setActiveNavView('chat');
         await conv.selectConversation(hit.conversationId);
       },
@@ -335,6 +390,9 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
         icon: MessageSquareIcon,
         keywords: `${c.title} ${c.model}`,
         onSelect: async () => {
+          if (useChatStore.getState().isStreaming) {
+            cancelActiveChatStream();
+          }
           setActiveNavView('chat');
           await conv.selectConversation(c.id);
         },
@@ -450,7 +508,7 @@ export function CommandPalette({ onOpenSettings }: CommandPaletteProps) {
     setSpotlightPreviewOpen,
     setTheme,
     skills,
-    theme,
+    isEffectiveDark,
     toggleRightCanvas,
     toggleSkill,
     workspaces,

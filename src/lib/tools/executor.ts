@@ -1,4 +1,5 @@
 import { tauriInvoke } from '@/lib/tauri-bridge';
+import { getApiKey } from '@/lib/keyring';
 import { callMcpTool } from '@/lib/mcp';
 import { buildArtifactFromToolInput } from '@/lib/artifacts';
 import {
@@ -13,6 +14,8 @@ import {
   webSearch,
 } from '@/lib/workstation';
 import { uuid } from '@/lib/utils';
+import { useSettingsStore } from '@/stores/settings';
+import { useToolsStore } from '@/stores/tools';
 import type { McpTool } from '@/types/mcp';
 import type { ToolDefinition, ToolParameters } from '@/types/tool';
 import type {
@@ -228,15 +231,37 @@ export async function executeBuiltinTool(
           options.workspaceRoot,
         );
         const content = String(raw.content ?? '');
-        const result = await tauriInvoke<{ path: string; bytes_written: number }>(
-          'write_text_file',
-          { path, content },
-        );
+        const invokeArgs: Record<string, unknown> = { path, content };
+        if (options.workspaceRoot !== undefined) {
+          invokeArgs.workspaceRoot = options.workspaceRoot;
+        }
+        if (options.conversationId !== undefined) {
+          invokeArgs.conversationId = options.conversationId;
+        }
+        if (options.messageId !== undefined) {
+          invokeArgs.messageId = options.messageId;
+        }
+        if (options.toolUseId !== undefined) {
+          invokeArgs.toolUseId = options.toolUseId;
+        }
+        const result = await tauriInvoke<{
+          path: string;
+          bytes_written: number;
+          checkpoint_id?: string | null;
+          checkpointId?: string | null;
+          diff?: string | null;
+        }>('write_text_file', invokeArgs);
+        const checkpointId = result.checkpoint_id ?? result.checkpointId ?? null;
+        if (checkpointId) {
+          options.onCheckpointCreated?.(checkpointId, result.path, result.diff ?? '');
+        }
         return {
           ok: true,
-          content: JSON.stringify(
-            { path: result.path, bytes_written: result.bytes_written },
-          ),
+          content: JSON.stringify({
+            path: result.path,
+            bytes_written: result.bytes_written,
+            ...(checkpointId ? { checkpoint_id: checkpointId } : {}),
+          }),
         };
       }
       case 'edit_file': {
@@ -317,6 +342,14 @@ export async function executeBuiltinTool(
         };
       }
       case 'web_fetch': {
+        const settingsState = useSettingsStore.getState();
+        const toolsState = useToolsStore.getState();
+        if (!settingsState.webFetchEnabled || toolsState.disabled.includes('web_fetch')) {
+          return {
+            ok: false,
+            content: '网页抓取工具 (web_fetch) 已在设置中禁用',
+          };
+        }
         const raw = asRecord(input);
         const url = String(raw.url ?? '');
         const maxChars = asOptionalNumber(raw.max_chars) ?? asOptionalNumber(raw.maxChars);
@@ -326,10 +359,31 @@ export async function executeBuiltinTool(
       case 'web_search': {
         const raw = asRecord(input);
         const query = String(raw.query ?? '');
+        const settingsState = useSettingsStore.getState();
         const maxResults =
-          asOptionalNumber(raw.max_results) ?? asOptionalNumber(raw.maxResults);
-        const hits = await webSearch(query, maxResults);
-        return { ok: true, content: JSON.stringify({ query, hits }, null, 2) };
+          asOptionalNumber(raw.max_results) ??
+          asOptionalNumber(raw.maxResults) ??
+          settingsState.webSearchMaxResults;
+        const provider = settingsState.webSearchProvider;
+        let apiKey: string | undefined;
+        if (provider !== 'duckduckgo') {
+          try {
+            const stored = await getApiKey(`web_search_${provider}`);
+            if (stored?.trim()) apiKey = stored.trim();
+          } catch {
+            // 未在安全存储配置时回退兼容旧字段（如有）
+          }
+          if (!apiKey && settingsState.webSearchApiKey.trim()) {
+            apiKey = settingsState.webSearchApiKey.trim();
+          }
+        }
+        const baseUrl = settingsState.webSearchBaseUrl.trim() || undefined;
+        const hits = await webSearch(query, maxResults, {
+          provider,
+          apiKey,
+          baseUrl,
+        });
+        return { ok: true, content: JSON.stringify({ query, provider, hits }, null, 2) };
       }
       case 'kb_search': {
         const raw = asRecord(input);

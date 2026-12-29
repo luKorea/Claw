@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 
@@ -30,6 +30,12 @@ import type {
 } from '@/types/workstation';
 
 const mockedInvoke = vi.mocked(invoke);
+
+const executeAutomationTaskMock = vi.hoisted(() => vi.fn());
+
+vi.mock('@/lib/automation-runner', () => ({
+  executeAutomationTask: (...args: unknown[]) => executeAutomationTaskMock(...args),
+}));
 
 const DEMO_WORKSPACE: Workspace = {
   id: 'ws_1',
@@ -345,15 +351,28 @@ describe('Claw 2.0 Studio Views', () => {
       expect(await screen.findByText('Rust 内核审计员')).toBeInTheDocument();
     });
 
-    it('切换到 SKILL.md 技能库可查看正文并新建 Skill', async () => {
+    it('切换到 SKILL.md 技能库以 Markdown 渲染正文，支持新建（不手拼 YAML frontmatter）、编辑与二次确认删除，切 Tab 同步 activeNavView', async () => {
+      const deletedPaths: string[] = [];
+      const baseImpl = mockedInvoke.getMockImplementation();
+      mockedInvoke.mockImplementation(async (cmd, args) => {
+        if (cmd === 'delete_local_skill') {
+          deletedPaths.push((args as { path: string }).path);
+          return undefined;
+        }
+        return baseImpl ? baseImpl(cmd, args) : undefined;
+      });
+
       useWorkstationStore.setState({ activeNavView: 'skills' });
       render(<AgentsSkillsView />);
 
       expect(await screen.findByRole('heading', { name: 'code-review' })).toBeInTheDocument();
       expect(screen.getByText('sql-tuning')).toBeInTheDocument();
       expect(screen.getByText('react-rules')).toBeInTheDocument();
-      expect(await screen.findByText(/检查类型安全与边界条件/)).toBeInTheDocument();
+      // Skill 详情由 Markdown 渲染为真正的 <h1> 标题而非纯文本 <pre>
+      expect(await screen.findByRole('heading', { name: 'Code Review' })).toBeInTheDocument();
+      expect(screen.getByText(/检查类型安全与边界条件/)).toBeInTheDocument();
 
+      // 1. 新建 Skill：只传纯正文，不手拼 YAML frontmatter
       fireEvent.click(screen.getByRole('button', { name: '新建 Skill' }));
       const dialog = screen.getByRole('dialog');
       fireEvent.change(within(dialog).getByLabelText('Skill 名称 (kebab-case)'), {
@@ -368,9 +387,45 @@ describe('Claw 2.0 Studio Views', () => {
         expect(mockedInvoke).toHaveBeenCalledWith('save_local_skill', {
           name: 'api-contract',
           description: '接口契约校验规范',
-          body: expect.stringContaining('name: api-contract'),
+          body: expect.stringContaining('## 目标'),
           workspaceRoot: '/Users/dev/claw-client',
         });
+      });
+      const saveCall = mockedInvoke.mock.calls.find(([cmd]) => cmd === 'save_local_skill');
+      const savedBody = (saveCall?.[1] as { body: string }).body;
+      expect(savedBody.trimStart().startsWith('---')).toBe(false);
+
+      // 2. 编辑已有 Skill
+      fireEvent.click(screen.getByRole('button', { name: /编辑 Skill/ }));
+      const editDialog = await screen.findByRole('dialog');
+      fireEvent.change(within(editDialog).getByLabelText('触发描述'), {
+        target: { value: '更新后的契约校验规范' },
+      });
+      fireEvent.click(within(editDialog).getByRole('button', { name: '保存修改' }));
+      await waitFor(() => {
+        expect(mockedInvoke).toHaveBeenCalledWith(
+          'save_local_skill',
+          expect.objectContaining({
+            description: '更新后的契约校验规范',
+          }),
+        );
+      });
+
+      // 3. 删除 Skill 需二次确认
+      fireEvent.click(screen.getByRole('button', { name: /删除 Skill/ }));
+      expect(deletedPaths).toEqual([]);
+      const confirmDialog = await screen.findByRole('dialog');
+      fireEvent.click(within(confirmDialog).getByRole('button', { name: '删除' }));
+      await waitFor(() => {
+        expect(deletedPaths).toHaveLength(1);
+      });
+
+      // 4. 切回 Agent 角色 Tab 同步更新 activeNavView（Radix TabsTrigger 在 mouseDown 切换）
+      const agentsTab = screen.getByRole('tab', { name: /Agent 角色/ });
+      fireEvent.mouseDown(agentsTab, { button: 0 });
+      fireEvent.click(agentsTab);
+      await waitFor(() => {
+        expect(useWorkstationStore.getState().activeNavView).toBe('agents');
       });
     });
   });
@@ -418,7 +473,24 @@ describe('Claw 2.0 Studio Views', () => {
       });
     });
 
-    it('展示文档列表、支持导入路径并执行混合检索测试', async () => {
+    it('展示文档列表、收口导入按钮、切库清空检索结果、仅展示真实本地检索引擎 local-hybrid-fts5', async () => {
+      const secondKb: KnowledgeBase = {
+        id: 'kb_2',
+        name: '产品设计规范',
+        description: '视觉与交互规范',
+        embeddingModel: 'local-hybrid-fts5',
+        documentCount: 0,
+        chunkCount: 0,
+        createdAt: 1500,
+        updatedAt: 2500,
+      };
+      useKnowledgeStore.setState({
+        knowledgeBases: [...DEMO_KBS, secondKb],
+        documentsByKb: { kb_1: DEMO_DOCS, kb_2: [] },
+        selectedKbIds: ['kb_1'],
+        hydrated: true,
+      });
+
       render(<KnowledgeView />);
 
       expect(screen.getAllByText('Claw 工程手册').length).toBeGreaterThan(0);
@@ -441,8 +513,24 @@ describe('Claw 2.0 Studio Views', () => {
       expect(await screen.findByText('3.45')).toBeInTheDocument();
       expect(screen.getByText(/支持只读、询问/)).toBeInTheDocument();
 
-      // 浏览器模式导入弹窗
-      fireEvent.click(screen.getByRole('button', { name: '导入本地文件/目录' }));
+      // 切换左侧知识库时自动清空 lastSearchHits
+      fireEvent.click(screen.getByRole('button', { name: /^产品设计规范/ }));
+      await waitFor(() => {
+        expect(useKnowledgeStore.getState().lastSearchHits).toEqual([]);
+        expect(screen.queryByText('3.45')).not.toBeInTheDocument();
+      });
+
+      // 新建知识库弹窗仅诚实展示 local-hybrid-fts5，无误导性远程向量选项
+      fireEvent.click(screen.getByRole('button', { name: '新建知识库' }));
+      const createDialog = screen.getByRole('dialog');
+      expect(within(createDialog).getByText('local-hybrid-fts5')).toBeInTheDocument();
+      expect(within(createDialog).queryByText(/nomic-embed-text/)).not.toBeInTheDocument();
+      expect(within(createDialog).queryByText(/text-embedding-3-small/)).not.toBeInTheDocument();
+      fireEvent.click(within(createDialog).getByRole('button', { name: '取消' }));
+
+      // 切回 kb_1 并通过收口后的「导入文件」触发导入
+      fireEvent.click(screen.getByRole('button', { name: /^Claw 工程手册/ }));
+      fireEvent.click(screen.getByRole('button', { name: '导入文件' }));
       const dialog = screen.getByRole('dialog');
       fireEvent.click(within(dialog).getByRole('button', { name: '开始切片索引' }));
 
@@ -477,16 +565,30 @@ describe('Claw 2.0 Studio Views', () => {
           const prev = useMemoriesStore.getState().memories.find((m) => m.id === input.id)!;
           return { ...prev, ...input, updatedAt: 6000 };
         }
+        if (cmd === 'toggle_memory_pin') {
+          const a = args as { id: string; pinned: boolean };
+          const prev = useMemoriesStore.getState().memories.find((m) => m.id === a.id)!;
+          return { ...prev, pinned: a.pinned, updatedAt: 6500 };
+        }
         if (cmd === 'delete_memory') return undefined;
         return undefined;
       });
     });
 
-    it('支持范围筛选、内联新增、开关切换与内联编辑', async () => {
+    it('支持范围筛选、内联新增、持久化置顶、开关切换、内联编辑与无工作区作用域拦截', async () => {
       render(<MemoryView />);
 
       expect(screen.getByText('默认使用中文回复并保持严格 TypeScript 类型')).toBeInTheDocument();
       expect(screen.getByText('知识库采用本机 SQLite FTS5 混合检索架构')).toBeInTheDocument();
+
+      // 持久化置顶调用 togglePin(id, true)
+      fireEvent.click(screen.getByRole('button', { name: '置顶记忆 mem_1' }));
+      await waitFor(() => {
+        expect(mockedInvoke).toHaveBeenCalledWith('toggle_memory_pin', {
+          id: 'mem_1',
+          pinned: true,
+        });
+      });
 
       // 按全局筛选
       fireEvent.click(screen.getByRole('button', { name: '全局记忆' }));
@@ -533,11 +635,19 @@ describe('Claw 2.0 Studio Views', () => {
           }),
         });
       });
+
+      // 无工作区时禁止切换到 workspace 作用域并给出提示
+      act(() => {
+        useWorkspacesStore.setState({ workspaces: [], activeWorkspaceId: null });
+      });
+      fireEvent.click(screen.getByRole('button', { name: '当前工作区' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(/未绑定激活工作区/);
     });
   });
 
   describe('AutomationsView', () => {
     beforeEach(() => {
+      executeAutomationTaskMock.mockReset();
       useAutomationsStore.setState({
         tasks: DEMO_TASKS,
         runs: DEMO_RUNS,
@@ -547,18 +657,39 @@ describe('Claw 2.0 Studio Views', () => {
       mockedInvoke.mockImplementation(async (cmd, args) => {
         if (cmd === 'list_configured_providers') return [];
         if (cmd === 'list_custom_providers') return [];
-        if (cmd === 'record_automation_run') {
-          const input = (args as { input: Record<string, unknown> }).input;
+        if (cmd === 'list_automations') return DEMO_TASKS;
+        if (cmd === 'list_automation_runs') return DEMO_RUNS;
+        if (cmd === 'get_conversation') {
+          const id = (args as { id: string }).id;
           return {
-            id: String(input.id ?? 'arun_new'),
-            automationId: String(input.automationId),
-            status: input.status,
-            startedAt: Number(input.startedAt ?? 100),
-            finishedAt: input.finishedAt ?? null,
-            summary: input.summary ?? null,
-            conversationId: input.conversationId ?? null,
-            errorMessage: input.errorMessage ?? null,
+            id,
+            title: '每日仓库巡检 · 自动执行',
+            model: 'claude-sonnet-4-6',
+            system_prompt: null,
+            thinking_enabled: 0,
+            thinking_budget: null,
+            workspace_id: 'ws_1',
+            agent_profile_id: 'agent_arch',
+            created_at: 2000,
+            updated_at: 3200,
           };
+        }
+        if (cmd === 'list_messages') {
+          return [
+            {
+              id: 'msg_auto_1',
+              conversation_id: 'conv_auto_live',
+              parent_id: null,
+              role: 'assistant',
+              content: JSON.stringify([{ type: 'text', text: '真实巡检报告正文' }]),
+              thinking: null,
+              tool_calls: null,
+              tool_results: null,
+              model: 'claude-sonnet-4-6',
+              usage: null,
+              created_at: 3000,
+            },
+          ];
         }
         if (cmd === 'upsert_automation') {
           const input = (args as { input: Record<string, unknown> }).input;
@@ -572,12 +703,17 @@ describe('Claw 2.0 Studio Views', () => {
             updatedAt: 5000,
           };
         }
-        if (cmd === 'send_desktop_notification') return undefined;
         return undefined;
       });
     });
 
-    it('展示任务卡片与运行时间线，支持预设创建和立即运行', async () => {
+    it('展示任务卡片与运行时间线，点击立即运行调用真实 executeAutomationTask 并可跳转关联会话', async () => {
+      executeAutomationTaskMock.mockResolvedValue({
+        ok: true,
+        summary: '真实 Agent 巡检完成：全部检查通过',
+        conversationId: 'conv_auto_live',
+      });
+
       render(<AutomationsView />);
 
       expect(screen.getAllByText('每日仓库巡检').length).toBeGreaterThan(0);
@@ -585,15 +721,20 @@ describe('Claw 2.0 Studio Views', () => {
       expect(screen.getByText('0 9 * * 1-5')).toBeInTheDocument();
       expect(screen.getByText('仓库无未提交冲突，全部单测绿灯。')).toBeInTheDocument();
 
-      // 立即运行
+      // 立即运行调用真实 executeAutomationTask
       fireEvent.click(screen.getByRole('button', { name: '立即运行' }));
       await waitFor(() => {
-        expect(mockedInvoke).toHaveBeenCalledWith('record_automation_run', {
-          input: expect.objectContaining({
-            automationId: 'auto_1',
-            status: 'success',
-          }),
-        });
+        expect(executeAutomationTaskMock).toHaveBeenCalledWith(DEMO_TASKS[0]);
+        expect(screen.getByRole('status')).toHaveTextContent(
+          '真实 Agent 巡检完成：全部检查通过',
+        );
+      });
+
+      // 点击打开关联会话可真正跳转到 chat 并载入对话
+      fireEvent.click(screen.getByRole('button', { name: /打开关联会话/ }));
+      await waitFor(() => {
+        expect(useWorkstationStore.getState().activeNavView).toBe('chat');
+        expect(useConversationsStore.getState().currentId).toBe('conv_auto_live');
       });
 
       // 新建自动化并选择快捷预设
@@ -628,17 +769,25 @@ describe('Claw 2.0 Studio Views', () => {
       });
     });
 
-    it('渲染 4 个 KPI 卡片、SVG 趋势图并支持切换时间范围与表格排序', async () => {
+    it('渲染 4 个 KPI 卡片（含修正后的缓存命中率公式）、可键盘聚焦 SVG 趋势图并支持切换时间范围与表格排序高亮', async () => {
       render(<AnalyticsView />);
 
       expect(await screen.findByText('160.0k')).toBeInTheDocument();
       expect(screen.getAllByText('24').length).toBeGreaterThanOrEqual(2);
       expect(screen.getByText('30.0k')).toBeInTheDocument();
+      // 30_000 / (120_000 + 30_000) = 20.0%
+      expect(screen.getByText(/缓存命中率 20\.0%/)).toBeInTheDocument();
       expect(screen.getByRole('img', { name: '每日 Input 与 Output Token 柱状图' })).toBeInTheDocument();
       expect(screen.getByText('Claude Sonnet 4.6')).toBeInTheDocument();
       expect(screen.getByText('MiniMax M2.7')).toBeInTheDocument();
 
-      // 切换时间范围
+      // SVG 柱状图支持键盘焦点展示当日明细
+      const firstBar = screen.getByRole('button', { name: /2026-12-26/ });
+      expect(firstBar).toHaveAttribute('tabindex', '0');
+      fireEvent.focus(firstBar);
+      expect(screen.getByText('2026-12-26')).toBeInTheDocument();
+
+      // 切换时间范围（全部传 undefined）
       fireEvent.click(screen.getByRole('button', { name: '近 30 天' }));
       await waitFor(() => {
         expect(mockedInvoke).toHaveBeenCalledWith('get_usage_analytics', { days: 30 });
@@ -649,8 +798,14 @@ describe('Claw 2.0 Studio Views', () => {
         expect(mockedInvoke).toHaveBeenCalledWith('get_usage_analytics');
       });
 
-      // 点击表头排序切换
-      fireEvent.click(screen.getByRole('button', { name: /请求数/ }));
+      // 点击表头排序切换并验证 aria-sort 高亮升降序
+      const requestsBtn = screen.getByRole('button', { name: /请求数/ });
+      const requestsTh = requestsBtn.closest('th');
+      expect(requestsTh).toHaveAttribute('aria-sort', 'none');
+      fireEvent.click(requestsBtn);
+      expect(requestsTh).toHaveAttribute('aria-sort', 'descending');
+      fireEvent.click(requestsBtn);
+      expect(requestsTh).toHaveAttribute('aria-sort', 'ascending');
       const rows = screen.getAllByRole('row');
       expect(rows.length).toBeGreaterThan(2);
     });

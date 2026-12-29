@@ -13,6 +13,7 @@ import {
   ImageIcon,
   KeyRoundIcon,
   LinkIcon,
+  ListIcon,
   MinusIcon,
   PlayIcon,
   PlusIcon,
@@ -23,10 +24,12 @@ import {
   Trash2Icon,
   WrenchIcon,
   XCircleIcon,
+  XIcon,
 } from 'lucide-react';
 
 import { useSettings } from '@/hooks/useSettings';
 import { LISTABLE_PROVIDERS_FRONTEND, useModels } from '@/hooks/useModels';
+import { openExternalUrl } from '@/lib/external-links';
 import { isProviderDisabled } from '@/lib/model-routing';
 import { useProviderKeysStore } from '@/stores/providerKeys';
 import { useSettingsStore } from '@/stores/settings';
@@ -115,6 +118,11 @@ interface ConnectivityStatus {
 }
 
 const LOCAL_RUNTIMES: readonly LocalModelRuntime[] = ['ollama', 'lmstudio'];
+const LOCAL_LOOPBACK_URL_RE = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])/i;
+
+function isLocalLoopbackUrl(url: string): boolean {
+  return LOCAL_LOOPBACK_URL_RE.test(url.trim());
+}
 
 function isLocalSelection(id: SelectionId): id is `local:${LocalModelRuntime}` {
   return id.startsWith('local:');
@@ -274,6 +282,12 @@ export function ModelProvidersPanel() {
   const [selectedId, setSelectedId] = useState<SelectionId>('anthropic');
   const [searchQuery, setSearchQuery] = useState('');
   const [addModalOpen, setAddModalOpen] = useState(false);
+  const [narrowListOpen, setNarrowListOpen] = useState(false);
+  const [customKeyConfigured, setCustomKeyConfigured] = useState<
+    Record<string, boolean>
+  >({});
+  const [customDetailDirty, setCustomDetailDirty] = useState(false);
+  const [pendingSelection, setPendingSelection] = useState<SelectionId | null>(null);
 
   const [localDiscoveries, setLocalDiscoveries] = useState<LocalModelDiscovery[]>([]);
   const [scanningLocal, setScanningLocal] = useState(false);
@@ -281,6 +295,50 @@ export function ModelProvidersPanel() {
   useEffect(() => {
     if (!customHydrated) void hydrateCustom();
   }, [customHydrated, hydrateCustom]);
+
+  // 同步全部自定义服务商的密钥配置状态，确保侧栏徽章同时校验 enabled && configured
+  useEffect(() => {
+    if (customProviders.length === 0) {
+      setCustomKeyConfigured({});
+      return;
+    }
+    let active = true;
+    void Promise.all(
+      customProviders.map(async (provider) => {
+        if (isLocalLoopbackUrl(provider.baseUrl)) {
+          return [provider.id, true] as const;
+        }
+        try {
+          const status = await getApiKeyStatus(provider.id);
+          return [provider.id, Boolean(status?.configured)] as const;
+        } catch {
+          return [provider.id, false] as const;
+        }
+      }),
+    ).then((entries) => {
+      if (!active) return;
+      setCustomKeyConfigured(Object.fromEntries(entries));
+    });
+    return () => {
+      active = false;
+    };
+  }, [customProviders]);
+
+  const requestSelect = useCallback(
+    (nextId: SelectionId) => {
+      if (nextId === selectedId) {
+        setNarrowListOpen(false);
+        return;
+      }
+      if (isCustomProviderId(selectedId) && customDetailDirty) {
+        setPendingSelection(nextId);
+        return;
+      }
+      setSelectedId(nextId);
+      setNarrowListOpen(false);
+    },
+    [customDetailDirty, selectedId],
+  );
 
   const scanLocalRuntimes = useCallback(async () => {
     setScanningLocal(true);
@@ -396,15 +454,42 @@ export function ModelProvidersPanel() {
     setSelectedId(created.id);
   };
 
+  const selectedDisplayLabel = useMemo(() => {
+    if (isStaticProviderId(selectedId)) return BUILTIN_PROVIDER_META[selectedId].label;
+    if (isLocalSelection(selectedId)) {
+      const rt = selectedId.slice('local:'.length) as LocalModelRuntime;
+      return LOCAL_RUNTIME_META[rt].label;
+    }
+    return selectedCustomProvider?.name ?? '模型服务';
+  }, [selectedCustomProvider, selectedId]);
+
   return (
     <div
-      className="grid h-full min-h-0 flex-1 grid-cols-[236px_minmax(0,1fr)] overflow-hidden"
+      className="@container flex h-full min-h-0 flex-1 overflow-hidden"
       data-testid="model-providers-panel"
     >
-      {/* Left Column: Unified Provider List (236px) */}
-      <aside className="flex min-h-0 flex-col border-r bg-surface-subtle/50">
-        <div className="border-b p-2.5">
-          <div className="relative">
+      <div className="relative grid h-full min-h-0 flex-1 grid-cols-1 overflow-hidden @[560px]:grid-cols-[188px_minmax(0,1fr)] @[760px]:grid-cols-[236px_minmax(0,1fr)]">
+        {/* 窄屏遮罩 */}
+      {narrowListOpen && (
+        <button
+          type="button"
+          aria-label="关闭模型服务商列表"
+          onClick={() => setNarrowListOpen(false)}
+          className="absolute inset-0 z-20 bg-black/25 @[560px]:hidden"
+        />
+      )}
+
+      {/* Left Column: Unified Provider List (narrow drawer <560px, 184px 560-760px, 236px 760px+) */}
+      <aside
+        className={cn(
+          'flex min-h-0 flex-col border-r bg-surface-subtle/95 transition-transform duration-200 @[560px]:static @[560px]:z-auto @[560px]:w-auto @[560px]:translate-x-0 @[560px]:bg-surface-subtle/50',
+          narrowListOpen
+            ? 'absolute inset-y-0 left-0 z-30 w-60 translate-x-0 shadow-lg'
+            : 'absolute inset-y-0 left-0 z-30 w-60 -translate-x-full @[560px]:translate-x-0',
+        )}
+      >
+        <div className="flex items-center gap-1.5 border-b p-2.5">
+          <div className="relative min-w-0 flex-1">
             <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
             <Input
               value={searchQuery}
@@ -414,6 +499,18 @@ export function ModelProvidersPanel() {
               className="h-8 bg-background pl-8 text-xs"
             />
           </div>
+          {narrowListOpen && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="收起服务商列表"
+              className="size-7 shrink-0 @[560px]:hidden"
+              onClick={() => setNarrowListOpen(false)}
+            >
+              <XIcon className="size-3.5" />
+            </Button>
+          )}
         </div>
 
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-2 py-2.5">
@@ -435,7 +532,7 @@ export function ModelProvidersPanel() {
                     key={id}
                     type="button"
                     aria-current={isSelected ? 'true' : undefined}
-                    onClick={() => setSelectedId(id)}
+                    onClick={() => requestSelect(id)}
                     className={cn(
                       'claw-press group relative flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]',
                       isSelected
@@ -507,7 +604,7 @@ export function ModelProvidersPanel() {
                     key={runtime}
                     type="button"
                     aria-current={isSelected ? 'true' : undefined}
-                    onClick={() => setSelectedId(itemId)}
+                    onClick={() => requestSelect(itemId)}
                     className={cn(
                       'claw-press group relative flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]',
                       isSelected
@@ -554,13 +651,17 @@ export function ModelProvidersPanel() {
               {filteredCustoms.map((provider) => {
                 const isSelected = selectedId === provider.id;
                 const style = getCustomProviderBadgeStyle(provider.name);
+                const isEnabled = provider.enabled && !disabledSet.has(provider.id);
+                const isConfigured =
+                  isLocalLoopbackUrl(provider.baseUrl) ||
+                  Boolean(customKeyConfigured[provider.id]);
 
                 return (
                   <button
                     key={provider.id}
                     type="button"
                     aria-current={isSelected ? 'true' : undefined}
-                    onClick={() => setSelectedId(provider.id)}
+                    onClick={() => requestSelect(provider.id)}
                     className={cn(
                       'claw-press group relative flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]',
                       isSelected
@@ -587,13 +688,17 @@ export function ModelProvidersPanel() {
                     <span className="min-w-0 flex-1 truncate text-[13px] font-medium">
                       {provider.name}
                     </span>
-                    {provider.enabled && !disabledSet.has(provider.id) ? (
+                    {!isEnabled ? (
+                      <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground">
+                        OFF
+                      </span>
+                    ) : isConfigured ? (
                       <span className="shrink-0 rounded-full border border-emerald-500/30 bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-emerald-700 dark:text-emerald-400">
                         ON
                       </span>
                     ) : (
-                      <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground">
-                        OFF
+                      <span className="shrink-0 rounded-full border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-700 dark:text-amber-300">
+                        未配 Key
                       </span>
                     )}
                   </button>
@@ -618,7 +723,10 @@ export function ModelProvidersPanel() {
             variant="outline"
             size="sm"
             className="claw-press w-full justify-center gap-1.5"
-            onClick={() => setAddModalOpen(true)}
+            onClick={() => {
+              setNarrowListOpen(false);
+              setAddModalOpen(true);
+            }}
           >
             <PlusIcon className="size-3.5" />
             添加
@@ -627,54 +735,115 @@ export function ModelProvidersPanel() {
       </aside>
 
       {/* Right Column: Selected Provider Detail Panel */}
-      <div
-        className="@container min-h-0 min-w-0 flex-1 overflow-y-auto px-5 py-5 @[560px]:px-6"
-        data-testid="settings-content-scroll"
-      >
-        <div key={selectedId} className="claw-panel-enter">
-          {isStaticProviderId(selectedId) ? (
-            <BuiltinProviderDetail key={selectedId} providerId={selectedId} />
-          ) : isLocalSelection(selectedId) ? (
-            <LocalRuntimeDetail
-              key={selectedId}
-              runtime={selectedId.slice('local:'.length) as LocalModelRuntime}
-              discovery={
-                localByRuntime.get(
-                  selectedId.slice('local:'.length) as LocalModelRuntime,
-                ) ?? null
-              }
-              scanning={scanningLocal}
-              existingCustom={
-                customByNormalizedUrl.get(
-                  normalizeBaseUrl(
-                    localByRuntime.get(
-                      selectedId.slice('local:'.length) as LocalModelRuntime,
-                    )?.baseUrl ??
-                      LOCAL_RUNTIME_META[
-                        selectedId.slice('local:'.length) as LocalModelRuntime
-                      ].defaultBaseUrl,
-                  ),
-                ) ?? null
-              }
-              onRescan={scanLocalRuntimes}
-              onActivate={handleActivateLocalRuntime}
-              onOpenExisting={(id) => setSelectedId(id)}
-            />
-          ) : selectedCustomProvider ? (
-            <CustomProviderDetail
-              key={selectedCustomProvider.id}
-              provider={selectedCustomProvider}
-              onDeleted={() => setSelectedId('anthropic')}
-            />
-          ) : null}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {/* 窄屏顶部服务商切换栏 */}
+        <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b bg-surface-subtle/40 px-4 @[560px]:hidden">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-7 gap-1.5 px-2.5 text-xs"
+            onClick={() => setNarrowListOpen(true)}
+          >
+            <ListIcon className="size-3.5" />
+            切换平台：{selectedDisplayLabel}
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label="新增服务商"
+            className="h-7 gap-1 px-2 text-xs"
+            onClick={() => setAddModalOpen(true)}
+          >
+            <PlusIcon className="size-3.5" />
+            新增
+          </Button>
+        </div>
+
+        <div
+          className="@container min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 @[560px]:px-6 @[560px]:py-5"
+          data-testid="settings-content-scroll"
+        >
+          <div key={selectedId} className="claw-panel-enter">
+            {isStaticProviderId(selectedId) ? (
+              <BuiltinProviderDetail key={selectedId} providerId={selectedId} />
+            ) : isLocalSelection(selectedId) ? (
+              <LocalRuntimeDetail
+                key={selectedId}
+                runtime={selectedId.slice('local:'.length) as LocalModelRuntime}
+                discovery={
+                  localByRuntime.get(
+                    selectedId.slice('local:'.length) as LocalModelRuntime,
+                  ) ?? null
+                }
+                scanning={scanningLocal}
+                existingCustom={
+                  customByNormalizedUrl.get(
+                    normalizeBaseUrl(
+                      localByRuntime.get(
+                        selectedId.slice('local:'.length) as LocalModelRuntime,
+                      )?.baseUrl ??
+                        LOCAL_RUNTIME_META[
+                          selectedId.slice('local:'.length) as LocalModelRuntime
+                        ].defaultBaseUrl,
+                    ),
+                  ) ?? null
+                }
+                onRescan={scanLocalRuntimes}
+                onActivate={handleActivateLocalRuntime}
+                onOpenExisting={(id) => requestSelect(id)}
+              />
+            ) : selectedCustomProvider ? (
+              <CustomProviderDetail
+                key={selectedCustomProvider.id}
+                provider={selectedCustomProvider}
+                onDeleted={() => {
+                  setCustomDetailDirty(false);
+                  setSelectedId('anthropic');
+                }}
+                onDirtyChange={setCustomDetailDirty}
+                onKeyConfiguredChange={(configured) =>
+                  setCustomKeyConfigured((prev) => ({
+                    ...prev,
+                    [selectedCustomProvider.id]: configured,
+                  }))
+                }
+              />
+            ) : null}
+          </div>
         </div>
       </div>
 
       <AddProviderModal
         open={addModalOpen}
         onOpenChange={setAddModalOpen}
-        onCreated={(id) => setSelectedId(id)}
+        onCreated={(id) => {
+          setCustomDetailDirty(false);
+          setSelectedId(id);
+        }}
       />
+
+      <ConfirmDialog
+        open={pendingSelection !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingSelection(null);
+        }}
+        title="存在未保存的服务商配置修改"
+        description="当前自定义服务商的 Base URL、协议、流式模式或能力开关尚未保存。切换服务商将丢失这些更改，确定离开吗？"
+        confirmText="放弃修改并切换"
+        cancelText="留在此页"
+        destructive
+        onConfirm={() => {
+          if (pendingSelection) {
+            setCustomDetailDirty(false);
+            setSelectedId(pendingSelection);
+            setPendingSelection(null);
+            setNarrowListOpen(false);
+          }
+        }}
+      />
+      </div>
     </div>
   );
 }
@@ -953,8 +1122,10 @@ function BuiltinProviderDetail({
               </Badge>
               <a
                 href={meta.docsUrl}
-                target="_blank"
-                rel="noreferrer"
+                onClick={(e) => {
+                  e.preventDefault();
+                  void openExternalUrl(meta.docsUrl);
+                }}
                 className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap text-xs text-muted-foreground transition-colors hover:text-primary"
               >
                 官方文档
@@ -1074,8 +1245,10 @@ function BuiltinProviderDetail({
             )}
             <a
               href={providerMeta.keyHelpUrl}
-              target="_blank"
-              rel="noreferrer"
+              onClick={(e) => {
+                e.preventDefault();
+                void openExternalUrl(providerMeta.keyHelpUrl);
+              }}
               className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap text-primary hover:underline"
             >
               获取密钥
@@ -1225,7 +1398,7 @@ function BuiltinProviderDetail({
             <Input
               value={newModelInput}
               onChange={(e) => setNewModelInput(e.target.value)}
-              placeholder="输入 Model ID，例如 claude-opus-4-8"
+              placeholder="输入 Model ID，例如 claude-opus-4-6"
               className="h-8 min-w-[160px] flex-1 bg-background font-mono text-xs"
               autoComplete="off"
               spellCheck={false}
@@ -1407,6 +1580,11 @@ function BuiltinProviderDetail({
             toggleProviderModel(providerId, id, true);
           }
         }}
+        onRemoveMany={(modelIds) => {
+          for (const id of modelIds) {
+            handleHideOrRemoveModel(id);
+          }
+        }}
       />
 
       <ConfirmDialog
@@ -1560,8 +1738,10 @@ function LocalRuntimeDetail({
           </div>
           <a
             href={meta.docsUrl}
-            target="_blank"
-            rel="noreferrer"
+            onClick={(e) => {
+              e.preventDefault();
+              void openExternalUrl(meta.docsUrl);
+            }}
             className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
           >
             安装指引
@@ -1606,9 +1786,13 @@ function LocalRuntimeDetail({
 function CustomProviderDetail({
   provider,
   onDeleted,
+  onDirtyChange,
+  onKeyConfiguredChange,
 }: {
   provider: CustomProvider;
   onDeleted: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
+  onKeyConfiguredChange?: (configured: boolean) => void;
 }) {
   const updateProvider = useCustomProvidersStore((s) => s.updateProvider);
   const removeProvider = useCustomProvidersStore((s) => s.removeProvider);
@@ -1708,12 +1892,15 @@ function CustomProviderDetail({
     try {
       const status = await getApiKeyStatus(provider.id);
       setKeyStatus(status);
+      onKeyConfiguredChange?.(
+        isLocalLoopbackUrl(provider.baseUrl) || Boolean(status.configured),
+      );
     } catch (err) {
       setKeyError(err instanceof Error ? err.message : String(err));
     } finally {
       setKeyLoading(false);
     }
-  }, [provider.id]);
+  }, [onKeyConfiguredChange, provider.baseUrl, provider.id]);
 
   useEffect(() => {
     void refreshKeyStatus();
@@ -1735,6 +1922,27 @@ function CustomProviderDetail({
     draft.streamMode !== provider.streamMode ||
     draft.supportsThinking !== provider.supportsThinking ||
     draft.supportsTools !== provider.supportsTools;
+
+  useEffect(() => {
+    onDirtyChange?.(isMetaDirty);
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [isMetaDirty, onDirtyChange]);
+
+  const handleResetDraft = () => {
+    setDraft({
+      name: provider.name,
+      protocol: provider.protocol,
+      baseUrl: provider.baseUrl,
+      modelIds: provider.modelIds,
+      selectedModelId: provider.selectedModelId,
+      supportsThinking: provider.supportsThinking,
+      supportsTools: provider.supportsTools,
+      streamMode: provider.streamMode,
+    });
+    setMetaError(null);
+  };
 
   const activeModelSet = useMemo(() => new Set(provider.modelIds), [provider.modelIds]);
   const allCandidateIds = useMemo(
@@ -1874,6 +2082,9 @@ function CustomProviderDetail({
     try {
       const status = await syncApiKeyStatus(provider.id);
       setKeyStatus(status);
+      onKeyConfiguredChange?.(
+        isLocalLoopbackUrl(provider.baseUrl) || Boolean(status.configured),
+      );
     } catch (err) {
       setKeyError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -2130,14 +2341,32 @@ function CustomProviderDetail({
 
   const handleRemoveModelId = async (modelId: string) => {
     if (provider.modelIds.length <= 1) {
-      setMetaError('至少保留一个模型，无法移除最后一个模型');
-      return;
+      const msg = '至少保留一个模型，无法移除最后一个模型';
+      setMetaError(msg);
+      throw new Error(msg);
     }
     const nextIds = provider.modelIds.filter((id) => id !== modelId);
     const nextSelected =
       provider.selectedModelId === modelId
         ? nextIds[0] ?? ''
         : provider.selectedModelId;
+    await updateProvider(provider.id, {
+      modelIds: nextIds,
+      selectedModelId: nextSelected,
+    });
+  };
+
+  const handleRemoveModelIds = async (idsToRemove: string[]) => {
+    const removeSet = new Set(idsToRemove);
+    const nextIds = provider.modelIds.filter((id) => !removeSet.has(id));
+    if (nextIds.length === 0) {
+      const msg = '至少保留一个模型，无法移除最后一个模型';
+      setMetaError(msg);
+      throw new Error(msg);
+    }
+    const nextSelected = nextIds.includes(provider.selectedModelId)
+      ? provider.selectedModelId
+      : nextIds[0]!;
     await updateProvider(provider.id, {
       modelIds: nextIds,
       selectedModelId: nextSelected,
@@ -2265,6 +2494,39 @@ function CustomProviderDetail({
           </Button>
         </div>
       </div>
+
+      {isMetaDirty && (
+        <div
+          role="status"
+          data-testid="unsaved-provider-meta-banner"
+          className="claw-panel-enter flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-300"
+        >
+          <span className="min-w-0 flex-1 font-medium">
+            有未保存的连接配置修改（名称 / Base URL / 协议 / 流式模式 / 能力开关），请点击「保存配置」生效，避免切走后丢失。
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-7 shrink-0 whitespace-nowrap px-2 text-xs"
+              onClick={handleResetDraft}
+            >
+              还原
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              className="h-7 shrink-0 whitespace-nowrap px-2.5 text-xs"
+              disabled={savingMeta || Boolean(formValidationError)}
+              onClick={() => void handleSaveMeta()}
+            >
+              {savingMeta && <Spinner size="sm" />}
+              保存配置
+            </Button>
+          </div>
+        </div>
+      )}
 
       {canActivateAsDefault && (
         <div
@@ -2459,11 +2721,24 @@ function CustomProviderDetail({
       </section>
 
       {/* Card 2: API 地址与协议 */}
-      <section className="space-y-3 rounded-xl border bg-card p-4 shadow-2xs">
+      <section
+        className={cn(
+          'space-y-3 rounded-xl border bg-card p-4 shadow-2xs transition-colors',
+          isMetaDirty && 'border-amber-500/45',
+        )}
+      >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex shrink-0 items-center gap-2">
             <LinkIcon className="size-4 shrink-0 text-primary" />
             <h4 className="shrink-0 whitespace-nowrap text-sm font-semibold">API 地址与协议</h4>
+            {isMetaDirty && (
+              <Badge
+                variant="outline"
+                className="border-amber-500/40 bg-amber-500/10 px-1.5 py-0 text-[10px] text-amber-700 dark:text-amber-300"
+              >
+                未保存
+              </Badge>
+            )}
           </div>
           {isMetaDirty && (
             <div className="claw-panel-enter flex shrink-0 items-center gap-1.5">
@@ -2472,19 +2747,7 @@ function CustomProviderDetail({
                 variant="ghost"
                 size="sm"
                 className="h-7 shrink-0 whitespace-nowrap px-2 text-xs"
-                onClick={() => {
-                  setDraft({
-                    name: provider.name,
-                    protocol: provider.protocol,
-                    baseUrl: provider.baseUrl,
-                    modelIds: provider.modelIds,
-                    selectedModelId: provider.selectedModelId,
-                    supportsThinking: provider.supportsThinking,
-                    supportsTools: provider.supportsTools,
-                    streamMode: provider.streamMode,
-                  });
-                  setMetaError(null);
-                }}
+                onClick={handleResetDraft}
               >
                 还原
               </Button>
@@ -2718,6 +2981,26 @@ function CustomProviderDetail({
           </div>
         )}
 
+        {groupedVisible.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed py-8 text-center text-xs text-muted-foreground">
+            <span>
+              {modelSearch.trim()
+                ? `未找到匹配「${modelSearch.trim()}」的模型`
+                : '暂无可用模型，点击右上角「获取模型」或「添加模型」配置。'}
+            </span>
+            {modelSearch.trim() && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 px-2.5 text-xs"
+                onClick={() => setModelSearch('')}
+              >
+                清空搜索
+              </Button>
+            )}
+          </div>
+        ) : (
         <div className="space-y-2.5">
           {groupedVisible.map((group) => {
             const collapsed = Boolean(collapsedFamilies[group.family]);
@@ -2874,7 +3157,9 @@ function CustomProviderDetail({
                                 aria-label={`移除模型 ${model.id}`}
                                 disabled={provider.modelIds.length <= 1}
                                 className="size-6 text-muted-foreground hover:bg-rose-500/10 hover:text-rose-600"
-                                onClick={() => void handleRemoveModelId(model.id)}
+                                onClick={() => {
+                                  void handleRemoveModelId(model.id).catch(() => undefined);
+                                }}
                               >
                                 <MinusIcon className="size-3.5" />
                               </Button>
@@ -2889,6 +3174,7 @@ function CustomProviderDetail({
             );
           })}
         </div>
+        )}
       </section>
 
       <ManageModelsModal
@@ -2905,6 +3191,8 @@ function CustomProviderDetail({
         onAddModel={(modelId) => handleAddModelIds([modelId])}
         onRemoveModel={(modelId) => handleRemoveModelId(modelId)}
         onAddMany={(modelIds) => handleAddModelIds(modelIds)}
+        onRemoveMany={(modelIds) => handleRemoveModelIds(modelIds)}
+        minActiveCount={1}
         defaultSupportsThinking={provider.supportsThinking}
         defaultSupportsTools={provider.supportsTools}
       />

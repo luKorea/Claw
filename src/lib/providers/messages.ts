@@ -6,7 +6,7 @@
  */
 
 import type { ChatMessage, ContentBlock } from '@/types/claude';
-import type { AdapterMessage } from '@/lib/providers/types';
+import type { AdapterMessage, AdapterThinkingBlock } from '@/lib/providers/types';
 
 /** 把 ContentBlock[] 序列化成 AdapterMessage (单条 user/assistant) */
 export function chatMessageToAdapter(m: ChatMessage): AdapterMessage[] {
@@ -44,21 +44,39 @@ export function chatMessageToAdapter(m: ChatMessage): AdapterMessage[] {
         role: 'tool',
         content: tr.content,
         tool_call_id: tr.tool_use_id,
+        ...(tr.is_error !== undefined ? { is_error: tr.is_error } : {}),
       });
     }
 
     return result;
   }
 
-  // assistant: 把 tool_use 转成 tool_calls,把同条消息里的 tool_result 拆成独立 tool 消息。
+  // assistant: 保留 thinking / redacted_thinking 供多轮 tool_calls 与 Anthropic Extended Thinking 回传；
+  // 把 tool_use 转成 tool_calls，把同条消息里的 tool_result 拆成独立 tool 消息。
   const text = m.content
     .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
     .map((b) => b.text)
     .join('');
-  const thinking = m.content
-    .filter((b): b is Extract<ContentBlock, { type: 'thinking' }> => b.type === 'thinking')
-    .map((b) => b.thinking)
-    .join('');
+
+  const thinkingBlocks: AdapterThinkingBlock[] = [];
+  const reasoningParts: string[] = [];
+  for (const b of m.content) {
+    if (b.type === 'thinking') {
+      if (b.thinking) reasoningParts.push(b.thinking);
+      thinkingBlocks.push({
+        type: 'thinking',
+        thinking: b.thinking,
+        ...(b.signature ? { signature: b.signature } : {}),
+      });
+    } else if (b.type === 'redacted_thinking') {
+      thinkingBlocks.push({
+        type: 'redacted_thinking',
+        data: b.data,
+      });
+    }
+  }
+  const reasoningContent = reasoningParts.join('\n\n');
+
   const toolUses = m.content.filter(
     (b): b is Extract<ContentBlock, { type: 'tool_use' }> => b.type === 'tool_use',
   );
@@ -66,10 +84,7 @@ export function chatMessageToAdapter(m: ChatMessage): AdapterMessage[] {
     (b): b is Extract<ContentBlock, { type: 'tool_result' }> => b.type === 'tool_result',
   );
 
-  // thinking 内容只用于流式回显,进 adapter request 时不带(reasoning 走专用 thinking 块)
-  void thinking;
-
-  const result: AdapterMessage[] = [{
+  const assistantMsg: AdapterMessage = {
     role: 'assistant',
     content: text,
     tool_calls: toolUses.map((tu) => ({
@@ -77,14 +92,22 @@ export function chatMessageToAdapter(m: ChatMessage): AdapterMessage[] {
       name: tu.name,
       arguments: tu.input,
     })),
-  }];
+  };
+  if (reasoningContent) {
+    assistantMsg.reasoning_content = reasoningContent;
+  }
+  if (thinkingBlocks.length > 0) {
+    assistantMsg.thinkingBlocks = thinkingBlocks;
+  }
+
+  const result: AdapterMessage[] = [assistantMsg];
 
   for (const tr of toolResults) {
     result.push({
       role: 'tool',
       content: tr.content,
       tool_call_id: tr.tool_use_id,
-      is_error: tr.is_error,
+      ...(tr.is_error !== undefined ? { is_error: tr.is_error } : {}),
     });
   }
 

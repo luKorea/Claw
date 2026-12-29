@@ -1,18 +1,19 @@
 import { useEffect } from 'react';
 
 import { conversationApi, messageApi } from '@/lib/db';
+import { resolveModelSupportsThinking } from '@/lib/model-routing';
 import { autoTitle, now, uuid } from '@/lib/utils';
+import { useAgentsStore } from '@/stores/agents';
 import { useChatStore } from '@/stores/chat';
 import { useConversationsStore } from '@/stores/conversations';
 import { useSettingsStore } from '@/stores/settings';
 import { useWorkspacesStore } from '@/stores/workspaces';
-import { useAgentsStore } from '@/stores/agents';
 import { useWorkstationStore } from '@/stores/workstation';
 import type { ChatMessage } from '@/types/claude';
 
 import { ChatHeader } from './ChatHeader';
-import { MessageList } from './MessageList';
 import { MessageInput } from './MessageInput';
+import { MessageList } from './MessageList';
 
 interface ChatLayoutProps {
   sidebarCollapsed?: boolean;
@@ -30,7 +31,7 @@ export function ChatLayout({
     (s) => s.consumePendingSpotlightPrompt,
   );
 
-  // 当 Spotlight 提升一条已经带有回复的问答到主工作台时，直接落库并切到该会话；
+  // 当 Spotlight 提升一条已经带有回复的问答到主工作台时，准确记录实际响应的模型并保留思考设置。
   // 若仅携带 prompt（无 reply），留给 MessageInput 消费并预填输入框。
   useEffect(() => {
     if (!pendingSpotlightPrompt || !pendingSpotlightPrompt.reply?.trim()) {
@@ -43,18 +44,34 @@ export function ChatLayout({
       const convState = useConversationsStore.getState();
       const currentConv =
         convState.list.find((c) => c.id === convState.currentId) ?? null;
-      const defaultModel = useSettingsStore.getState().defaultModel;
+      const settings = useSettingsStore.getState();
       const activeWorkspaceId = useWorkspacesStore.getState().activeWorkspaceId;
       const activeProfileId = useAgentsStore.getState().activeProfileId;
 
+      const resolvedModel =
+        payload.model?.trim() ||
+        currentConv?.model ||
+        settings.defaultModel;
+      const supportsThinking = resolveModelSupportsThinking(resolvedModel);
+      const thinkingEnabled =
+        typeof payload.thinkingEnabled === 'boolean'
+          ? payload.thinkingEnabled && supportsThinking
+          : Boolean(
+              (currentConv?.thinking_enabled ?? settings.defaultThinkingEnabled) &&
+                supportsThinking,
+            );
+      const thinkingBudget =
+        currentConv?.thinking_budget ?? settings.defaultThinkingBudget;
+
       const created = await conversationApi.create({
         title: autoTitle(payload.prompt, 24),
-        model: currentConv?.model ?? defaultModel,
+        model: resolvedModel,
         system_prompt: null,
-        thinking_enabled: false,
-        thinking_budget: null,
+        thinking_enabled: thinkingEnabled,
+        thinking_budget: thinkingBudget,
         workspace_id: activeWorkspaceId ?? null,
         agent_profile_id: activeProfileId ?? null,
+        approval_mode: settings.defaultApprovalMode,
       });
 
       const userMsg: ChatMessage = {
@@ -69,7 +86,7 @@ export function ChatLayout({
         parentId: userMsg.id,
         role: 'assistant',
         content: [{ type: 'text', text: payload.reply!.trim() }],
-        model: created.model,
+        model: resolvedModel,
         createdAt: now() + 1,
       };
 
@@ -94,7 +111,7 @@ export function ChatLayout({
         thinking: null,
         tool_calls: null,
         tool_results: null,
-        model: created.model,
+        model: resolvedModel,
         usage: null,
       });
 

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRightIcon,
   BotIcon,
@@ -159,6 +159,8 @@ export function ChatHeader({
   const { compactConversation, isStreaming } = useChat();
   const messages = useChatStore((s) => s.messages);
   const defaultModel = useSettingsStore((s) => s.defaultModel);
+  const defaultApprovalMode = useSettingsStore((s) => s.defaultApprovalMode);
+  const setDefaultApprovalMode = useSettingsStore((s) => s.setDefaultApprovalMode);
 
   const agents = useAgentsStore((s) => s.profiles);
   const storeActiveProfileId = useAgentsStore((s) => s.activeProfileId);
@@ -189,7 +191,7 @@ export function ChatHeader({
     agents.find((a) => a.id === effectiveProfileId) ?? null;
 
   const approvalMode: ApprovalMode =
-    current?.approval_mode ?? activeWorkspace?.approvalMode ?? 'ask';
+    current?.approval_mode ?? activeWorkspace?.approvalMode ?? defaultApprovalMode;
   const approvalMeta =
     APPROVAL_MODES.find((m) => m.value === approvalMode) ?? APPROVAL_MODES[1]!;
   const ApprovalIcon = approvalMeta.icon;
@@ -242,6 +244,8 @@ export function ChatHeader({
       await update({ id: current.id, approval_mode: mode });
     } else if (activeWorkspace) {
       await updateWorkspace({ id: activeWorkspace.id, approvalMode: mode });
+    } else {
+      setDefaultApprovalMode(mode);
     }
   };
 
@@ -657,6 +661,8 @@ function HeaderModelPicker({
   } = useModelSelection();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
+  const [highlightIndex, setHighlightIndex] = useState<number>(-1);
+  const optionRefs = useRef<Record<number, HTMLButtonElement | null>>({});
 
   const selectedModelInfo = useMemo(
     () =>
@@ -690,18 +696,95 @@ function HeaderModelPicker({
     () => filterGroupedModels(grouped, query),
     [grouped, query],
   );
-  const hasFilteredModels = Object.values(filteredGrouped).some(
-    (models) => models.length > 0,
-  );
+
+  const { flatFilteredModels, groupEntries } = useMemo(() => {
+    const flatItems: ModelInfo[] = [];
+    const groups: Array<{
+      group: string;
+      models: Array<{ item: ModelInfo; flatIndex: number }>;
+      isAllCustom: boolean;
+    }> = [];
+    for (const [group, models] of Object.entries(filteredGrouped)) {
+      if (models.length === 0) continue;
+      const mapped = models.map((item) => {
+        const flatIndex = flatItems.length;
+        flatItems.push(item);
+        return { item, flatIndex };
+      });
+      groups.push({
+        group,
+        models: mapped,
+        isAllCustom: models.every((m) => isCustomProviderId(m.provider)),
+      });
+    }
+    return { flatFilteredModels: flatItems, groupEntries: groups };
+  }, [filteredGrouped]);
+
+  const hasFilteredModels = flatFilteredModels.length > 0;
+
+  // 打开弹窗或搜索词变化时，初始化键盘高亮项（优先定位到当前选中模型）
+  useEffect(() => {
+    if (!open) return;
+    optionRefs.current = {};
+    if (flatFilteredModels.length === 0) {
+      setHighlightIndex(-1);
+      return;
+    }
+    if (query.trim()) {
+      setHighlightIndex(0);
+      return;
+    }
+    const currentIdx = flatFilteredModels.findIndex(
+      (item) => item.id === selectedModelId,
+    );
+    setHighlightIndex(currentIdx >= 0 ? currentIdx : 0);
+  }, [open, query, flatFilteredModels, selectedModelId]);
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    setOpen(nextOpen);
+    if (!nextOpen) {
+      setQuery('');
+      setHighlightIndex(-1);
+    }
+  };
 
   const handleSelect = (modelId: string) => {
     selectModel(modelId);
     setOpen(false);
     setQuery('');
+    setHighlightIndex(-1);
+  };
+
+  const handleSearchKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!hasFilteredModels || event.nativeEvent.isComposing) return;
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      const next =
+        highlightIndex < 0
+          ? 0
+          : (highlightIndex + 1) % flatFilteredModels.length;
+      setHighlightIndex(next);
+      optionRefs.current[next]?.scrollIntoView?.({ block: 'nearest' });
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      const next =
+        highlightIndex <= 0
+          ? flatFilteredModels.length - 1
+          : highlightIndex - 1;
+      setHighlightIndex(next);
+      optionRefs.current[next]?.scrollIntoView?.({ block: 'nearest' });
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      const target =
+        flatFilteredModels[highlightIndex >= 0 ? highlightIndex : 0];
+      if (target) {
+        handleSelect(target.id);
+      }
+    }
   };
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover open={open} onOpenChange={handleOpenChange}>
       <PopoverTrigger asChild>
         <button
           type="button"
@@ -740,7 +823,8 @@ function HeaderModelPicker({
           <Input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="搜索模型或 Provider…"
+            onKeyDown={handleSearchKeyDown}
+            placeholder="搜索模型或 Provider… (↑↓ ↵)"
             aria-label="搜索模型"
             className="h-8 pl-8 text-xs"
             autoComplete="off"
@@ -759,53 +843,59 @@ function HeaderModelPicker({
         >
           {hasFilteredModels ? (
             <div className="space-y-2">
-              {Object.entries(filteredGrouped).map(([group, models]) =>
-                models.length > 0 ? (
-                  <div key={group} className="space-y-0.5">
-                    <div className="flex items-center justify-between gap-2 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                      <span className="truncate">{group}</span>
-                      <span className="shrink-0 text-[10px] font-normal text-muted-foreground/75">
-                        {models.every((m) => isCustomProviderId(m.provider))
-                          ? '自定义平台'
-                          : '内置平台'}
-                      </span>
-                    </div>
-                    {models.map((item) => {
-                      const isCustom = isCustomProviderId(item.provider);
-                      const showProviderTag = !isCustom && item.label === item.id;
-                      const rowTooltip = formatModelPickerTooltip(item.label, item);
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          title={rowTooltip}
-                          className={cn(
-                            'flex h-8 w-full min-w-0 items-center gap-2 rounded-md px-2 text-left text-xs transition-colors hover:bg-accent hover:text-accent-foreground',
-                            item.id === selectedModelId &&
-                              'bg-accent font-medium text-accent-foreground',
-                          )}
-                          onClick={() => handleSelect(item.id)}
-                        >
-                          <span className="min-w-0 flex-1 truncate">{item.label}</span>
-                          {showProviderTag && (
-                            <span className="shrink-0 rounded border border-border/70 bg-muted/70 px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground">
-                              {item.groupLabel}
-                            </span>
-                          )}
-                          {item.supportsThinking && (
-                            <span className="shrink-0 rounded bg-primary/12 px-1.5 py-0.5 text-[10px] font-normal text-accent-foreground ring-1 ring-primary/20 dark:bg-primary/18 dark:text-accent-foreground dark:ring-primary/30">
-                              思考
-                            </span>
-                          )}
-                          {item.id === selectedModelId && (
-                            <CheckIcon className="size-3.5 shrink-0 text-primary" />
-                          )}
-                        </button>
-                      );
-                    })}
+              {groupEntries.map(({ group, models, isAllCustom }) => (
+                <div key={group} className="space-y-0.5">
+                  <div className="flex items-center justify-between gap-2 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                    <span className="truncate">{group}</span>
+                    <span className="shrink-0 text-[10px] font-normal text-muted-foreground/75">
+                      {isAllCustom ? '自定义平台' : '内置平台'}
+                    </span>
                   </div>
-                ) : null,
-              )}
+                  {models.map(({ item, flatIndex }) => {
+                    const isCustom = isCustomProviderId(item.provider);
+                    const showProviderTag = !isCustom && item.label === item.id;
+                    const rowTooltip = formatModelPickerTooltip(item.label, item);
+                    const isHighlighted = flatIndex === highlightIndex;
+                    const isSelected = item.id === selectedModelId;
+                    return (
+                      <button
+                        key={item.id}
+                        ref={(el) => {
+                          optionRefs.current[flatIndex] = el;
+                        }}
+                        type="button"
+                        data-highlighted={isHighlighted ? 'true' : undefined}
+                        title={rowTooltip}
+                        onMouseEnter={() => setHighlightIndex(flatIndex)}
+                        className={cn(
+                          'flex h-8 w-full min-w-0 items-center gap-2 rounded-md px-2 text-left text-xs transition-colors',
+                          isSelected
+                            ? 'bg-accent font-medium text-accent-foreground'
+                            : isHighlighted
+                              ? 'bg-muted/85 text-foreground'
+                              : 'hover:bg-accent hover:text-accent-foreground',
+                        )}
+                        onClick={() => handleSelect(item.id)}
+                      >
+                        <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                        {showProviderTag && (
+                          <span className="shrink-0 rounded border border-border/70 bg-muted/70 px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground">
+                            {item.groupLabel}
+                          </span>
+                        )}
+                        {item.supportsThinking && (
+                          <span className="shrink-0 rounded bg-primary/12 px-1.5 py-0.5 text-[10px] font-normal text-accent-foreground ring-1 ring-primary/20 dark:bg-primary/18 dark:text-accent-foreground dark:ring-primary/30">
+                            思考
+                          </span>
+                        )}
+                        {isSelected && (
+                          <CheckIcon className="size-3.5 shrink-0 text-primary" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
             </div>
           ) : (
             <div className="px-2 py-6 text-center text-xs text-muted-foreground">
@@ -818,7 +908,7 @@ function HeaderModelPicker({
           <button
             type="button"
             onClick={() => {
-              setOpen(false);
+              handleOpenChange(false);
               onOpenProviderSettings();
             }}
             className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs font-medium text-accent-foreground transition-colors hover:bg-accent"

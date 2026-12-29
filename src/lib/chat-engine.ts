@@ -25,6 +25,7 @@ import type {
 } from '@/types/workstation';
 import {
   buildAdapterMessages,
+  mergeStreamUsage,
   resolveAnthropicMaxTokens,
   selectAdapter,
   type AdapterEvent,
@@ -41,6 +42,8 @@ export type EngineEvent =
   | { type: 'turn_start'; turn: number; messageId: string }
   | { type: 'text_delta'; messageId: string; text: string }
   | { type: 'thinking_delta'; messageId: string; thinking: string }
+  | { type: 'thinking_signature_delta'; messageId: string; signature: string }
+  | { type: 'redacted_thinking'; messageId: string; data: string }
   | { type: 'tool_use_start'; messageId: string; id: string; name: string }
   | { type: 'tool_use_delta'; messageId: string; id: string; inputDelta: string }
   | { type: 'tool_use_end'; messageId: string; id: string; input: unknown }
@@ -110,6 +113,13 @@ export interface ChatTurnContext {
   onMemorySaved?: (entry: MemoryEntry) => void;
   onShellStarted?: (runId: string, command: string, cwd?: string) => void;
   onShellFinished?: (result: ShellExecResult) => void;
+  /** 子代理跨 Provider 路由解析器：指定不同模型时独立解析 adapter 与 API Key */
+  resolveSubagentTarget?: (modelId: string) => Promise<{
+    provider: ProviderId;
+    requestModel: string;
+    apiKey: string;
+    supportsThinking?: boolean;
+  } | null>;
   /** 子代理递归深度（内部使用，上限 2） */
   subagentDepth?: number;
 }
@@ -422,6 +432,21 @@ export async function* runChatTurn(
             yield { type: 'thinking_delta', messageId, thinking: ev.thinking };
             break;
           }
+          case 'thinking_signature_delta': {
+            const last = collected[collected.length - 1];
+            if (last && last.type === 'thinking') {
+              last.signature = (last.signature ?? '') + ev.signature;
+            } else {
+              collected.push({ type: 'thinking', thinking: '', signature: ev.signature });
+            }
+            yield { type: 'thinking_signature_delta', messageId, signature: ev.signature };
+            break;
+          }
+          case 'redacted_thinking': {
+            collected.push({ type: 'redacted_thinking', data: ev.data });
+            yield { type: 'redacted_thinking', messageId, data: ev.data };
+            break;
+          }
           case 'tool_use_start': {
             collected.push({ type: 'tool_use', id: ev.id, name: ev.name, input: {} });
             yield { type: 'tool_use_start', messageId, id: ev.id, name: ev.name };
@@ -454,7 +479,7 @@ export async function* runChatTurn(
             break;
           }
           case 'usage': {
-            usage = { ...(usage ?? {}), ...ev.usage };
+            usage = mergeStreamUsage(usage, ev.usage);
             break;
           }
           case 'done': {
@@ -537,6 +562,40 @@ export async function* runChatTurn(
           continue;
         }
 
+        let subProvider: ProviderId = ctx.provider;
+        let subRequestModel = subModel;
+        let subApiKey = ctx.apiKey;
+        let subThinking = ctx.thinking;
+
+        if (subModel !== ctx.model && ctx.resolveSubagentTarget) {
+          try {
+            const resolvedSub = await ctx.resolveSubagentTarget(subModel);
+            if (!resolvedSub) {
+              yield {
+                type: 'tool_result',
+                toolUseId: tu.id,
+                content: `spawn_subagent 无法路由目标模型: ${subModel}（未配置可用 Provider 或已禁用）`,
+                isError: true,
+              };
+              continue;
+            }
+            subProvider = resolvedSub.provider;
+            subRequestModel = resolvedSub.requestModel;
+            subApiKey = resolvedSub.apiKey;
+            subThinking =
+              ctx.thinking && resolvedSub.supportsThinking !== false ? ctx.thinking : null;
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            yield {
+              type: 'tool_result',
+              toolUseId: tu.id,
+              content: `spawn_subagent 路由目标模型 ${subModel} 失败: ${errMsg}`,
+              isError: true,
+            };
+            continue;
+          }
+        }
+
         const subagentId = `sub_${uuid().slice(0, 8)}`;
         yield {
           type: 'subagent_start',
@@ -544,7 +603,7 @@ export async function* runChatTurn(
           subagentId,
           task,
           role,
-          model: subModel,
+          model: subRequestModel,
         };
         yield { type: 'tool_executing', toolUseId: tu.id, name: tu.name };
 
@@ -576,7 +635,11 @@ export async function* runChatTurn(
 
         const subGen = runChatTurn({
           ...ctx,
-          model: subModel,
+          provider: subProvider,
+          apiKey: subApiKey,
+          model: subRequestModel,
+          thinking: subThinking,
+          maxTokens: resolveMaxTokens(subProvider, subThinking),
           system: subSystem,
           tools: subTools,
           maxRounds: subMaxRounds,
@@ -606,6 +669,37 @@ export async function* runChatTurn(
               } else {
                 activeSubAssistant.content.push({ type: 'text', text: subEv.text });
               }
+              break;
+            }
+            case 'thinking_delta': {
+              if (!activeSubAssistant) break;
+              const last = activeSubAssistant.content[activeSubAssistant.content.length - 1];
+              if (last && last.type === 'thinking') {
+                last.thinking += subEv.thinking;
+              } else {
+                activeSubAssistant.content.push({ type: 'thinking', thinking: subEv.thinking });
+              }
+              break;
+            }
+            case 'thinking_signature_delta': {
+              if (!activeSubAssistant) break;
+              const last = activeSubAssistant.content[activeSubAssistant.content.length - 1];
+              if (last && last.type === 'thinking') {
+                last.signature = (last.signature ?? '') + subEv.signature;
+              } else {
+                activeSubAssistant.content.push({
+                  type: 'thinking',
+                  thinking: '',
+                  signature: subEv.signature,
+                });
+              }
+              break;
+            }
+            case 'redacted_thinking': {
+              activeSubAssistant?.content.push({
+                type: 'redacted_thinking',
+                data: subEv.data,
+              });
               break;
             }
             case 'tool_use_start': {
@@ -800,7 +894,14 @@ export async function* runChatTurn(
  */
 export function serializeAssistantContent(
   blocks: readonly ContentBlock[],
-): { content: string; thinking: string | null; toolCalls: string | null } {
+): {
+  content: string;
+  thinking: string | null;
+  toolCalls: string | null;
+  toolResults: string | null;
+} {
+  const toolCallsList = blocks.filter((b) => b.type === 'tool_use');
+  const toolResultsList = blocks.filter((b) => b.type === 'tool_result');
   return {
     content: JSON.stringify(blocks),
     thinking:
@@ -808,10 +909,8 @@ export function serializeAssistantContent(
         .filter((b): b is Extract<ContentBlock, { type: 'thinking' }> => b.type === 'thinking')
         .map((b) => b.thinking)
         .join('\n\n') || null,
-    toolCalls:
-      blocks.filter((b) => b.type === 'tool_use').length > 0
-        ? JSON.stringify(blocks.filter((b) => b.type === 'tool_use'))
-        : null,
+    toolCalls: toolCallsList.length > 0 ? JSON.stringify(toolCallsList) : null,
+    toolResults: toolResultsList.length > 0 ? JSON.stringify(toolResultsList) : null,
   };
 }
 

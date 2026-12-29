@@ -668,8 +668,35 @@ html[data-spotlight-window='true'] #root {
 .katex {
   font-size: 1em;
 }
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  padding-bottom: 0.25rem;
+}
 .dark .katex {
   color: var(--foreground);
+}
+
+/* Shiki 语法高亮代码块基础排版 */
+.claw-shiki-code {
+  display: block;
+  font-family: var(--font-mono);
+  tab-size: 2;
+}
+.claw-shiki-code .claw-shiki-line {
+  display: block;
+  min-height: 1.5em;
+}
+.claw-shiki-code[data-wrap='true'],
+.claw-shiki-code[data-wrap='true'] .claw-shiki-line {
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.claw-shiki-code[data-wrap='false'],
+.claw-shiki-code[data-wrap='false'] .claw-shiki-line {
+  white-space: pre;
 }
 
 /* ==========================================================================

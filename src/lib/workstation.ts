@@ -42,6 +42,7 @@ import type {
   SpotlightPromoteEvent,
   UsageAnalytics,
   WebFetchResult,
+  WebSearchEngine,
   WebSearchHit,
   Workspace,
   WorkspaceContext,
@@ -127,9 +128,26 @@ export function webFetch(url: string, maxChars?: number): Promise<WebFetchResult
   return tauriInvoke<WebFetchResult>('web_fetch', { url, maxChars });
 }
 
-/** 执行联网搜索。 */
-export function webSearch(query: string, maxResults?: number): Promise<WebSearchHit[]> {
-  return tauriInvoke<WebSearchHit[]>('web_search', { query, maxResults });
+export interface WebSearchOptions {
+  provider?: WebSearchEngine;
+  apiKey?: string;
+  baseUrl?: string;
+}
+
+/** 执行联网搜索（兼容旧两参调用与完整多引擎配置）。 */
+export function webSearch(
+  query: string,
+  maxResults?: number,
+  options?: WebSearchOptions,
+): Promise<WebSearchHit[]> {
+  if (!options) {
+    return tauriInvoke<WebSearchHit[]>('web_search', { query, maxResults });
+  }
+  const args: Record<string, unknown> = { query, maxResults };
+  if (options.provider) args.provider = options.provider;
+  if (options.apiKey) args.apiKey = options.apiKey;
+  if (options.baseUrl) args.baseUrl = options.baseUrl;
+  return tauriInvoke<WebSearchHit[]>('web_search', args);
 }
 
 /** 自动探测本机运行的 Ollama / LM Studio 服务与模型列表。 */
@@ -197,6 +215,10 @@ export function saveLocalSkill(
     body,
     workspaceRoot: workspaceRoot ?? null,
   });
+}
+
+export function deleteLocalSkill(path: string): Promise<void> {
+  return tauriInvoke<void>('delete_local_skill', { path });
 }
 
 // ── Artifacts ───────────────────────────────────────────────────────────────
@@ -275,6 +297,10 @@ export function deleteMemory(id: string): Promise<void> {
   return tauriInvoke<void>('delete_memory', { id });
 }
 
+export function toggleMemoryPin(id: string, pinned: boolean): Promise<MemoryEntry> {
+  return tauriInvoke<MemoryEntry>('toggle_memory_pin', { id, pinned });
+}
+
 // ── Scheduled Automations ───────────────────────────────────────────────────
 
 export function listAutomations(): Promise<AutomationTask[]> {
@@ -312,11 +338,20 @@ export function toggleSpotlightWindow(): Promise<void> {
 export function promoteSpotlightToMain(
   prompt: string,
   reply?: string | null,
+  model?: string | null,
+  thinkingEnabled?: boolean | null,
 ): Promise<void> {
-  return tauriInvoke<void>('promote_spotlight_to_main', {
+  const args: Record<string, unknown> = {
     prompt,
     reply: reply ?? null,
-  });
+  };
+  if (model !== undefined) args.model = model;
+  if (thinkingEnabled !== undefined) args.thinkingEnabled = thinkingEnabled;
+  return tauriInvoke<void>('promote_spotlight_to_main', args);
+}
+
+export function setCloseToTray(enabled: boolean): Promise<void> {
+  return tauriInvoke<void>('set_close_to_tray', { enabled });
 }
 
 export function sendDesktopNotification(title: string, body: string): Promise<void> {

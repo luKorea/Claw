@@ -1,4 +1,8 @@
-import { BUILTIN_PROVIDER_META } from '@/components/settings/providerCatalog';
+import {
+  BUILTIN_PROVIDER_META,
+  inferModelEntry,
+  inferModelModality,
+} from '@/components/settings/providerCatalog';
 import {
   getCustomProvider,
   getFirstEnabledCustomModel,
@@ -20,6 +24,7 @@ import {
   isCustomProviderId,
   isStaticProviderId,
   makeCustomModelId,
+  migrateLegacyModelId,
   parseCustomModelId,
   type ProviderId,
   type StaticProviderId,
@@ -138,19 +143,72 @@ export function getEffectiveProviderEndpoint(provider: ProviderId): {
   };
 }
 
+/**
+ * 统一解析指定模型是否支持深度思考/推理能力（单一事实源）：
+ * - 自定义模型 / 自定义服务商：综合 `provider.supportsThinking || inferModelEntry(rawModelId).supportsThinking`（非对话模态恒为 `false`）
+ * - 静态 / 动态模型：优先查静态注册表，否则回退 `inferModelEntry(rawModelId).supportsThinking`
+ */
+export function resolveModelSupportsThinking(
+  modelId: string | null | undefined,
+): boolean {
+  const trimmed = modelId?.trim() ?? '';
+  if (!trimmed) return false;
+
+  if (isCustomModelId(trimmed)) {
+    const parsed = parseCustomModelId(trimmed);
+    if (!parsed) return false;
+    if (inferModelModality(parsed.rawModelId) !== 'chat') return false;
+    const provider = getCustomProvider(parsed.providerId);
+    return (
+      Boolean(provider?.supportsThinking) ||
+      inferModelEntry(parsed.rawModelId).supportsThinking
+    );
+  }
+
+  if (isCustomProviderId(trimmed)) {
+    const provider = getCustomProvider(trimmed);
+    if (!provider) return false;
+    const rawId = provider.selectedModelId || provider.modelIds[0] || '';
+    if (rawId && inferModelModality(rawId) !== 'chat') return false;
+    return (
+      Boolean(provider.supportsThinking) ||
+      (rawId ? inferModelEntry(rawId).supportsThinking : false)
+    );
+  }
+
+  const normalized = migrateLegacyModelId(trimmed);
+  if (inferModelModality(normalized) !== 'chat') return false;
+
+  const staticInfo = getModelInfo(normalized);
+  if (staticInfo) return staticInfo.supportsThinking;
+
+  if (inferModelEntry(normalized).supportsThinking) return true;
+
+  // 若裸模型 ID 属于某个启用的自定义服务商且该服务商显式开启了 supportsThinking，则同步继承
+  const { providerCustomModels } = useSettingsStore.getState();
+  for (const provider of listEnabledCustomProviders()) {
+    const extraIds = providerCustomModels[provider.id] ?? [];
+    if (provider.modelIds.includes(normalized) || extraIds.includes(normalized)) {
+      return Boolean(provider.supportsThinking);
+    }
+  }
+
+  return false;
+}
+
 function buildStaticTarget(
   modelId: string,
   provider: StaticProviderId,
 ): ResolvedRuntimeTarget {
   const { providerLabel, baseUrl } = getEffectiveProviderEndpoint(provider);
-  const modelInfo = getModelInfo(modelId);
+  const normalizedId = migrateLegacyModelId(modelId);
   return {
-    conversationModel: modelId,
-    requestModel: modelId,
+    conversationModel: normalizedId,
+    requestModel: normalizedId,
     provider,
     providerLabel,
     endpointLabel: extractEndpointHost(baseUrl) || baseUrl,
-    supportsThinking: modelInfo?.supportsThinking ?? false,
+    supportsThinking: resolveModelSupportsThinking(normalizedId),
   };
 }
 
@@ -160,6 +218,7 @@ function buildCustomTarget(
   conversationModel?: string,
 ): ResolvedRuntimeTarget {
   const baseUrl = normalizeBaseUrl(provider.baseUrl);
+  const isChat = inferModelModality(rawModelId) === 'chat';
   return {
     conversationModel:
       conversationModel ?? makeCustomModelId(provider.id, rawModelId),
@@ -167,7 +226,10 @@ function buildCustomTarget(
     provider: provider.id,
     providerLabel: provider.name,
     endpointLabel: extractEndpointHost(baseUrl) || baseUrl,
-    supportsThinking: provider.supportsThinking,
+    supportsThinking:
+      isChat &&
+      (Boolean(provider.supportsThinking) ||
+        inferModelEntry(rawModelId).supportsThinking),
   };
 }
 

@@ -11,8 +11,13 @@ import {
   getBrowserApiKey,
   getBrowserCustomProvider,
 } from '@/lib/browser-fallback';
+import { runChatTurn } from '@/lib/chat-engine';
+import { getApiKey, listConfiguredProviders } from '@/lib/keyring';
+import { resolveRuntimeTarget } from '@/lib/model-routing';
 import { shouldUseBrowserFallback, tauriInvoke } from '@/lib/tauri-bridge';
+import { now, uuid } from '@/lib/utils';
 import { useSettingsStore } from '@/stores/settings';
+import type { ChatMessage } from '@/types/claude';
 import type {
   GenerateImageInput,
   GenerateVideoInput,
@@ -1215,4 +1220,126 @@ export async function saveMediaToDisk(urlOrData: string, suggestedName: string):
   }
 
   return tauriInvoke<string>('save_media_to_disk', { urlOrData, suggestedName });
+}
+
+const LOCAL_IMAGE_POLISH_SUFFIX =
+  '，电影级柔光棚拍布光，精致材质纹理细节，黄金分割克制构图，85mm 光学景深，高动态范围色彩分级，8K 锐利画质';
+const LOCAL_VIDEO_POLISH_SUFFIX =
+  '，电影级 35mm 变形宽银幕镜头，自然物理运动连续性，柔和体积光与细腻景深过渡，专业色彩分级，稳定 24fps 电影节奏';
+const DEFAULT_IMAGE_INSPIRATION =
+  '极简包豪斯建筑美术馆中庭，清晨斜射柔和自然光，清水混凝土与磨砂玻璃材质，中画幅静物摄影，干净高级灰调';
+const DEFAULT_VIDEO_INSPIRATION =
+  '黄昏时刻东京涩谷高层玻璃幕墙反射落日余晖，云层与城市车流缓慢流动，电影级 35mm 镜头，冷暖光影对比';
+
+function fallbackLocalEnrichPrompt(raw: string, kind: 'image' | 'video'): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return kind === 'image' ? DEFAULT_IMAGE_INSPIRATION : DEFAULT_VIDEO_INSPIRATION;
+  }
+  if (kind === 'image') {
+    if (trimmed.includes('电影级柔光棚拍布光') || trimmed.includes('8K 锐利画质')) {
+      return trimmed;
+    }
+    return `${trimmed.replace(/[，,。.!！]+$/, '')}${LOCAL_IMAGE_POLISH_SUFFIX}`;
+  }
+  if (trimmed.includes('35mm 变形宽银幕镜头') || trimmed.includes('稳定 24fps')) {
+    return trimmed;
+  }
+  return `${trimmed.replace(/[，,。.!！]+$/, '')}${LOCAL_VIDEO_POLISH_SUFFIX}`;
+}
+
+function cleanLlmEnrichedPrompt(raw: string): string {
+  let cleaned = raw.trim();
+  // 去掉包裹的代码块或首尾引号
+  cleaned = cleaned.replace(/^```[\w-]*\s*\n?/, '').replace(/\n?```\s*$/, '').trim();
+  cleaned = cleaned.replace(/^(?:润色后的提示词|优化后的提示词|Prompt)\s*[:：]\s*/i, '').trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith('“') && cleaned.endsWith('”'))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
+
+/**
+ * 调用真实 LLM（`quickModel || defaultModel`，单轮无工具）润色图片或视频生成提示词；
+ * 若未配置可用模型、处于浏览器 Demo 演示模式或网络异常，则平滑回退本地规则增强并返回 `usedLlm: false`。
+ */
+export async function enrichMediaPromptWithLlm(
+  prompt: string,
+  kind: 'image' | 'video',
+): Promise<{ prompt: string; usedLlm: boolean }> {
+  const trimmed = prompt.trim();
+  const fallback = fallbackLocalEnrichPrompt(trimmed, kind);
+
+  try {
+    const settings = useSettingsStore.getState();
+    const preferredModel = settings.quickModel.trim() || settings.defaultModel.trim();
+    const configured = await listConfiguredProviders().catch(() => []);
+    const target = resolveRuntimeTarget(preferredModel, configured);
+    if (!target) {
+      return { prompt: fallback, usedLlm: false };
+    }
+
+    const apiKey = await getApiKey(target.provider);
+    if (!apiKey || (shouldUseBrowserFallback() && apiKey === BROWSER_DEMO_API_KEY)) {
+      return { prompt: fallback, usedLlm: false };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30_000);
+    const systemPrompt =
+      kind === 'image'
+        ? '你是资深商业视觉艺术指导与 AI 生图提示词专家。请基于用户输入重写为一段可直接用于高端生图模型的中文精炼提示词：保留核心主体与意图，补充构图、镜头焦段、材质纹理、光影层次与色彩质感。只输出最终提示词正文，不要解释、不加标题或引号，长度控制在 60-180 字。'
+        : '你是资深电影摄影指导与 AI 生视频分镜提示词专家。请基于用户输入重写为一段可直接用于高端视频生成模型的中文分镜提示词：保留核心主体与场景，明确镜头运动（推/拉/摇/移/环绕）、主体物理动态、光影变化与电影质感。只输出最终提示词正文，不要解释、不加标题或引号，长度控制在 60-180 字。';
+
+    const userText = trimmed
+      ? `请润色以下${kind === 'image' ? '生图' : '生视频'}提示词：\n${trimmed}`
+      : `请原创一条高质感、富有视觉张力的${kind === 'image' ? '商业摄影/设计生图' : '电影感航拍或微距生视频'}提示词。`;
+
+    const history: ChatMessage[] = [
+      {
+        id: uuid(),
+        role: 'user',
+        content: [{ type: 'text', text: userText }],
+        createdAt: now(),
+      },
+    ];
+
+    let output = '';
+    try {
+      const gen = runChatTurn({
+        provider: target.provider,
+        apiKey,
+        model: target.requestModel,
+        system: systemPrompt,
+        thinking: null,
+        maxTokens: 512,
+        tools: [],
+        maxRounds: 1,
+        history: () => history,
+        nextAssistantId: () => uuid(),
+        signal: controller.signal,
+      });
+
+      for await (const ev of gen) {
+        if (ev.type === 'text_delta') {
+          output += ev.text;
+        } else if (ev.type === 'error' || ev.type === 'aborted') {
+          return { prompt: fallback, usedLlm: false };
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const cleaned = cleanLlmEnrichedPrompt(output);
+    if (!cleaned) {
+      return { prompt: fallback, usedLlm: false };
+    }
+    return { prompt: cleaned, usedLlm: true };
+  } catch {
+    return { prompt: fallback, usedLlm: false };
+  }
 }

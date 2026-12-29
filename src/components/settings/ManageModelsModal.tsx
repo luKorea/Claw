@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AudioLinesIcon,
   BrainIcon,
@@ -11,6 +11,7 @@ import {
   PlusIcon,
   RefreshCwIcon,
   SearchIcon,
+  Trash2Icon,
   WrenchIcon,
 } from 'lucide-react';
 
@@ -61,6 +62,9 @@ interface ManageModelsModalProps {
   onAddModel: (modelId: string) => void | Promise<void>;
   onRemoveModel: (modelId: string) => void | Promise<void>;
   onAddMany?: (modelIds: string[]) => void | Promise<void>;
+  onRemoveMany?: (modelIds: string[]) => void | Promise<void>;
+  /** 最少需保留的已启用模型数量（自定义服务商为 1，内置平台为 0） */
+  minActiveCount?: number;
   defaultSupportsThinking?: boolean;
   defaultSupportsTools?: boolean;
 }
@@ -79,13 +83,27 @@ export function ManageModelsModal({
   onAddModel,
   onRemoveModel,
   onAddMany,
+  onRemoveMany,
+  minActiveCount = 0,
   defaultSupportsThinking = false,
   defaultSupportsTools = true,
 }: ManageModelsModalProps) {
   const [query, setQuery] = useState('');
   const [chip, setChip] = useState<ModelFilterChip>('all');
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [addingAll, setAddingAll] = useState(false);
+  const [bulkBusyKey, setBulkBusyKey] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+
+  // 打开弹窗或切换服务商时重置搜索词、筛选芯片与局部提示态
+  useEffect(() => {
+    setQuery('');
+    setChip('all');
+    setBusyId(null);
+    setBulkBusyKey(null);
+    setActionError(null);
+    setActionNotice(null);
+  }, [open, providerName]);
 
   const entries = useMemo<ProviderModelEntry[]>(() => {
     const uniq = Array.from(new Set([...candidateIds, ...activeIds]));
@@ -121,7 +139,18 @@ export function ManageModelsModal({
     [activeIds, filtered],
   );
 
+  const addedFilteredIds = useMemo(
+    () => filtered.filter((item) => activeIds.has(item.id)).map((item) => item.id),
+    [activeIds, filtered],
+  );
+
   const handleToggle = async (modelId: string, currentlyActive: boolean) => {
+    setActionError(null);
+    setActionNotice(null);
+    if (currentlyActive && minActiveCount > 0 && activeIds.size <= minActiveCount) {
+      setActionError('至少保留一个模型，无法移除最后一个模型');
+      return;
+    }
     setBusyId(modelId);
     try {
       if (currentlyActive) {
@@ -129,26 +158,73 @@ export function ManageModelsModal({
       } else {
         await onAddModel(modelId);
       }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyId(null);
     }
   };
 
-  const handleAddAllFiltered = async () => {
-    if (unaddedFilteredIds.length === 0) return;
-    setAddingAll(true);
+  const executeAddIds = async (ids: string[], key: string) => {
+    if (ids.length === 0) return;
+    setActionError(null);
+    setActionNotice(null);
+    setBulkBusyKey(key);
     try {
       if (onAddMany) {
-        await onAddMany(unaddedFilteredIds);
+        await onAddMany(ids);
       } else {
-        for (const id of unaddedFilteredIds) {
+        for (const id of ids) {
           await onAddModel(id);
         }
       }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
-      setAddingAll(false);
+      setBulkBusyKey(null);
     }
   };
+
+  const executeRemoveIds = async (ids: string[], key: string) => {
+    if (ids.length === 0) return;
+    setActionError(null);
+    setActionNotice(null);
+
+    const maxRemovable =
+      minActiveCount > 0
+        ? Math.max(0, activeIds.size - minActiveCount)
+        : ids.length;
+    if (maxRemovable === 0) {
+      setActionError('至少保留一个模型，无法移除最后一个模型');
+      return;
+    }
+
+    const toRemove = ids.slice(0, maxRemovable);
+    const preservedMinimum = toRemove.length < ids.length;
+
+    setBulkBusyKey(key);
+    try {
+      if (onRemoveMany) {
+        await onRemoveMany(toRemove);
+      } else {
+        for (const id of toRemove) {
+          await onRemoveModel(id);
+        }
+      }
+      if (preservedMinimum) {
+        setActionNotice(
+          `已移除 ${toRemove.length} 个模型，并自动保留最后 ${minActiveCount} 个模型`,
+        );
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBulkBusyKey(null);
+    }
+  };
+
+  const displayError = actionError ?? fetchError;
+  const displayNotice = actionNotice ?? fetchNotice;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -192,7 +268,7 @@ export function ManageModelsModal({
           )}
         </div>
 
-        {/* Category Filter Chips + Add All */}
+        {/* Category Filter Chips + Bulk Actions */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
             {FILTER_CHIPS.map((item) => {
@@ -220,7 +296,7 @@ export function ManageModelsModal({
             })}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-[11px] text-muted-foreground tabular-nums">
               显示 {filtered.length} / {entries.length}
             </span>
@@ -229,23 +305,48 @@ export function ManageModelsModal({
               variant="secondary"
               size="sm"
               className="h-7 px-2.5 text-xs"
-              disabled={unaddedFilteredIds.length === 0 || addingAll}
-              onClick={() => void handleAddAllFiltered()}
+              disabled={unaddedFilteredIds.length === 0 || bulkBusyKey !== null}
+              onClick={() => void executeAddIds(unaddedFilteredIds, 'add-all')}
             >
-              {addingAll ? <Spinner size="sm" /> : <CheckIcon className="size-3" />}
+              {bulkBusyKey === 'add-all' ? (
+                <Spinner size="sm" />
+              ) : (
+                <CheckIcon className="size-3" />
+              )}
               添加全部筛选结果
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 px-2.5 text-xs text-muted-foreground hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
+              disabled={addedFilteredIds.length === 0 || bulkBusyKey !== null}
+              onClick={() => void executeRemoveIds(addedFilteredIds, 'remove-all')}
+            >
+              {bulkBusyKey === 'remove-all' ? (
+                <Spinner size="sm" />
+              ) : (
+                <Trash2Icon className="size-3" />
+              )}
+              移除筛选结果
             </Button>
           </div>
         </div>
 
-        {fetchError && (
-          <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-            {fetchError}
+        {displayError && (
+          <div
+            role="alert"
+            className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          >
+            {displayError}
           </div>
         )}
-        {fetchNotice && !fetchError && (
-          <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-700 dark:text-emerald-300">
-            {fetchNotice}
+        {displayNotice && !displayError && (
+          <div
+            role="status"
+            className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-700 dark:text-emerald-300"
+          >
+            {displayNotice}
           </div>
         )}
 
@@ -257,133 +358,196 @@ export function ManageModelsModal({
               正在拉取服务端模型目录…
             </div>
           ) : grouped.length === 0 ? (
-            <div className="py-12 text-center text-xs text-muted-foreground">
-              当前筛选条件下没有匹配的模型
+            <div className="flex flex-col items-center justify-center gap-2.5 py-12 text-center text-xs text-muted-foreground">
+              <span>当前筛选条件下没有匹配的模型</span>
+              {(query.trim() !== '' || chip !== 'all') && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2.5 text-xs"
+                  onClick={() => {
+                    setQuery('');
+                    setChip('all');
+                  }}
+                >
+                  重置筛选
+                </Button>
+              )}
             </div>
           ) : (
-            grouped.map((group) => (
-              <div key={group.family} className="space-y-1.5">
-                <div className="flex items-center justify-between px-1">
-                  <span className="text-[11px] font-semibold tracking-wide text-muted-foreground">
-                    {group.family}
-                  </span>
-                  <span className="text-[11px] text-muted-foreground tabular-nums">
-                    {group.models.length}
-                  </span>
-                </div>
-                <div className="divide-y rounded-lg border bg-card">
-                  {group.models.map((model) => {
-                    const isAdded = activeIds.has(model.id);
-                    const isBusy = busyId === model.id;
-                    return (
-                      <div
-                        key={model.id}
-                        className="flex items-center justify-between gap-3 px-3 py-2"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="truncate text-xs font-medium text-foreground">
-                              {model.label}
-                            </span>
-                            {model.modality === 'image' && (
-                              <Badge
-                                variant="outline"
-                                className="gap-0.5 border-sky-500/30 bg-sky-500/8 px-1.5 py-0 text-[10px] text-sky-700 dark:text-sky-300"
-                              >
-                                <ImageIcon className="size-2.5" />
-                                生图
-                              </Badge>
-                            )}
-                            {model.modality === 'video' && (
-                              <Badge
-                                variant="outline"
-                                className="gap-0.5 border-violet-500/30 bg-violet-500/8 px-1.5 py-0 text-[10px] text-violet-700 dark:text-violet-300"
-                              >
-                                <FilmIcon className="size-2.5" />
-                                生视频
-                              </Badge>
-                            )}
-                            {model.modality === 'embedding' && (
-                              <Badge
-                                variant="outline"
-                                className="gap-0.5 border-border bg-muted/60 px-1.5 py-0 text-[10px] text-muted-foreground"
-                              >
-                                <DatabaseIcon className="size-2.5" />
-                                向量
-                              </Badge>
-                            )}
-                            {model.modality === 'audio' && (
-                              <Badge
-                                variant="outline"
-                                className="gap-0.5 border-teal-500/30 bg-teal-500/8 px-1.5 py-0 text-[10px] text-teal-700 dark:text-teal-300"
-                              >
-                                <AudioLinesIcon className="size-2.5" />
-                                语音
-                              </Badge>
-                            )}
-                            {model.modality === 'chat' && model.supportsThinking && (
-                              <Badge
-                                variant="outline"
-                                className="gap-0.5 border-indigo-500/30 bg-indigo-500/8 px-1.5 py-0 text-[10px] text-indigo-700 dark:text-indigo-300"
-                              >
-                                <BrainIcon className="size-2.5" />
-                                推理
-                              </Badge>
-                            )}
-                            {model.modality === 'chat' && model.supportsVision && (
-                              <Badge
-                                variant="outline"
-                                className="gap-0.5 border-emerald-500/30 bg-emerald-500/8 px-1.5 py-0 text-[10px] text-emerald-700 dark:text-emerald-300"
-                              >
-                                <EyeIcon className="size-2.5" />
-                                视觉
-                              </Badge>
-                            )}
-                            {model.modality === 'chat' && model.supportsTools && (
-                              <Badge
-                                variant="outline"
-                                className="gap-0.5 border-amber-500/30 bg-amber-500/8 px-1.5 py-0 text-[10px] text-amber-700 dark:text-amber-300"
-                              >
-                                <WrenchIcon className="size-2.5" />
-                                工具
-                              </Badge>
+            grouped.map((group) => {
+              const unaddedInFamily = group.models
+                .filter((m) => !activeIds.has(m.id))
+                .map((m) => m.id);
+              const addedInFamily = group.models
+                .filter((m) => activeIds.has(m.id))
+                .map((m) => m.id);
+              const addFamilyKey = `add-family:${group.family}`;
+              const removeFamilyKey = `remove-family:${group.family}`;
+
+              return (
+                <div key={group.family} className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-semibold tracking-wide text-muted-foreground">
+                        {group.family}
+                      </span>
+                      <span className="text-[11px] text-muted-foreground tabular-nums">
+                        {addedInFamily.length}/{group.models.length}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {unaddedInFamily.length > 0 && (
+                        <button
+                          type="button"
+                          aria-label={`全选 ${group.family} 系列`}
+                          disabled={bulkBusyKey !== null}
+                          onClick={() => void executeAddIds(unaddedInFamily, addFamilyKey)}
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary transition-colors hover:bg-primary/10 disabled:opacity-50"
+                        >
+                          {bulkBusyKey === addFamilyKey ? (
+                            <Spinner size="sm" />
+                          ) : (
+                            <PlusIcon className="size-2.5" />
+                          )}
+                          全选本系列
+                        </button>
+                      )}
+                      {addedInFamily.length > 0 && (
+                        <button
+                          type="button"
+                          aria-label={`移除 ${group.family} 系列`}
+                          disabled={bulkBusyKey !== null}
+                          onClick={() =>
+                            void executeRemoveIds(addedInFamily, removeFamilyKey)
+                          }
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-rose-500/10 hover:text-rose-600 disabled:opacity-50 dark:hover:text-rose-400"
+                        >
+                          {bulkBusyKey === removeFamilyKey ? (
+                            <Spinner size="sm" />
+                          ) : (
+                            <MinusIcon className="size-2.5" />
+                          )}
+                          移除本系列
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="divide-y rounded-lg border bg-card">
+                    {group.models.map((model) => {
+                      const isAdded = activeIds.has(model.id);
+                      const isBusy = busyId === model.id;
+                      return (
+                        <div
+                          key={model.id}
+                          className="flex items-center justify-between gap-3 px-3 py-2"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="truncate text-xs font-medium text-foreground">
+                                {model.label}
+                              </span>
+                              {model.modality === 'image' && (
+                                <Badge
+                                  variant="outline"
+                                  className="gap-0.5 border-sky-500/30 bg-sky-500/8 px-1.5 py-0 text-[10px] text-sky-700 dark:text-sky-300"
+                                >
+                                  <ImageIcon className="size-2.5" />
+                                  生图
+                                </Badge>
+                              )}
+                              {model.modality === 'video' && (
+                                <Badge
+                                  variant="outline"
+                                  className="gap-0.5 border-violet-500/30 bg-violet-500/8 px-1.5 py-0 text-[10px] text-violet-700 dark:text-violet-300"
+                                >
+                                  <FilmIcon className="size-2.5" />
+                                  生视频
+                                </Badge>
+                              )}
+                              {model.modality === 'embedding' && (
+                                <Badge
+                                  variant="outline"
+                                  className="gap-0.5 border-border bg-muted/60 px-1.5 py-0 text-[10px] text-muted-foreground"
+                                >
+                                  <DatabaseIcon className="size-2.5" />
+                                  向量
+                                </Badge>
+                              )}
+                              {model.modality === 'audio' && (
+                                <Badge
+                                  variant="outline"
+                                  className="gap-0.5 border-teal-500/30 bg-teal-500/8 px-1.5 py-0 text-[10px] text-teal-700 dark:text-teal-300"
+                                >
+                                  <AudioLinesIcon className="size-2.5" />
+                                  语音
+                                </Badge>
+                              )}
+                              {model.modality === 'chat' && model.supportsThinking && (
+                                <Badge
+                                  variant="outline"
+                                  className="gap-0.5 border-indigo-500/30 bg-indigo-500/8 px-1.5 py-0 text-[10px] text-indigo-700 dark:text-indigo-300"
+                                >
+                                  <BrainIcon className="size-2.5" />
+                                  推理
+                                </Badge>
+                              )}
+                              {model.modality === 'chat' && model.supportsVision && (
+                                <Badge
+                                  variant="outline"
+                                  className="gap-0.5 border-emerald-500/30 bg-emerald-500/8 px-1.5 py-0 text-[10px] text-emerald-700 dark:text-emerald-300"
+                                >
+                                  <EyeIcon className="size-2.5" />
+                                  视觉
+                                </Badge>
+                              )}
+                              {model.modality === 'chat' && model.supportsTools && (
+                                <Badge
+                                  variant="outline"
+                                  className="gap-0.5 border-amber-500/30 bg-amber-500/8 px-1.5 py-0 text-[10px] text-amber-700 dark:text-amber-300"
+                                >
+                                  <WrenchIcon className="size-2.5" />
+                                  工具
+                                </Badge>
+                              )}
+                            </div>
+                            {model.label !== model.id && (
+                              <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
+                                {model.id}
+                              </p>
                             )}
                           </div>
-                          {model.label !== model.id && (
-                            <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
-                              {model.id}
-                            </p>
-                          )}
-                        </div>
 
-                        <Button
-                          type="button"
-                          size="icon-sm"
-                          variant="outline"
-                          disabled={isBusy}
-                          aria-label={isAdded ? `移除模型 ${model.id}` : `添加模型 ${model.id}`}
-                          onClick={() => void handleToggle(model.id, isAdded)}
-                          className={cn(
-                            'size-7 shrink-0 rounded-md transition-colors',
-                            isAdded
-                              ? 'border-rose-500/35 bg-rose-500/10 text-rose-600 hover:bg-rose-500/20 hover:text-rose-700 dark:text-rose-400'
-                              : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-600 hover:bg-emerald-500/20 hover:text-emerald-700 dark:text-emerald-400',
-                          )}
-                        >
-                          {isBusy ? (
-                            <Spinner size="sm" />
-                          ) : isAdded ? (
-                            <MinusIcon className="size-3.5" />
-                          ) : (
-                            <PlusIcon className="size-3.5" />
-                          )}
-                        </Button>
-                      </div>
-                    );
-                  })}
+                          <Button
+                            type="button"
+                            size="icon-sm"
+                            variant="outline"
+                            disabled={isBusy || bulkBusyKey !== null}
+                            aria-label={isAdded ? `移除模型 ${model.id}` : `添加模型 ${model.id}`}
+                            onClick={() => void handleToggle(model.id, isAdded)}
+                            className={cn(
+                              'size-7 shrink-0 rounded-md transition-colors',
+                              isAdded
+                                ? 'border-rose-500/35 bg-rose-500/10 text-rose-600 hover:bg-rose-500/20 hover:text-rose-700 dark:text-rose-400'
+                                : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-600 hover:bg-emerald-500/20 hover:text-emerald-700 dark:text-emerald-400',
+                            )}
+                          >
+                            {isBusy ? (
+                              <Spinner size="sm" />
+                            ) : isAdded ? (
+                              <MinusIcon className="size-3.5" />
+                            ) : (
+                              <PlusIcon className="size-3.5" />
+                            )}
+                          </Button>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </DialogContent>

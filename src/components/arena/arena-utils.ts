@@ -123,7 +123,7 @@ export function buildArenaModelCatalog(
       'gpt-5',
       'MiniMax-M2.7',
       'deepseek-reasoner',
-      'claude-opus-4-8',
+      'claude-opus-4-6',
       'gpt-5-mini',
     ];
     for (const id of fallbackIds) {

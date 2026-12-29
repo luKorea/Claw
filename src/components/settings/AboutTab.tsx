@@ -8,10 +8,11 @@ import { ExternalLinkIcon, RefreshCwIcon, ShieldCheckIcon } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
+import { openExternalUrl } from '@/lib/external-links';
 import { type AvailableUpdate, checkForUpdate } from '@/lib/updater';
 
 const BRAND_ICON_SRC = '/brand/final/claw-ui-mark.svg';
-const FALLBACK_APP_VERSION = '2.0.1';
+const FALLBACK_APP_VERSION = '2.1.0';
 
 interface AboutTabProps {
   onUpdateAvailable?: (update: AvailableUpdate) => void;
@@ -133,8 +134,10 @@ export function AboutTab({ onUpdateAvailable }: AboutTabProps) {
           <a
             className="inline-flex items-center gap-1 text-primary hover:underline"
             href="https://github.com/luKorea/Claw"
-            target="_blank"
-            rel="noreferrer"
+            onClick={(e) => {
+              e.preventDefault();
+              void openExternalUrl('https://github.com/luKorea/Claw');
+            }}
           >
             https://github.com/luKorea/Claw
             <ExternalLinkIcon className="size-3" />
