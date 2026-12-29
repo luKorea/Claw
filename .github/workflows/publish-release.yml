@@ -12,6 +12,7 @@ jobs:
   publish-tauri:
     name: Publish ${{ matrix.name }}
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -20,7 +21,7 @@ jobs:
             platform: windows-latest
             args: ''
           - name: macOS universal
-            platform: macos-latest
+            platform: macos-15-intel
             args: '--target universal-apple-darwin'
           - name: Linux x64
             platform: ubuntu-22.04
@@ -56,7 +57,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ startsWith(matrix.platform, 'macos-') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - name: Cache Rust
         uses: swatinem/rust-cache@v2

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { DownloadIcon, RefreshCcwIcon, RotateCwIcon } from 'lucide-react';
+import { DownloadIcon, ExternalLinkIcon, RefreshCcwIcon, RotateCwIcon } from 'lucide-react';
 
 import { Markdown } from '@/components/chat/Markdown';
 import { Button } from '@/components/ui/button';
@@ -12,9 +12,11 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Spinner } from '@/components/ui/spinner';
+import { openExternalUrl } from '@/lib/external-links';
 import {
   type AvailableUpdate,
   type UpdateProgress,
+  CLAW_RELEASES_DOWNLOAD_URL,
   checkForUpdate,
   downloadAndInstallUpdate,
   relaunchForUpdate,
@@ -207,6 +209,13 @@ export function UpdatePrompt({
             <>
               <Button variant="outline" onClick={() => setOpen(false)}>
                 关闭
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => void openExternalUrl(CLAW_RELEASES_DOWNLOAD_URL)}
+              >
+                <ExternalLinkIcon className="size-4" />
+                手动下载
               </Button>
               <Button onClick={() => void handleInstall()}>
                 <RotateCwIcon className="size-4" />

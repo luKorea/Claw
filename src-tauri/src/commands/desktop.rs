@@ -335,6 +335,188 @@ pub async fn set_close_to_tray(enabled: bool) -> AppResult<()> {
     Ok(())
 }
 
+/// 解析 `scutil --proxy` 输出，优先返回 HTTP/HTTPS 代理（兼容 Clash/Mihomo/Surge），其次 SOCKS5。
+pub(crate) fn parse_scutil_proxy_output(output: &str) -> Option<String> {
+    let mut http_enabled = false;
+    let mut http_host: Option<String> = None;
+    let mut http_port: Option<String> = None;
+    let mut https_enabled = false;
+    let mut https_host: Option<String> = None;
+    let mut https_port: Option<String> = None;
+    let mut socks_enabled = false;
+    let mut socks_host: Option<String> = None;
+    let mut socks_port: Option<String> = None;
+
+    for raw_line in output.lines() {
+        let Some((k, v)) = raw_line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "HTTPEnable" => http_enabled = val == "1",
+            "HTTPProxy" if !val.is_empty() => http_host = Some(val.to_string()),
+            "HTTPPort" if !val.is_empty() && val != "0" => http_port = Some(val.to_string()),
+            "HTTPSEnable" => https_enabled = val == "1",
+            "HTTPSProxy" if !val.is_empty() => https_host = Some(val.to_string()),
+            "HTTPSPort" if !val.is_empty() && val != "0" => https_port = Some(val.to_string()),
+            "SOCKSEnable" => socks_enabled = val == "1",
+            "SOCKSProxy" if !val.is_empty() => socks_host = Some(val.to_string()),
+            "SOCKSPort" if !val.is_empty() && val != "0" => socks_port = Some(val.to_string()),
+            _ => {}
+        }
+    }
+
+    if https_enabled {
+        if let (Some(host), Some(port)) = (https_host, https_port) {
+            return Some(format!("http://{host}:{port}"));
+        }
+    }
+    if http_enabled {
+        if let (Some(host), Some(port)) = (http_host, http_port) {
+            return Some(format!("http://{host}:{port}"));
+        }
+    }
+    if socks_enabled {
+        if let (Some(host), Some(port)) = (socks_host, socks_port) {
+            return Some(format!("socks5://{host}:{port}"));
+        }
+    }
+    None
+}
+
+/// 归一化环境变量或 Windows 注册表中的代理地址（支持 `https=...;http=...` 与裸 `host:port`）。
+pub(crate) fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let candidate = if trimmed.contains('=') {
+        let mut https_val: Option<&str> = None;
+        let mut http_val: Option<&str> = None;
+        let mut socks_val: Option<&str> = None;
+        for part in trimmed.split(';') {
+            let Some((k, v)) = part.split_once('=') else {
+                continue;
+            };
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match key.as_str() {
+                "https" => https_val = Some(val),
+                "http" => http_val = Some(val),
+                "socks" | "socks5" => socks_val = Some(val),
+                _ => {}
+            }
+        }
+        if let Some(v) = https_val.or(http_val) {
+            v.to_string()
+        } else if let Some(v) = socks_val {
+            if v.contains("://") {
+                v.to_string()
+            } else {
+                format!("socks5://{v}")
+            }
+        } else {
+            return None;
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    let with_scheme = if candidate.contains("://") {
+        candidate
+    } else {
+        format!("http://{candidate}")
+    };
+
+    let parsed = reqwest::Url::parse(&with_scheme).ok()?;
+    if matches!(
+        parsed.scheme(),
+        "http" | "https" | "socks5" | "socks5h" | "socks4"
+    ) && parsed.host_str().is_some()
+    {
+        Some(with_scheme)
+    } else {
+        None
+    }
+}
+
+fn detect_system_proxy() -> Option<String> {
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            if let Some(normalized) = normalize_proxy_url(&val) {
+                return Some(normalized);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = std::process::Command::new("/usr/sbin/scutil")
+            .arg("--proxy")
+            .output()
+        {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                if let Some(proxy) = parse_scutil_proxy_output(&text) {
+                    return Some(proxy);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let key_path = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+        let enabled = std::process::Command::new("reg")
+            .args(["query", key_path, "/v", "ProxyEnable"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                let txt = String::from_utf8_lossy(&o.stdout);
+                txt.contains("0x1")
+            })
+            .unwrap_or(false);
+        if enabled {
+            if let Ok(output) = std::process::Command::new("reg")
+                .args(["query", key_path, "/v", "ProxyServer"])
+                .output()
+            {
+                if output.status.success() {
+                    let txt = String::from_utf8_lossy(&output.stdout);
+                    for line in txt.lines() {
+                        if let Some(idx) = line.find("REG_SZ") {
+                            let val = line[idx + "REG_SZ".len()..].trim();
+                            if let Some(normalized) = normalize_proxy_url(val) {
+                                return Some(normalized);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[tauri::command]
+pub async fn get_system_proxy() -> Option<String> {
+    detect_system_proxy()
+}
+
 #[tauri::command]
 pub async fn toggle_spotlight_window(app: AppHandle) -> AppResult<()> {
     toggle_spotlight_window_inner(&app)
@@ -469,5 +651,60 @@ mod tests {
         assert!(is_close_to_tray_enabled());
         set_close_to_tray_state(false);
         assert!(!is_close_to_tray_enabled());
+    }
+
+    #[test]
+    fn parse_scutil_proxy_extracts_http_https_and_socks_proxies() {
+        let clash_output = r#"<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7897
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7897
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7897
+  SOCKSProxy : 127.0.0.1
+}"#;
+        assert_eq!(
+            parse_scutil_proxy_output(clash_output).as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+
+        let socks_only = r#"<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  SOCKSEnable : 1
+  SOCKSPort : 1080
+  SOCKSProxy : 127.0.0.1
+}"#;
+        assert_eq!(
+            parse_scutil_proxy_output(socks_only).as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
+
+        let disabled = r#"<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  SOCKSEnable : 0
+}"#;
+        assert_eq!(parse_scutil_proxy_output(disabled), None);
+    }
+
+    #[test]
+    fn normalize_proxy_url_handles_bare_and_windows_per_scheme_strings() {
+        assert_eq!(
+            normalize_proxy_url("127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            normalize_proxy_url("http=127.0.0.1:7890;https=127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            normalize_proxy_url("socks=127.0.0.1:1080").as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
+        assert_eq!(normalize_proxy_url(""), None);
     }
 }

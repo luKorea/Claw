@@ -12,6 +12,7 @@ const mockedOpenExternalUrl = vi.mocked(openExternalUrl);
 
 vi.mock('@/lib/updater', async () => {
   return {
+    CLAW_RELEASES_DOWNLOAD_URL: 'https://korealu.top/claw-releases/',
     checkForUpdate: vi.fn(),
   };
 });
@@ -64,12 +65,12 @@ describe('AboutTab', () => {
     expect(mockedGetVersion).toHaveBeenCalledTimes(1);
   });
 
-  it('在非 Tauri 浏览器预览环境下回退显示默认版本号 v2.1.0', async () => {
+  it('在非 Tauri 浏览器预览环境下回退显示默认版本号 v2.1.1', async () => {
     mockedGetVersion.mockRejectedValueOnce(new Error('not in tauri'));
 
     render(<AboutTab />);
 
-    expect(await screen.findByText(/v2\.1\.0/)).toBeInTheDocument();
+    expect(await screen.findByText(/v2\.1\.1/)).toBeInTheDocument();
   });
 
   it('手动检查无更新时展示已是最新版本', async () => {

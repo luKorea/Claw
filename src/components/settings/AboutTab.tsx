@@ -9,10 +9,14 @@ import { ExternalLinkIcon, RefreshCwIcon, ShieldCheckIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
 import { openExternalUrl } from '@/lib/external-links';
-import { type AvailableUpdate, checkForUpdate } from '@/lib/updater';
+import {
+  type AvailableUpdate,
+  CLAW_RELEASES_DOWNLOAD_URL,
+  checkForUpdate,
+} from '@/lib/updater';
 
 const BRAND_ICON_SRC = '/brand/final/claw-ui-mark.svg';
-const FALLBACK_APP_VERSION = '2.1.0';
+const FALLBACK_APP_VERSION = '2.1.1';
 
 interface AboutTabProps {
   onUpdateAvailable?: (update: AvailableUpdate) => void;
@@ -103,15 +107,29 @@ export function AboutTab({ onUpdateAvailable }: AboutTabProps) {
             检查更新
           </Button>
           {updateMessage && (
-            <span
-              className={
-                updateMessageTone === 'destructive'
-                  ? 'text-xs text-destructive'
-                  : 'text-xs text-muted-foreground'
-              }
-            >
-              {updateMessage}
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={
+                  updateMessageTone === 'destructive'
+                    ? 'text-xs text-destructive'
+                    : 'text-xs text-muted-foreground'
+                }
+              >
+                {updateMessage}
+              </span>
+              {updateMessageTone === 'destructive' && (
+                <Button
+                  type="button"
+                  variant="link"
+                  size="sm"
+                  className="h-auto px-0 text-xs"
+                  onClick={() => void openExternalUrl(CLAW_RELEASES_DOWNLOAD_URL)}
+                >
+                  手动下载最新版
+                  <ExternalLinkIcon className="ml-1 size-3" />
+                </Button>
+              )}
+            </div>
           )}
         </div>
       </section>

@@ -182,6 +182,7 @@ pub fn run() {
             commands::desktop::save_text_file,
             commands::desktop::read_image_as_data_url,
             commands::desktop::set_close_to_tray,
+            commands::desktop::get_system_proxy,
             commands::desktop::toggle_spotlight_window,
             commands::desktop::promote_spotlight_to_main,
             commands::desktop::send_desktop_notification,

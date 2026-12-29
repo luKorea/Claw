@@ -11,6 +11,7 @@ import {
 
 vi.mock('@/lib/updater', async () => {
   return {
+    CLAW_RELEASES_DOWNLOAD_URL: 'https://korealu.top/claw-releases/',
     checkForUpdate: vi.fn(),
     downloadAndInstallUpdate: vi.fn(),
     relaunchForUpdate: vi.fn(),

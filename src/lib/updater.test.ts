@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
 import { check } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
 
+import { isTauriRuntime } from '@/lib/tauri-bridge';
 import {
   checkForUpdate,
   downloadAndInstallUpdate,
@@ -9,6 +11,12 @@ import {
   type AvailableUpdate,
 } from '@/lib/updater';
 
+vi.mock('@/lib/tauri-bridge', () => ({
+  isTauriRuntime: vi.fn(() => false),
+}));
+
+const mockedInvoke = vi.mocked(invoke);
+const mockedIsTauriRuntime = vi.mocked(isTauriRuntime);
 const mockedCheck = vi.mocked(check);
 const mockedRelaunch = vi.mocked(relaunch);
 
@@ -23,6 +31,9 @@ function makeRawUpdate() {
 
 describe('updater lib', () => {
   beforeEach(() => {
+    mockedInvoke.mockReset();
+    mockedIsTauriRuntime.mockReset();
+    mockedIsTauriRuntime.mockReturnValue(false);
     mockedCheck.mockReset();
     mockedRelaunch.mockReset();
     mockedRelaunch.mockResolvedValue(undefined);
@@ -53,15 +64,51 @@ describe('updater lib', () => {
     });
   });
 
-  it('检查失败时返回 error', async () => {
-    mockedCheck.mockRejectedValue(new Error('network down'));
+  it('检查遇到网络错误且无系统代理时返回友好中文提示', async () => {
+    mockedCheck.mockRejectedValue(
+      new Error(
+        'error sending request for url (https://github.com/luKorea/Claw/releases/latest/download/latest.json)',
+      ),
+    );
 
     const result = await checkForUpdate({ silent: true });
 
-    expect(result).toEqual({
-      status: 'error',
-      message: 'network down',
+    expect(result.status).toBe('error');
+    if (result.status === 'error') {
+      expect(result.message).toContain('无法连接更新服务器');
+    }
+  });
+
+  it('桌面端直连失败时自动探测系统代理并重试成功', async () => {
+    const rawUpdate = makeRawUpdate();
+    mockedIsTauriRuntime.mockReturnValue(true);
+    mockedInvoke.mockResolvedValue('http://127.0.0.1:7897');
+    mockedCheck
+      .mockRejectedValueOnce(new Error('error sending request for url (...)'))
+      .mockResolvedValueOnce(rawUpdate as never);
+
+    const result = await checkForUpdate({ silent: false });
+
+    expect(mockedInvoke).toHaveBeenCalledWith('get_system_proxy');
+    expect(mockedCheck).toHaveBeenNthCalledWith(1, { timeout: 15_000 });
+    expect(mockedCheck).toHaveBeenNthCalledWith(2, {
+      proxy: 'http://127.0.0.1:7897',
+      timeout: 20_000,
     });
+    expect(result.status).toBe('available');
+  });
+
+  it('桌面端直连与系统代理均失败时提示双链路不可达', async () => {
+    mockedIsTauriRuntime.mockReturnValue(true);
+    mockedInvoke.mockResolvedValue('http://127.0.0.1:7897');
+    mockedCheck.mockRejectedValue(new Error('error sending request for url (...)'));
+
+    const result = await checkForUpdate({ silent: false });
+
+    expect(result.status).toBe('error');
+    if (result.status === 'error') {
+      expect(result.message).toContain('直连与系统代理均无法连接更新服务器');
+    }
   });
 
   it('下载并安装时上报进度', async () => {
