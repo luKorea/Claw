@@ -14,13 +14,32 @@ export interface ToolParameters {
   [key: string]: unknown;
 }
 
+export type ToolCategory =
+  | 'filesystem'
+  | 'search'
+  | 'shell'
+  | 'web'
+  | 'knowledge'
+  | 'memory'
+  | 'artifact'
+  | 'agent'
+  | 'mcp';
+
+export type ToolRiskCategory = 'read' | 'write' | 'shell' | 'network' | 'agent';
+
 export interface ToolDefinition {
   name: string;
   description: string;
   /** JSON Schema 描述工具参数 */
   parameters: ToolParameters;
-  /** 工具来源: 内置 / MCP (MCP 在 v1.1 暂未启用) */
+  /** 工具来源: 内置 / MCP */
   source: 'builtin' | 'mcp';
+  /** 工具功能分组（用于设置页与审批提示） */
+  category?: ToolCategory;
+  /** 风险分类（决定审批门禁行为） */
+  risk?: ToolRiskCategory;
+  /** 是否高风险写/执行工具 */
+  dangerous?: boolean;
   /** MCP server id(仅 source === 'mcp' 时存在) */
   mcp_server_id?: string;
   /** MCP 原始工具名,UI 展示和后端路由时使用 */

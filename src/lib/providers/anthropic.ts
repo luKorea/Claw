@@ -13,8 +13,60 @@ import type {
   ProviderAdapter,
 } from '@/lib/providers/types';
 import type { ToolDefinition } from '@/types/tool';
-import type { Usage } from '@/types/claude';
+import type { ContentBlock, Usage } from '@/types/claude';
 import type { ProviderId } from '@/types/providers';
+
+type AnthropicImageMediaType = 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp';
+
+const ANTHROPIC_IMAGE_MEDIA_TYPES = new Set<AnthropicImageMediaType>([
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+]);
+
+function normalizeAnthropicMediaType(mimeType: string): AnthropicImageMediaType {
+  const lower = mimeType.trim().toLowerCase();
+  if (ANTHROPIC_IMAGE_MEDIA_TYPES.has(lower as AnthropicImageMediaType)) {
+    return lower as AnthropicImageMediaType;
+  }
+  if (lower === 'image/jpg') return 'image/jpeg';
+  return 'image/png';
+}
+
+function parseDataUrl(
+  dataUrl: string,
+  fallbackMime: string,
+): { mediaType: AnthropicImageMediaType; data: string } | null {
+  const match = /^data:([^;,]+);base64,(.+)$/i.exec(dataUrl.trim());
+  if (!match) return null;
+  return {
+    mediaType: normalizeAnthropicMediaType(match[1] || fallbackMime),
+    data: match[2]!,
+  };
+}
+
+function toAnthropicUserBlocks(blocks: readonly ContentBlock[]): Anthropic.ContentBlockParam[] {
+  const out: Anthropic.ContentBlockParam[] = [];
+  for (const block of blocks) {
+    if (block.type === 'text') {
+      if (block.text) out.push({ type: 'text', text: block.text });
+    } else if (block.type === 'image') {
+      const parsed = parseDataUrl(block.data_url, block.mime_type);
+      if (parsed) {
+        out.push({
+          type: 'image',
+          source: {
+            type: 'base64',
+            media_type: parsed.mediaType,
+            data: parsed.data,
+          },
+        });
+      }
+    }
+  }
+  return out;
+}
 
 /** Anthropic 强制 max_tokens > budget_tokens */
 export function resolveAnthropicMaxTokens(thinking?: { budget_tokens: number } | null): number {
@@ -69,6 +121,15 @@ export function toAnthropicMessages(msgs: AdapterRequest['messages']): Anthropic
         });
       }
       out.push({ role: 'assistant', content: blocks });
+      continue;
+    }
+
+    if (Array.isArray(m.content)) {
+      const blocks = toAnthropicUserBlocks(m.content);
+      out.push({
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        content: blocks.length > 0 ? blocks : '',
+      });
       continue;
     }
 

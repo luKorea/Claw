@@ -41,3 +41,8 @@ pub fn pool() -> AppResult<SqlitePool> {
         .cloned()
         .ok_or_else(|| AppError::Other("db pool not ready".into()))
 }
+
+#[cfg(test)]
+pub fn set_test_pool(pool: SqlitePool) {
+    let _ = POOL.set(pool);
+}

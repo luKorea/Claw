@@ -1,9 +1,11 @@
 mod commands;
 mod db;
 mod error;
+#[cfg(test)]
+mod e2e_live_tests;
 
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_log::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -12,17 +14,45 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_sql::Builder::new().build())
+        .plugin(tauri_plugin_notification::init());
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = {
+        use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut, ShortcutState};
+        let alt_space = Shortcut::new(Some(Modifiers::ALT), Code::Space);
+        builder.plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(move |app, shortcut, event| {
+                    if event.state == ShortcutState::Pressed && shortcut == &alt_space {
+                        if let Err(e) = commands::desktop::toggle_spotlight_window_inner(app) {
+                            log::warn!("global shortcut toggle spotlight failed: {e}");
+                        }
+                    }
+                })
+                .build(),
+        )
+    };
+
+    builder
         .setup(|app| {
-            // 初始化 SQLite 池
+            // 初始化 SQLite 池并执行 Claw 2.0 迁移
             let app_handle = app.handle().clone();
             tauri::async_runtime::block_on(async move {
                 if let Err(e) = db::init_pool(&app_handle).await {
                     log::error!("failed to init db pool: {e}");
                 }
             });
+
+            // 初始化系统托盘与全局快捷键（在无头环境优雅降级）
+            commands::desktop::setup_desktop_os(app);
+
+            // 启动后台定时自动化 Cron 调度循环
+            commands::workstation::spawn_automation_ticker(app.handle().clone());
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            // Settings & Keyring
             commands::settings::get_api_key_status,
             commands::settings::list_api_key_statuses,
             commands::settings::set_api_key,
@@ -30,6 +60,7 @@ pub fn run() {
             commands::settings::get_api_key,
             commands::settings::sync_api_key_status,
             commands::settings::list_configured_providers,
+            // Conversations, Search & Usage Analytics
             commands::conversation::list_conversations,
             commands::conversation::get_conversation,
             commands::conversation::create_conversation,
@@ -39,10 +70,14 @@ pub fn run() {
             commands::conversation::list_messages,
             commands::conversation::save_message,
             commands::conversation::delete_message,
+            commands::conversation::search_messages,
+            commands::conversation::get_usage_analytics,
+            // Prompt Presets
             commands::prompt::list_prompt_presets,
             commands::prompt::create_prompt_preset,
             commands::prompt::update_prompt_preset,
             commands::prompt::delete_prompt_preset,
+            // Models & Providers
             commands::models::list_provider_models,
             commands::minimax::stream_minimax_anthropic,
             commands::minimax::cancel_minimax_stream,
@@ -54,6 +89,7 @@ pub fn run() {
             commands::custom_provider::create_custom_provider,
             commands::custom_provider::update_custom_provider,
             commands::custom_provider::delete_custom_provider,
+            // MCP 2025 Host
             commands::mcp::list_mcp_servers,
             commands::mcp::create_mcp_server,
             commands::mcp::update_mcp_server,
@@ -63,10 +99,74 @@ pub fn run() {
             commands::mcp::delete_mcp_server,
             commands::mcp::set_mcp_server_enabled,
             commands::mcp::refresh_mcp_server_tools,
+            commands::mcp::list_mcp_resources,
+            commands::mcp::read_mcp_resource,
+            commands::mcp::list_mcp_prompts,
+            commands::mcp::get_mcp_prompt,
+            commands::mcp::get_mcp_catalog,
+            // Local Tools & File Checkpoints
             commands::tool::read_text_file,
             commands::tool::list_dir,
             commands::tool::write_text_file,
             commands::tool::pick_directory,
+            commands::tool::edit_file_patch,
+            commands::tool::revert_file_checkpoint,
+            commands::tool::list_file_checkpoints,
+            commands::tool::grep_search,
+            commands::tool::find_files,
+            commands::tool::read_file_tree,
+            commands::tool::get_git_status,
+            commands::tool::get_git_diff,
+            commands::tool::extract_attachment_text,
+            // Streaming Shell
+            commands::shell::run_shell_command,
+            commands::shell::cancel_shell_command,
+            // Web Fetch, Search & Local Model Discovery
+            commands::web::web_fetch,
+            commands::web::web_search,
+            commands::web::discover_local_models,
+            // Workstation: Workspaces, Agents, Skills, Artifacts, KB, Memories, Automations
+            commands::workstation::list_workspaces,
+            commands::workstation::create_workspace,
+            commands::workstation::update_workspace,
+            commands::workstation::delete_workspace,
+            commands::workstation::load_workspace_context,
+            commands::workstation::list_agent_profiles,
+            commands::workstation::upsert_agent_profile,
+            commands::workstation::delete_agent_profile,
+            commands::workstation::list_local_skills,
+            commands::workstation::read_skill_content,
+            commands::workstation::save_local_skill,
+            commands::workstation::list_artifacts,
+            commands::workstation::save_artifact,
+            commands::workstation::delete_artifact,
+            commands::workstation::list_knowledge_bases,
+            commands::workstation::create_knowledge_base,
+            commands::workstation::delete_knowledge_base,
+            commands::workstation::list_kb_documents,
+            commands::workstation::ingest_kb_paths,
+            commands::workstation::delete_kb_document,
+            commands::workstation::search_knowledge_base,
+            commands::workstation::list_memories,
+            commands::workstation::save_memory,
+            commands::workstation::update_memory,
+            commands::workstation::delete_memory,
+            commands::workstation::list_automations,
+            commands::workstation::upsert_automation,
+            commands::workstation::delete_automation,
+            commands::workstation::list_automation_runs,
+            commands::workstation::record_automation_run,
+            // Desktop OS Window & Spotlight
+            commands::desktop::toggle_spotlight_window,
+            commands::desktop::promote_spotlight_to_main,
+            commands::desktop::send_desktop_notification,
+            // AI Image & Video Generation Studio
+            commands::media::list_media_generations,
+            commands::media::generate_image,
+            commands::media::generate_video,
+            commands::media::poll_video_generation,
+            commands::media::delete_media_generation,
+            commands::media::save_media_to_disk,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

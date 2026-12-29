@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { BrainIcon, ChevronDownIcon, ChevronRightIcon } from 'lucide-react';
+import { BrainIcon, ChevronRightIcon } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
@@ -21,7 +21,7 @@ export function ThinkingBlock({ text, streaming, defaultOpen = false }: Props) {
   return (
     <div
       className={cn(
-        'my-2 rounded-md border border-dashed border-muted-foreground/30 bg-muted/40 text-muted-foreground',
+        'my-2 rounded-md border border-dashed border-muted-foreground/30 bg-muted/40 text-muted-foreground transition-colors duration-180',
         'overflow-hidden text-sm',
       )}
     >
@@ -29,14 +29,15 @@ export function ThinkingBlock({ text, streaming, defaultOpen = false }: Props) {
         type="button"
         variant="ghost"
         size="sm"
-        className="h-7 w-full justify-start gap-1.5 rounded-none px-2 text-xs font-normal"
+        className="h-7 w-full justify-start gap-1.5 rounded-none px-2 text-xs font-normal transition-colors duration-150"
         onClick={() => setOpen((v) => !v)}
       >
-        {open ? (
-          <ChevronDownIcon className="size-3" />
-        ) : (
-          <ChevronRightIcon className="size-3" />
-        )}
+        <ChevronRightIcon
+          className={cn(
+            'size-3 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]',
+            open && 'rotate-90',
+          )}
+        />
         <BrainIcon className="size-3" />
         <span>思考过程</span>
         {streaming && !text && (
@@ -44,7 +45,7 @@ export function ThinkingBlock({ text, streaming, defaultOpen = false }: Props) {
         )}
       </Button>
       {open && (
-        <div className="border-t border-dashed border-muted-foreground/20 px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap">
+        <div className="claw-panel-enter border-t border-dashed border-muted-foreground/20 px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap">
           {text || (streaming ? '思考中…' : '')}
         </div>
       )}

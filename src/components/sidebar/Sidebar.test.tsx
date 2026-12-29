@@ -1,19 +1,23 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { ActivityRail } from '@/components/sidebar/ActivityRail';
 import { Sidebar } from '@/components/sidebar/Sidebar';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { useConversations } from '@/hooks/useConversations';
-import { useModelSelection } from '@/hooks/useModelSelection';
 import { useChatStore } from '@/stores/chat';
 import { useSettingsStore } from '@/stores/settings';
+import {
+  resetWorkspacesStoreForTest,
+  useWorkspacesStore,
+} from '@/stores/workspaces';
+import {
+  resetWorkstationStoreForTest,
+  useWorkstationStore,
+} from '@/stores/workstation';
 
 vi.mock('@/hooks/useConversations', () => ({
   useConversations: vi.fn(),
-}));
-
-vi.mock('@/hooks/useModelSelection', () => ({
-  useModelSelection: vi.fn(),
 }));
 
 vi.mock('@/components/sidebar/ConversationList', () => ({
@@ -21,23 +25,22 @@ vi.mock('@/components/sidebar/ConversationList', () => ({
 }));
 
 const mockedUseConversations = vi.mocked(useConversations);
-const mockedUseModelSelection = vi.mocked(useModelSelection);
 
-function renderSidebar() {
+function renderSidebar(onCollapse?: () => void) {
   return render(
     <TooltipProvider>
-      <Sidebar onOpenSettings={() => {}} />
+      <Sidebar onCollapse={onCollapse} />
     </TooltipProvider>,
   );
 }
 
 describe('Sidebar', () => {
   const createNew = vi.fn();
-  const selectModel = vi.fn();
 
   beforeEach(() => {
     createNew.mockReset();
-    selectModel.mockReset();
+    resetWorkstationStoreForTest();
+    resetWorkspacesStoreForTest();
     useChatStore.setState({ isStreaming: false, error: null });
     useSettingsStore.setState({
       theme: 'light',
@@ -50,63 +53,58 @@ describe('Sidebar', () => {
       createNew,
       update: vi.fn(),
     } as unknown as ReturnType<typeof useConversations>);
-    mockedUseModelSelection.mockReturnValue({
-      grouped: {
-        MiniMax: [
-          {
-            id: 'MiniMax-M2.7',
-            label: 'MiniMax M2.7',
-            provider: 'minimaxi',
-            family: 'm2',
-            supportsThinking: true,
-            groupLabel: 'MiniMax',
-          },
-        ],
-        自定义: [
-          {
-            id: 'custom-model:llm:Coding-Doubao-Seed-2.0',
-            label: 'LLM · Coding-Doubao-Seed-2.0-Coding',
-            provider: 'custom:llm',
-            family: 'openai-compatible',
-            supportsThinking: false,
-            groupLabel: '自定义',
-          },
-        ],
-      },
-      flat: [],
-      configuredProviders: new Set(['minimaxi']),
-      hasAvailableModels: true,
-      firstModelId: 'MiniMax-M2.7',
-      isModelAvailable: () => true,
-      getModelLabel: () => 'MiniMax M2.7',
-      requestedModelId: 'MiniMax-M2.7',
-      selectedModelId: 'MiniMax-M2.7',
-      selectedLabel: 'MiniMax M2.7',
-      invalidModelId: null,
-      selectModel,
-    } as unknown as ReturnType<typeof useModelSelection>);
   });
 
-  it('侧边栏品牌位使用 Claw logo 资源', () => {
+  it('侧边栏零重复 Chrome：不渲染重复品牌头、底部主题/设置栏和旧模型卡片', () => {
     renderSidebar();
 
-    expect(screen.getByAltText('Claw')).toHaveAttribute(
-      'src',
-      '/brand/final/claw-ui-mark.svg',
-    );
+    expect(screen.getByTestId('workspace-switcher')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /新建对话/ })).toBeInTheDocument();
+    expect(screen.getByTestId('conversation-list')).toBeInTheDocument();
+
+    expect(screen.queryByAltText('Claw')).not.toBeInTheDocument();
+    expect(screen.queryByText('Workstation 2.0')).not.toBeInTheDocument();
+    expect(screen.queryByText('当前模型')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '设置' })).not.toBeInTheDocument();
   });
 
-  it('模型选项不额外渲染手动选中勾', () => {
-    renderSidebar();
+  it('点击新建对话携带当前激活工作区创建会话，支持折叠按钮回调', async () => {
+    const onCollapse = vi.fn();
+    useWorkspacesStore.setState({
+      workspaces: [
+        {
+          id: 'ws-1',
+          name: 'Claw Repo',
+          rootPath: '/repo/claw',
+          approvalMode: 'ask',
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      activeWorkspaceId: 'ws-1',
+    });
 
-    expect(screen.queryByTestId('sidebar-selected-model-check')).not.toBeInTheDocument();
+    renderSidebar(onCollapse);
+
+    expect(screen.getByTestId('workspace-switcher')).toHaveTextContent('Claw Repo');
+
+    fireEvent.click(screen.getByRole('button', { name: /新建对话/ }));
+    await waitFor(() => {
+      expect(createNew).toHaveBeenCalledWith({
+        workspaceId: 'ws-1',
+        agentProfileId: null,
+      });
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '收起侧栏' }));
+    expect(onCollapse).toHaveBeenCalledTimes(1);
   });
 
-  it('流式中确认新建会话会中断当前回复并创建新会话', async () => {
+  it('流式中确认新建对话会中断当前回复并创建新会话', async () => {
     useChatStore.setState({ isStreaming: true });
     renderSidebar();
 
-    fireEvent.click(screen.getByRole('button', { name: /新建会话/ }));
+    fireEvent.click(screen.getByRole('button', { name: /新建对话/ }));
     fireEvent.click(await screen.findByRole('button', { name: '继续' }));
 
     await waitFor(() => {
@@ -114,26 +112,64 @@ describe('Sidebar', () => {
       expect(useChatStore.getState().isStreaming).toBe(false);
     });
   });
+});
 
-  it('模型下拉支持搜索长模型名', () => {
-    renderSidebar();
-
-    fireEvent.click(screen.getByRole('button', { name: /MiniMax M2.7/ }));
-    fireEvent.change(screen.getByPlaceholderText('搜索模型'), {
-      target: { value: 'Doubao' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: /Coding-Doubao/ }));
-
-    expect(selectModel).toHaveBeenCalledWith('custom-model:llm:Coding-Doubao-Seed-2.0');
+describe('ActivityRail', () => {
+  beforeEach(() => {
+    resetWorkstationStoreForTest();
   });
 
-  it('模型列表使用可滚动视口，避免模型较多时被截断', () => {
-    renderSidebar();
+  it('承载唯一品牌 Logo、视觉创作导航及设置入口', () => {
+    const onOpenSettings = vi.fn();
+    const { rerender } = render(
+      <TooltipProvider>
+        <ActivityRail
+          sidebarCollapsed={false}
+          onToggleSidebar={() => {}}
+          onOpenSettings={onOpenSettings}
+        />
+      </TooltipProvider>,
+    );
 
-    fireEvent.click(screen.getByRole('button', { name: /MiniMax M2.7/ }));
+    expect(screen.getByAltText('Claw')).toHaveAttribute(
+      'src',
+      '/brand/final/claw-ui-mark.svg',
+    );
 
-    const modelList = screen.getByTestId('sidebar-model-list');
-    expect(modelList).toHaveClass('max-h-72', 'overflow-y-auto');
-    expect(screen.getByRole('button', { name: /Coding-Doubao/ })).toBeInTheDocument();
+    // 视觉创作位于对话工作台正下方
+    const navButtons = screen
+      .getByTestId('activity-rail')
+      .querySelectorAll('button[data-nav-view]');
+    const orderedViews = Array.from(navButtons).map((el) =>
+      el.getAttribute('data-nav-view'),
+    );
+    expect(orderedViews.slice(0, 3)).toEqual(['chat', 'media', 'arena']);
+
+    fireEvent.click(screen.getByRole('button', { name: '视觉创作' }));
+    expect(useWorkstationStore.getState().activeNavView).toBe('media');
+
+    const settingsButton = screen.getByRole('button', { name: '打开设置' });
+    expect(settingsButton).not.toHaveAttribute('aria-current', 'page');
+
+    fireEvent.click(settingsButton);
+    expect(onOpenSettings).toHaveBeenCalledWith('providers');
+
+    act(() => {
+      useWorkstationStore.setState({ activeNavView: 'settings' });
+    });
+    rerender(
+      <TooltipProvider>
+        <ActivityRail
+          sidebarCollapsed={false}
+          onToggleSidebar={() => {}}
+          onOpenSettings={onOpenSettings}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(screen.getByRole('button', { name: '打开设置' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    );
   });
 });

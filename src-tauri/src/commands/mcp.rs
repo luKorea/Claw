@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
@@ -13,39 +14,76 @@ use uuid::Uuid;
 use crate::db;
 use crate::error::{AppError, AppResult};
 
-const CONNECTION_TEST_TIMEOUT: Duration = Duration::from_secs(5);
-const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_TIMEOUT_SECS: u64 = 60;
+const CONNECTION_TEST_TIMEOUT_CAP: Duration = Duration::from_secs(15);
 const MAX_TOOL_RESULT_CHARS: usize = 20_000;
 const MCP_TRANSPORT_LOCAL_COMMAND: &str = "local-command";
+const MCP_TRANSPORT_STREAMABLE_HTTP: &str = "streamable-http";
+const MCP_TRANSPORT_SSE: &str = "sse";
 
 static MCP_RUNTIME: OnceLock<Mutex<McpRuntimeState>> = OnceLock::new();
+static STDIO_POOL: OnceLock<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<PooledStdioClient>>>>> =
+    OnceLock::new();
 
 #[derive(Debug, Default)]
 struct McpRuntimeState {
     discovered_tools: HashMap<String, Vec<McpTool>>,
 }
 
+struct PooledStdioClient {
+    config_fingerprint: String,
+    child: Child,
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+    next_id: i64,
+    initialize_result: Value,
+}
+
 fn runtime_state() -> &'static Mutex<McpRuntimeState> {
     MCP_RUNTIME.get_or_init(|| Mutex::new(McpRuntimeState::default()))
+}
+
+fn stdio_pool(
+) -> &'static tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<PooledStdioClient>>>> {
+    STDIO_POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+async fn evict_pooled_stdio(server_id: &str) {
+    let maybe_entry = {
+        let mut guard = stdio_pool().lock().await;
+        guard.remove(server_id)
+    };
+    if let Some(arc_client) = maybe_entry {
+        let mut client = arc_client.lock().await;
+        let _ = client.stdin.shutdown().await;
+        let _ = client.child.kill().await;
+        let _ = client.child.wait().await;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum McpTransport {
     LocalCommand,
+    StreamableHttp,
+    Sse,
 }
 
 fn transport_to_db(transport: McpTransport) -> &'static str {
     match transport {
         McpTransport::LocalCommand => MCP_TRANSPORT_LOCAL_COMMAND,
+        McpTransport::StreamableHttp => MCP_TRANSPORT_STREAMABLE_HTTP,
+        McpTransport::Sse => MCP_TRANSPORT_SSE,
     }
 }
 
 fn transport_from_db(raw: &str) -> AppResult<McpTransport> {
     match raw {
         MCP_TRANSPORT_LOCAL_COMMAND => Ok(McpTransport::LocalCommand),
+        MCP_TRANSPORT_STREAMABLE_HTTP => Ok(McpTransport::StreamableHttp),
+        MCP_TRANSPORT_SSE => Ok(McpTransport::Sse),
         _ => Err(AppError::InvalidInput(format!(
-            "MCP MVP 暂不支持该 transport: {raw}"
+            "MCP 不支持该 transport: {raw}"
         ))),
     }
 }
@@ -57,6 +95,7 @@ pub struct McpServerInput {
     id: Option<String>,
     name: String,
     transport: McpTransport,
+    #[serde(default)]
     command: String,
     #[serde(default)]
     args: Vec<String>,
@@ -64,6 +103,12 @@ pub struct McpServerInput {
     working_directory: Option<String>,
     #[serde(default)]
     env: HashMap<String, String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
     #[serde(default = "default_enabled")]
     enabled: bool,
 }
@@ -74,6 +119,7 @@ pub struct McpServerUpdateInput {
     id: String,
     name: String,
     transport: McpTransport,
+    #[serde(default)]
     command: String,
     #[serde(default)]
     args: Vec<String>,
@@ -81,16 +127,32 @@ pub struct McpServerUpdateInput {
     working_directory: Option<String>,
     #[serde(default)]
     env: HashMap<String, String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
     enabled: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct McpServerConfigBlob {
+    #[serde(default)]
     command: String,
+    #[serde(default)]
     args: Vec<String>,
+    #[serde(default)]
     working_directory: Option<String>,
+    #[serde(default)]
     env: HashMap<String, String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -162,6 +224,12 @@ pub struct McpServerConfig {
     args: Vec<String>,
     working_directory: Option<String>,
     env_keys: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(default)]
+    header_keys: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout_secs: Option<u64>,
     enabled: bool,
     status: McpServerStatus,
     tools: Vec<McpTool>,
@@ -190,6 +258,65 @@ pub struct McpToolCallResult {
     summary: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpResource {
+    pub server_id: String,
+    pub server_name: String,
+    pub uri: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpResourceContent {
+    pub uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPromptArgument {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub required: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPrompt {
+    pub server_id: String,
+    pub server_name: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub arguments: Vec<McpPromptArgument>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpCatalogEntry {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub category: String,
+    pub transport: McpTransport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub env_hints: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 struct StoredMcpServer {
     id: String,
@@ -199,6 +326,9 @@ struct StoredMcpServer {
     args: Vec<String>,
     working_directory: Option<String>,
     env: HashMap<String, String>,
+    url: Option<String>,
+    headers: HashMap<String, String>,
+    timeout_secs: Option<u64>,
     enabled: bool,
     status: McpServerStatus,
     tools: Vec<McpTool>,
@@ -243,14 +373,14 @@ fn normalize_args(args: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-fn normalize_working_directory(value: Option<String>) -> Option<String> {
+fn normalize_optional_str(value: Option<String>) -> Option<String> {
     value
         .map(|item| item.trim().to_string())
         .filter(|item| !item.is_empty())
 }
 
-fn normalize_env(env: HashMap<String, String>) -> HashMap<String, String> {
-    env.into_iter()
+fn normalize_kv_map(map: HashMap<String, String>) -> HashMap<String, String> {
+    map.into_iter()
         .filter_map(|(key, value)| {
             let key = key.trim().to_string();
             if key.is_empty() {
@@ -276,6 +406,19 @@ fn status_not_tested(server_id: &str) -> McpServerStatus {
     }
 }
 
+fn effective_timeout(server: &StoredMcpServer) -> Duration {
+    Duration::from_secs(server.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).clamp(3, 300))
+}
+
+fn config_fingerprint(server: &StoredMcpServer) -> String {
+    let mut env_pairs: Vec<(&String, &String)> = server.env.iter().collect();
+    env_pairs.sort_by_key(|(k, _)| *k);
+    format!(
+        "{:?}|{}|{:?}|{:?}|{:?}",
+        server.transport, server.command, server.args, server.working_directory, env_pairs
+    )
+}
+
 fn config_from_input(input: McpServerInput) -> StoredMcpServer {
     let id = input.id.unwrap_or_else(make_mcp_server_id);
     let timestamp = now_ms();
@@ -286,8 +429,11 @@ fn config_from_input(input: McpServerInput) -> StoredMcpServer {
         transport: input.transport,
         command: input.command.trim().to_string(),
         args: normalize_args(input.args),
-        working_directory: normalize_working_directory(input.working_directory),
-        env: normalize_env(input.env),
+        working_directory: normalize_optional_str(input.working_directory),
+        env: normalize_kv_map(input.env),
+        url: normalize_optional_str(input.url),
+        headers: normalize_kv_map(input.headers),
+        timeout_secs: input.timeout_secs.map(|t| t.clamp(3, 300)),
         enabled: input.enabled,
         tools: Vec::new(),
         created_at: timestamp,
@@ -295,11 +441,11 @@ fn config_from_input(input: McpServerInput) -> StoredMcpServer {
     }
 }
 
-fn merge_update_env(
+fn merge_update_secrets(
     incoming: HashMap<String, String>,
     current: &HashMap<String, String>,
 ) -> HashMap<String, String> {
-    normalize_env(incoming)
+    normalize_kv_map(incoming)
         .into_iter()
         .map(|(key, value)| {
             if value.trim().is_empty() {
@@ -326,8 +472,11 @@ fn config_from_update_input(
         transport: input.transport,
         command: input.command.trim().to_string(),
         args: normalize_args(input.args),
-        working_directory: normalize_working_directory(input.working_directory),
-        env: merge_update_env(input.env, &current.env),
+        working_directory: normalize_optional_str(input.working_directory),
+        env: merge_update_secrets(input.env, &current.env),
+        url: normalize_optional_str(input.url),
+        headers: merge_update_secrets(input.headers, &current.headers),
+        timeout_secs: input.timeout_secs.map(|t| t.clamp(3, 300)).or(current.timeout_secs),
         enabled: input.enabled,
         tools: Vec::new(),
         created_at: current.created_at,
@@ -344,13 +493,24 @@ fn validate_server(config: &StoredMcpServer) -> AppResult<()> {
             "MCP Server 名称不能为空".to_string(),
         ));
     }
-    if config.command.trim().is_empty() {
-        return Err(AppError::InvalidInput("MCP 启动命令不能为空".to_string()));
-    }
-    if config.transport != McpTransport::LocalCommand {
-        return Err(AppError::InvalidInput(
-            "MCP MVP 仅支持本地命令 transport".to_string(),
-        ));
+    match config.transport {
+        McpTransport::LocalCommand => {
+            if config.command.trim().is_empty() {
+                return Err(AppError::InvalidInput("MCP 启动命令不能为空".to_string()));
+            }
+        }
+        McpTransport::StreamableHttp | McpTransport::Sse => {
+            let Some(url) = config.url.as_deref() else {
+                return Err(AppError::InvalidInput(
+                    "远程 MCP Server 必须提供有效 URL".to_string(),
+                ));
+            };
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return Err(AppError::InvalidInput(
+                    "远程 MCP URL 必须以 http:// 或 https:// 开头".to_string(),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -361,12 +521,17 @@ fn config_blob(config: &StoredMcpServer) -> McpServerConfigBlob {
         args: config.args.clone(),
         working_directory: config.working_directory.clone(),
         env: config.env.clone(),
+        url: config.url.clone(),
+        headers: config.headers.clone(),
+        timeout_secs: config.timeout_secs,
     }
 }
 
 fn response_from_stored(config: StoredMcpServer) -> McpServerConfig {
     let mut env_keys = config.env.keys().cloned().collect::<Vec<_>>();
     env_keys.sort();
+    let mut header_keys = config.headers.keys().cloned().collect::<Vec<_>>();
+    header_keys.sort();
     McpServerConfig {
         id: config.id,
         name: config.name,
@@ -375,6 +540,9 @@ fn response_from_stored(config: StoredMcpServer) -> McpServerConfig {
         args: config.args,
         working_directory: config.working_directory,
         env_keys,
+        url: config.url,
+        header_keys,
+        timeout_secs: config.timeout_secs,
         enabled: config.enabled,
         status: config.status,
         tools: config.tools,
@@ -414,6 +582,9 @@ fn mcp_server_from_row(
         args: blob.args,
         working_directory: blob.working_directory,
         env: blob.env,
+        url: blob.url,
+        headers: blob.headers,
+        timeout_secs: blob.timeout_secs,
         enabled: enabled != 0,
         status,
         tools,
@@ -598,6 +769,7 @@ async fn delete_mcp_server_from_pool(pool: &SqlitePool, id: &str) -> AppResult<(
     if let Ok(mut state) = runtime_state().lock() {
         state.discovered_tools.remove(id);
     }
+    evict_pooled_stdio(id).await;
     Ok(())
 }
 
@@ -617,8 +789,11 @@ async fn set_mcp_server_enabled_in_pool(
     upsert_mcp_server(pool, &server).await?;
     if enabled && server.status.phase == McpStatusPhase::Ready {
         sync_runtime_tools(&server.id, &server.status, server.tools.clone());
-    } else if let Ok(mut state) = runtime_state().lock() {
-        state.discovered_tools.remove(&server.id);
+    } else {
+        if let Ok(mut state) = runtime_state().lock() {
+            state.discovered_tools.remove(&server.id);
+        }
+        evict_pooled_stdio(&server.id).await;
     }
     Ok(response_from_stored(server))
 }
@@ -630,6 +805,7 @@ async fn refresh_mcp_server_tools_in_pool(
     let server = get_mcp_server_from_pool(pool, id)
         .await?
         .ok_or_else(|| AppError::NotFound("MCP Server 不存在".to_string()))?;
+    evict_pooled_stdio(&server.id).await;
     let (status, tools) = test_mcp_server_inner(&server).await;
     update_status_and_tools(pool, &server.id, &status, &tools).await?;
     sync_runtime_tools(&server.id, &status, tools);
@@ -720,6 +896,14 @@ pub fn redact_mcp_diagnostic(message: &str, env: &HashMap<String, String>) -> St
     redacted.chars().take(600).collect()
 }
 
+fn redact_server_diagnostic(message: &str, server: &StoredMcpServer) -> String {
+    let mut combined = server.env.clone();
+    for (k, v) in &server.headers {
+        combined.insert(k.clone(), v.clone());
+    }
+    redact_mcp_diagnostic(message, &combined)
+}
+
 fn failed_status(
     server: &StoredMcpServer,
     category: McpErrorCategory,
@@ -734,7 +918,7 @@ fn failed_status(
         tool_count: 0,
         last_checked_at: Some(now_ms()),
         error_category: Some(category),
-        error_message: Some(redact_mcp_diagnostic(&message.into(), &server.env)),
+        error_message: Some(redact_server_diagnostic(&message.into(), server)),
     }
 }
 
@@ -752,10 +936,11 @@ fn ready_status(server: &StoredMcpServer, outcome: &McpDiscoveryOutcome) -> McpS
     }
 }
 
-async fn write_json_rpc(
-    stdin: &mut tokio::process::ChildStdin,
-    message: &Value,
-) -> Result<(), String> {
+// =========================================================================
+// Transports: Persistent Stdio Pool, Streamable HTTP, and Legacy SSE
+// =========================================================================
+
+async fn write_json_rpc(stdin: &mut ChildStdin, message: &Value) -> Result<(), String> {
     let mut line = serde_json::to_vec(message).map_err(|err| err.to_string())?;
     line.push(b'\n');
     stdin
@@ -812,17 +997,23 @@ fn server_info(initialize_result: &Value) -> (Option<String>, Option<String>) {
     (name, version)
 }
 
-async fn open_local_command_connection(
-    server: &StoredMcpServer,
-) -> Result<
-    (
-        Child,
-        ChildStdin,
-        Lines<BufReader<ChildStdout>>,
-        serde_json::Value,
-    ),
-    String,
-> {
+fn initialize_request_payload(id: i64) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {
+                "name": "claw-client",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }
+    })
+}
+
+async fn open_pooled_stdio_client(server: &StoredMcpServer) -> Result<PooledStdioClient, String> {
     let mut command = Command::new(&server.command);
     command.args(&server.args);
     if let Some(working_directory) = &server.working_directory {
@@ -835,6 +1026,7 @@ async fn open_local_command_connection(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|err| {
             format!("Command could not be started. Check the executable path and arguments. {err}")
@@ -849,30 +1041,12 @@ async fn open_local_command_connection(
         .ok_or_else(|| "MCP child stdout is unavailable.".to_string())?;
     let mut lines = BufReader::new(stdout).lines();
 
-    write_json_rpc(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-11-25",
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "claw-client",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            }
-        }),
-    )
-    .await?;
-    let initialize_result = read_json_rpc_response(&mut lines, 1)
-        .await
-        .map_err(|err| {
-            format!(
-                "MCP initialization failed. Check whether the command starts an MCP stdio server. {err}"
-            )
-        })?;
+    write_json_rpc(&mut stdin, &initialize_request_payload(1)).await?;
+    let initialize_result = read_json_rpc_response(&mut lines, 1).await.map_err(|err| {
+        format!(
+            "MCP initialization failed. Check whether the command starts an MCP stdio server. {err}"
+        )
+    })?;
 
     write_json_rpc(
         &mut stdin,
@@ -884,54 +1058,498 @@ async fn open_local_command_connection(
     )
     .await?;
 
-    Ok((child, stdin, lines, initialize_result))
+    Ok(PooledStdioClient {
+        config_fingerprint: config_fingerprint(server),
+        child,
+        stdin,
+        lines,
+        next_id: 2,
+        initialize_result,
+    })
 }
 
-async fn close_local_command_connection(mut child: Child, mut stdin: ChildStdin) {
-    let _ = stdin.shutdown().await;
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-}
-
-async fn discover_local_command_tools(
+async fn get_or_open_pooled_stdio(
     server: &StoredMcpServer,
-) -> Result<McpDiscoveryOutcome, String> {
-    let (child, mut stdin, mut lines, initialize_result) =
-        open_local_command_connection(server).await?;
-
-    let supports_tools = protocol_supports_tools(&initialize_result);
-    let discovered_at = now_ms();
-    let tools = if supports_tools {
-        write_json_rpc(
-            &mut stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/list",
-                "params": {}
-            }),
-        )
-        .await?;
-        let list_result = read_json_rpc_response(&mut lines, 2)
-            .await
-            .map_err(|err| format!("MCP tool discovery failed. {err}"))?;
-        list_result
-            .get("tools")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|tool| tool_from_value(tool, server, discovered_at))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
+) -> Result<Arc<tokio::sync::Mutex<PooledStdioClient>>, String> {
+    let fp = config_fingerprint(server);
+    let existing = {
+        let guard = stdio_pool().lock().await;
+        guard.get(&server.id).cloned()
     };
 
-    close_local_command_connection(child, stdin).await;
-    let (server_name, server_version) = server_info(&initialize_result);
+    if let Some(arc_client) = existing {
+        let mut client = arc_client.lock().await;
+        let still_alive = matches!(client.child.try_wait(), Ok(None));
+        if still_alive && client.config_fingerprint == fp {
+            drop(client);
+            return Ok(arc_client);
+        }
+        drop(client);
+        evict_pooled_stdio(&server.id).await;
+    }
 
+    let fresh = open_pooled_stdio_client(server).await?;
+    let arc = Arc::new(tokio::sync::Mutex::new(fresh));
+    {
+        let mut guard = stdio_pool().lock().await;
+        guard.insert(server.id.clone(), arc.clone());
+    }
+    Ok(arc)
+}
+
+async fn stdio_rpc_request(
+    server: &StoredMcpServer,
+    method: &str,
+    params: Value,
+) -> Result<(Value, Value), String> {
+    for attempt in 0..2 {
+        let arc_client = get_or_open_pooled_stdio(server).await?;
+        let mut client = arc_client.lock().await;
+        let req_id = client.next_id;
+        client.next_id += 1;
+
+        let send_res = write_json_rpc(
+            &mut client.stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": method,
+                "params": params
+            }),
+        )
+        .await;
+
+        let read_res = match send_res {
+            Ok(()) => read_json_rpc_response(&mut client.lines, req_id).await,
+            Err(e) => Err(e),
+        };
+
+        match read_res {
+            Ok(result) => return Ok((client.initialize_result.clone(), result)),
+            Err(e) if attempt == 0 => {
+                drop(client);
+                evict_pooled_stdio(&server.id).await;
+                let _ = e;
+                continue;
+            }
+            Err(e) => {
+                drop(client);
+                evict_pooled_stdio(&server.id).await;
+                return Err(e);
+            }
+        }
+    }
+    Err("MCP stdio RPC failed after retry.".to_string())
+}
+
+fn build_remote_headers(server: &StoredMcpServer, session_id: Option<&str>) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    map.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    map.insert(
+        ACCEPT,
+        HeaderValue::from_static("application/json, text/event-stream"),
+    );
+    if let Some(sid) = session_id {
+        if let Ok(val) = HeaderValue::from_str(sid) {
+            map.insert(HeaderName::from_static("mcp-session-id"), val);
+        }
+    }
+    for (k, v) in &server.headers {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            map.insert(name, val);
+        }
+    }
+    map
+}
+
+fn extract_json_rpc_from_http_body(body: &str, expected_id: i64) -> Result<Value, String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok(Value::Null);
+    }
+
+    // 1. 直接 JSON-RPC 响应
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        let parsed: Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("MCP HTTP returned invalid JSON: {e}"))?;
+        if let Some(arr) = parsed.as_array() {
+            for item in arr {
+                if item.get("id").and_then(Value::as_i64) == Some(expected_id) {
+                    if let Some(err) = item.get("error") {
+                        return Err(format!("MCP JSON-RPC error: {err}"));
+                    }
+                    return Ok(item.get("result").cloned().unwrap_or(Value::Null));
+                }
+            }
+        } else {
+            if let Some(err) = parsed.get("error") {
+                return Err(format!("MCP JSON-RPC error: {err}"));
+            }
+            return Ok(parsed.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+
+    // 2. text/event-stream SSE 块解析
+    for line in body.lines() {
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        if let Ok(msg) = serde_json::from_str::<Value>(data) {
+            if msg.get("id").and_then(Value::as_i64) == Some(expected_id) {
+                if let Some(err) = msg.get("error") {
+                    return Err(format!("MCP JSON-RPC error: {err}"));
+                }
+                return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+            }
+        }
+    }
+
+    Err("MCP HTTP response contained no matching JSON-RPC payload.".to_string())
+}
+
+async fn streamable_http_post(
+    client: &reqwest::Client,
+    server: &StoredMcpServer,
+    url: &str,
+    session_id: Option<&str>,
+    payload: &Value,
+    expected_id: Option<i64>,
+) -> Result<(Option<String>, Value), String> {
+    let resp = client
+        .post(url)
+        .headers(build_remote_headers(server, session_id))
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| format!("MCP Streamable HTTP request failed: {e}"))?;
+
+    let status = resp.status();
+    let new_sid = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("MCP Streamable HTTP body read failed: {e}"))?;
+
+    if !status.is_success() {
+        return Err(format!(
+            "MCP Streamable HTTP error {status}: {}",
+            body.chars().take(400).collect::<String>()
+        ));
+    }
+
+    let Some(id) = expected_id else {
+        return Ok((new_sid, Value::Null));
+    };
+
+    let result = extract_json_rpc_from_http_body(&body, id)?;
+    Ok((new_sid, result))
+}
+
+async fn streamable_http_rpc_request(
+    server: &StoredMcpServer,
+    method: &str,
+    params: Value,
+) -> Result<(Value, Value), String> {
+    let url = server
+        .url
+        .as_deref()
+        .ok_or_else(|| "Missing Streamable HTTP URL.".to_string())?;
+    let client = reqwest::Client::builder()
+        .timeout(effective_timeout(server))
+        .build()
+        .map_err(|e| format!("Failed to construct HTTP client: {e}"))?;
+
+    let (session_id, init_result) = streamable_http_post(
+        &client,
+        server,
+        url,
+        None,
+        &initialize_request_payload(1),
+        Some(1),
+    )
+    .await?;
+
+    let _ = streamable_http_post(
+        &client,
+        server,
+        url,
+        session_id.as_deref(),
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {}
+        }),
+        None,
+    )
+    .await;
+
+    let (_, result) = streamable_http_post(
+        &client,
+        server,
+        url,
+        session_id.as_deref(),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": method,
+            "params": params
+        }),
+        Some(2),
+    )
+    .await?;
+
+    Ok((init_result, result))
+}
+
+fn resolve_sse_endpoint(base_url: &str, endpoint_data: &str) -> String {
+    let trimmed = endpoint_data.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed.to_string();
+    }
+    // 解析 base_url 的 origin（scheme://host[:port]）
+    if let Some(scheme_end) = base_url.find("://") {
+        let after_scheme = &base_url[scheme_end + 3..];
+        let origin_len = after_scheme
+            .find('/')
+            .map(|idx| scheme_end + 3 + idx)
+            .unwrap_or(base_url.len());
+        let origin = &base_url[..origin_len];
+        if trimmed.starts_with('/') {
+            return format!("{origin}{trimmed}");
+        }
+        let base_dir = base_url
+            .rsplit_once('/')
+            .map(|(prefix, _)| prefix)
+            .unwrap_or(origin);
+        return format!("{base_dir}/{trimmed}");
+    }
+    trimmed.to_string()
+}
+
+fn parse_sse_block(block: &str) -> (Option<String>, String) {
+    let mut event_name = None;
+    let mut data_lines = Vec::new();
+    for line in block.lines() {
+        if let Some(ev) = line.strip_prefix("event:") {
+            event_name = Some(ev.trim().to_string());
+        } else if let Some(d) = line.strip_prefix("data:") {
+            data_lines.push(d.trim_start().to_string());
+        }
+    }
+    (event_name, data_lines.join("\n"))
+}
+
+fn next_sse_separator(buffer: &str) -> Option<(usize, usize)> {
+    match (buffer.find("\n\n"), buffer.find("\r\n\r\n")) {
+        (Some(lf), Some(crlf)) if lf < crlf => Some((lf, 2)),
+        (Some(_), Some(crlf)) => Some((crlf, 4)),
+        (Some(lf), None) => Some((lf, 2)),
+        (None, Some(crlf)) => Some((crlf, 4)),
+        (None, None) => None,
+    }
+}
+
+async fn wait_sse_event(
+    resp: &mut reqwest::Response,
+    buffer: &mut String,
+) -> Result<(Option<String>, String), String> {
+    loop {
+        if let Some((pos, sep_len)) = next_sse_separator(buffer) {
+            let block = buffer[..pos].to_string();
+            *buffer = buffer[pos + sep_len..].to_string();
+            let parsed = parse_sse_block(&block);
+            if !parsed.1.is_empty() || parsed.0.is_some() {
+                return Ok(parsed);
+            }
+        }
+        match resp
+            .chunk()
+            .await
+            .map_err(|e| format!("MCP SSE stream read failed: {e}"))?
+        {
+            Some(chunk) => buffer.push_str(&String::from_utf8_lossy(&chunk)),
+            None => return Err("MCP SSE stream closed before response arrived.".to_string()),
+        }
+    }
+}
+
+async fn wait_sse_rpc_response(
+    resp: &mut reqwest::Response,
+    buffer: &mut String,
+    expected_id: i64,
+) -> Result<Value, String> {
+    loop {
+        let (_, data) = wait_sse_event(resp, buffer).await?;
+        let trimmed = data.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if msg.get("id").and_then(Value::as_i64) != Some(expected_id) {
+            continue;
+        }
+        if let Some(err) = msg.get("error") {
+            return Err(format!("MCP JSON-RPC error: {err}"));
+        }
+        return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+    }
+}
+
+async fn sse_rpc_request(
+    server: &StoredMcpServer,
+    method: &str,
+    params: Value,
+) -> Result<(Value, Value), String> {
+    let sse_url = server
+        .url
+        .as_deref()
+        .ok_or_else(|| "Missing SSE URL.".to_string())?;
+    let client = reqwest::Client::builder()
+        .timeout(effective_timeout(server))
+        .build()
+        .map_err(|e| format!("Failed to construct HTTP client: {e}"))?;
+
+    let mut headers = build_remote_headers(server, None);
+    headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+    let mut sse_resp = client
+        .get(sse_url)
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| format!("MCP SSE connect failed: {e}"))?;
+    if !sse_resp.status().is_success() {
+        return Err(format!("MCP SSE endpoint returned {}", sse_resp.status()));
+    }
+
+    let mut buffer = String::new();
+    let post_url = loop {
+        let (ev, data) = wait_sse_event(&mut sse_resp, &mut buffer).await?;
+        if ev.as_deref() == Some("endpoint") && !data.trim().is_empty() {
+            break resolve_sse_endpoint(sse_url, &data);
+        }
+    };
+
+    let post_headers = build_remote_headers(server, None);
+    let init_resp = client
+        .post(&post_url)
+        .headers(post_headers.clone())
+        .json(&initialize_request_payload(1))
+        .send()
+        .await
+        .map_err(|e| format!("MCP SSE initialize POST failed: {e}"))?;
+    if !init_resp.status().is_success() {
+        return Err(format!("MCP SSE initialize returned {}", init_resp.status()));
+    }
+    let init_result = wait_sse_rpc_response(&mut sse_resp, &mut buffer, 1).await?;
+
+    let _ = client
+        .post(&post_url)
+        .headers(post_headers.clone())
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {}
+        }))
+        .send()
+        .await;
+
+    let call_resp = client
+        .post(&post_url)
+        .headers(post_headers)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": method,
+            "params": params
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("MCP SSE RPC POST failed: {e}"))?;
+    if !call_resp.status().is_success() {
+        return Err(format!("MCP SSE RPC returned {}", call_resp.status()));
+    }
+
+    let result = wait_sse_rpc_response(&mut sse_resp, &mut buffer, 2).await?;
+    Ok((init_result, result))
+}
+
+async fn execute_mcp_rpc(
+    server: &StoredMcpServer,
+    method: &str,
+    params: Value,
+) -> Result<(Value, Value), String> {
+    match server.transport {
+        McpTransport::LocalCommand => stdio_rpc_request(server, method, params).await,
+        McpTransport::StreamableHttp => streamable_http_rpc_request(server, method, params).await,
+        McpTransport::Sse => sse_rpc_request(server, method, params).await,
+    }
+}
+
+async fn discover_server_tools(server: &StoredMcpServer) -> Result<McpDiscoveryOutcome, String> {
+    let (initialize_result, list_result) = match server.transport {
+        McpTransport::LocalCommand => {
+            let arc_client = get_or_open_pooled_stdio(server).await?;
+            let mut client = arc_client.lock().await;
+            let init = client.initialize_result.clone();
+            if protocol_supports_tools(&init) {
+                let req_id = client.next_id;
+                client.next_id += 1;
+                write_json_rpc(
+                    &mut client.stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "tools/list",
+                        "params": {}
+                    }),
+                )
+                .await?;
+                let res = read_json_rpc_response(&mut client.lines, req_id)
+                    .await
+                    .map_err(|err| format!("MCP tool discovery failed. {err}"))?;
+                (init, Some(res))
+            } else {
+                (init, None)
+            }
+        }
+        McpTransport::StreamableHttp | McpTransport::Sse => {
+            let (init, list_res) = execute_mcp_rpc(server, "tools/list", json!({})).await?;
+            (init, Some(list_res))
+        }
+    };
+
+    let supports_tools = protocol_supports_tools(&initialize_result)
+        || list_result
+            .as_ref()
+            .and_then(|v| v.get("tools"))
+            .is_some();
+    let discovered_at = now_ms();
+    let tools = list_result
+        .as_ref()
+        .and_then(|v| v.get("tools"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|tool| tool_from_value(tool, server, discovered_at))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let (server_name, server_version) = server_info(&initialize_result);
     Ok(McpDiscoveryOutcome {
         server_name,
         server_version,
@@ -940,36 +1558,26 @@ async fn discover_local_command_tools(
     })
 }
 
-async fn call_local_command_tool(
+async fn call_server_tool(
     server: &StoredMcpServer,
     original_name: &str,
     arguments: &Value,
 ) -> Result<Value, String> {
-    let (child, mut stdin, mut lines, initialize_result) =
-        open_local_command_connection(server).await?;
-    if !protocol_supports_tools(&initialize_result) {
-        close_local_command_connection(child, stdin).await;
-        return Err("MCP server does not report tools capability.".to_string());
-    }
-
-    write_json_rpc(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": original_name,
-                "arguments": arguments
-            }
+    let (initialize_result, result) = execute_mcp_rpc(
+        server,
+        "tools/call",
+        json!({
+            "name": original_name,
+            "arguments": arguments
         }),
     )
-    .await?;
-    let result = read_json_rpc_response(&mut lines, 2)
-        .await
-        .map_err(|err| format!("MCP tool invocation failed. {err}"));
-    close_local_command_connection(child, stdin).await;
-    result
+    .await
+    .map_err(|err| format!("MCP tool invocation failed. {err}"))?;
+
+    if !protocol_supports_tools(&initialize_result) && result.is_null() {
+        return Err("MCP server does not report tools capability.".to_string());
+    }
+    Ok(result)
 }
 
 fn bounded_tool_result(content: String) -> String {
@@ -1130,18 +1738,15 @@ fn resolve_tool_call_target(
 }
 
 async fn test_mcp_server_inner(server: &StoredMcpServer) -> (McpServerStatus, Vec<McpTool>) {
-    let result = tokio::time::timeout(
-        CONNECTION_TEST_TIMEOUT,
-        discover_local_command_tools(server),
-    )
-    .await;
+    let timeout = effective_timeout(server).min(CONNECTION_TEST_TIMEOUT_CAP);
+    let result = tokio::time::timeout(timeout, discover_server_tools(server)).await;
     match result {
         Ok(Ok(outcome)) => {
             let status = ready_status(server, &outcome);
             (status, outcome.tools)
         }
         Ok(Err(message)) => {
-            let category = if message.contains("started") {
+            let category = if message.contains("started") || message.contains("connect") {
                 McpErrorCategory::StartupFailed
             } else if message.contains("discovery") {
                 McpErrorCategory::DiscoveryFailed
@@ -1154,12 +1759,16 @@ async fn test_mcp_server_inner(server: &StoredMcpServer) -> (McpServerStatus, Ve
             failed_status(
                 server,
                 McpErrorCategory::Timeout,
-                "MCP connection test timed out. Check whether the server starts and responds on stdio.",
+                "MCP connection test timed out. Check whether the server starts and responds.",
             ),
             Vec::new(),
         ),
     }
 }
+
+// =========================================================================
+// Tauri Commands
+// =========================================================================
 
 #[tauri::command]
 pub async fn list_mcp_servers() -> AppResult<Vec<McpServerConfig>> {
@@ -1182,6 +1791,7 @@ pub async fn update_mcp_server(input: McpServerUpdateInput) -> AppResult<McpServ
         .await?
         .ok_or_else(|| AppError::NotFound("MCP Server 不存在".to_string()))?;
     let config = config_from_update_input(input, &current);
+    evict_pooled_stdio(&config.id).await;
     upsert_mcp_server(&pool, &config).await?;
     Ok(response_from_stored(config))
 }
@@ -1208,8 +1818,8 @@ pub async fn call_mcp_tool(input: McpToolCallInput) -> AppResult<McpToolCallResu
     };
 
     let call = tokio::time::timeout(
-        TOOL_CALL_TIMEOUT,
-        call_local_command_tool(&server, &tool.original_name, &input.arguments),
+        effective_timeout(&server),
+        call_server_tool(&server, &tool.original_name, &input.arguments),
     )
     .await;
 
@@ -1219,7 +1829,7 @@ pub async fn call_mcp_tool(input: McpToolCallInput) -> AppResult<McpToolCallResu
             &input.tool_use_id,
             McpToolErrorCategory::InvocationFailed,
             "MCP tool invocation failed",
-            redact_mcp_diagnostic(&message, &server.env),
+            redact_server_diagnostic(&message, &server),
         )),
         Err(_) => Ok(mcp_tool_call_error(
             &input.tool_use_id,
@@ -1246,6 +1856,326 @@ pub async fn set_mcp_server_enabled(id: String, enabled: bool) -> AppResult<McpS
 pub async fn refresh_mcp_server_tools(id: String) -> AppResult<McpServerStatus> {
     let pool = db::pool()?;
     refresh_mcp_server_tools_in_pool(&pool, &id).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn list_mcp_resources(server_id: String) -> AppResult<Vec<McpResource>> {
+    let pool = db::pool()?;
+    let server = get_mcp_server_from_pool(&pool, &server_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("MCP Server 不存在".to_string()))?;
+
+    let (_, res) = tokio::time::timeout(
+        effective_timeout(&server),
+        execute_mcp_rpc(&server, "resources/list", json!({})),
+    )
+    .await
+    .map_err(|_| AppError::Other("MCP resources/list timed out".into()))?
+    .map_err(|e| AppError::Other(redact_server_diagnostic(&e, &server)))?;
+
+    let resources = res
+        .get("resources")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let uri = item.get("uri").and_then(Value::as_str)?.to_string();
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&uri)
+                        .to_string();
+                    Some(McpResource {
+                        server_id: server.id.clone(),
+                        server_name: server.name.clone(),
+                        uri,
+                        name,
+                        description: item
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                        mime_type: item
+                            .get("mimeType")
+                            .or_else(|| item.get("mime_type"))
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    Ok(resources)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn read_mcp_resource(server_id: String, uri: String) -> AppResult<McpResourceContent> {
+    let pool = db::pool()?;
+    let server = get_mcp_server_from_pool(&pool, &server_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("MCP Server 不存在".to_string()))?;
+
+    let (_, res) = tokio::time::timeout(
+        effective_timeout(&server),
+        execute_mcp_rpc(&server, "resources/read", json!({ "uri": uri })),
+    )
+    .await
+    .map_err(|_| AppError::Other("MCP resources/read timed out".into()))?
+    .map_err(|e| AppError::Other(redact_server_diagnostic(&e, &server)))?;
+
+    let mut mime_type: Option<String> = None;
+    let mut parts = Vec::new();
+    if let Some(contents) = res.get("contents").and_then(Value::as_array) {
+        for item in contents {
+            if mime_type.is_none() {
+                mime_type = item
+                    .get("mimeType")
+                    .or_else(|| item.get("mime_type"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+            }
+            if let Some(t) = item.get("text").and_then(Value::as_str) {
+                parts.push(t.to_string());
+            } else if let Some(b) = item.get("blob").and_then(Value::as_str) {
+                parts.push(format!("[binary base64 resource, {} bytes]", b.len()));
+            }
+        }
+    }
+
+    Ok(McpResourceContent {
+        uri,
+        mime_type,
+        text: bounded_tool_result(parts.join("\n")),
+    })
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn list_mcp_prompts(server_id: String) -> AppResult<Vec<McpPrompt>> {
+    let pool = db::pool()?;
+    let server = get_mcp_server_from_pool(&pool, &server_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("MCP Server 不存在".to_string()))?;
+
+    let (_, res) = tokio::time::timeout(
+        effective_timeout(&server),
+        execute_mcp_rpc(&server, "prompts/list", json!({})),
+    )
+    .await
+    .map_err(|_| AppError::Other("MCP prompts/list timed out".into()))?
+    .map_err(|e| AppError::Other(redact_server_diagnostic(&e, &server)))?;
+
+    let prompts = res
+        .get("prompts")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let name = item.get("name").and_then(Value::as_str)?.to_string();
+                    let arguments = item
+                        .get("arguments")
+                        .and_then(Value::as_array)
+                        .map(|args| {
+                            args.iter()
+                                .filter_map(|arg| {
+                                    Some(McpPromptArgument {
+                                        name: arg.get("name").and_then(Value::as_str)?.to_string(),
+                                        description: arg
+                                            .get("description")
+                                            .and_then(Value::as_str)
+                                            .map(ToOwned::to_owned),
+                                        required: arg
+                                            .get("required")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false),
+                                    })
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    Some(McpPrompt {
+                        server_id: server.id.clone(),
+                        server_name: server.name.clone(),
+                        name,
+                        description: item
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                        arguments,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    Ok(prompts)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn get_mcp_prompt(
+    server_id: String,
+    name: String,
+    arguments: Option<HashMap<String, String>>,
+) -> AppResult<String> {
+    let pool = db::pool()?;
+    let server = get_mcp_server_from_pool(&pool, &server_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("MCP Server 不存在".to_string()))?;
+
+    let (_, res) = tokio::time::timeout(
+        effective_timeout(&server),
+        execute_mcp_rpc(
+            &server,
+            "prompts/get",
+            json!({
+                "name": name,
+                "arguments": arguments.unwrap_or_default()
+            }),
+        ),
+    )
+    .await
+    .map_err(|_| AppError::Other("MCP prompts/get timed out".into()))?
+    .map_err(|e| AppError::Other(redact_server_diagnostic(&e, &server)))?;
+
+    let mut sections = Vec::new();
+    if let Some(messages) = res.get("messages").and_then(Value::as_array) {
+        for msg in messages {
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
+            if let Some(content) = msg.get("content") {
+                if let Some(text) = content.get("text").and_then(Value::as_str) {
+                    sections.push(format!("[{role}]\n{text}"));
+                } else if let Some(s) = content.as_str() {
+                    sections.push(format!("[{role}]\n{s}"));
+                }
+            }
+        }
+    }
+
+    if sections.is_empty() {
+        Ok(serde_json::to_string_pretty(&res).unwrap_or_default())
+    } else {
+        Ok(sections.join("\n\n"))
+    }
+}
+
+pub fn builtin_mcp_catalog() -> Vec<McpCatalogEntry> {
+    vec![
+        McpCatalogEntry {
+            id: "catalog_filesystem".to_string(),
+            name: "Filesystem".to_string(),
+            description: "官方本地文件系统 MCP，提供受控目录读写、目录树与元数据查询。".to_string(),
+            category: "local".to_string(),
+            transport: McpTransport::LocalCommand,
+            command: Some("npx".to_string()),
+            args: Some(vec![
+                "-y".to_string(),
+                "@modelcontextprotocol/server-filesystem".to_string(),
+                ".".to_string(),
+            ]),
+            url: None,
+            env_hints: vec![],
+        },
+        McpCatalogEntry {
+            id: "catalog_github".to_string(),
+            name: "GitHub".to_string(),
+            description: "操作 GitHub 仓库、Issue、PR、代码检索与 Commit 历史。".to_string(),
+            category: "dev".to_string(),
+            transport: McpTransport::LocalCommand,
+            command: Some("npx".to_string()),
+            args: Some(vec![
+                "-y".to_string(),
+                "@modelcontextprotocol/server-github".to_string(),
+            ]),
+            url: None,
+            env_hints: vec!["GITHUB_PERSONAL_ACCESS_TOKEN".to_string()],
+        },
+        McpCatalogEntry {
+            id: "catalog_playwright".to_string(),
+            name: "Playwright Browser".to_string(),
+            description: "自动化浏览器控制、页面抓取、表单交互与可视化截图验证。".to_string(),
+            category: "browser".to_string(),
+            transport: McpTransport::LocalCommand,
+            command: Some("npx".to_string()),
+            args: Some(vec![
+                "-y".to_string(),
+                "@playwright/mcp@latest".to_string(),
+            ]),
+            url: None,
+            env_hints: vec![],
+        },
+        McpCatalogEntry {
+            id: "catalog_context7".to_string(),
+            name: "Context7 Docs".to_string(),
+            description: "远程 Streamable HTTP 实时查询最新开源框架与 SDK 官方文档。".to_string(),
+            category: "docs".to_string(),
+            transport: McpTransport::StreamableHttp,
+            command: None,
+            args: None,
+            url: Some("https://mcp.context7.com/mcp".to_string()),
+            env_hints: vec!["CONTEXT7_API_KEY".to_string()],
+        },
+        McpCatalogEntry {
+            id: "catalog_fetch".to_string(),
+            name: "Fetch Web".to_string(),
+            description: "官方 Fetch MCP Server，抓取网页并自动转换为 Markdown。".to_string(),
+            category: "web".to_string(),
+            transport: McpTransport::LocalCommand,
+            command: Some("uvx".to_string()),
+            args: Some(vec!["mcp-server-fetch".to_string()]),
+            url: None,
+            env_hints: vec![],
+        },
+        McpCatalogEntry {
+            id: "catalog_postgres".to_string(),
+            name: "PostgreSQL".to_string(),
+            description: "只读检查 PostgreSQL Schema 并执行数据分析 SQL 查询。".to_string(),
+            category: "database".to_string(),
+            transport: McpTransport::LocalCommand,
+            command: Some("npx".to_string()),
+            args: Some(vec![
+                "-y".to_string(),
+                "@modelcontextprotocol/server-postgres".to_string(),
+                "postgresql://localhost/mydb".to_string(),
+            ]),
+            url: None,
+            env_hints: vec![],
+        },
+        McpCatalogEntry {
+            id: "catalog_sqlite".to_string(),
+            name: "SQLite".to_string(),
+            description: "本地 SQLite 数据库查询、表结构分析与洞察记录。".to_string(),
+            category: "database".to_string(),
+            transport: McpTransport::LocalCommand,
+            command: Some("uvx".to_string()),
+            args: Some(vec![
+                "mcp-server-sqlite".to_string(),
+                "--db-path".to_string(),
+                "./data.db".to_string(),
+            ]),
+            url: None,
+            env_hints: vec![],
+        },
+        McpCatalogEntry {
+            id: "catalog_memory".to_string(),
+            name: "Knowledge Graph Memory".to_string(),
+            description: "基于实体关系图谱的持久化记忆 MCP Server。".to_string(),
+            category: "knowledge".to_string(),
+            transport: McpTransport::LocalCommand,
+            command: Some("npx".to_string()),
+            args: Some(vec![
+                "-y".to_string(),
+                "@modelcontextprotocol/server-memory".to_string(),
+            ]),
+            url: None,
+            env_hints: vec![],
+        },
+    ]
+}
+
+#[tauri::command]
+pub async fn get_mcp_catalog() -> AppResult<Vec<McpCatalogEntry>> {
+    Ok(builtin_mcp_catalog())
 }
 
 #[cfg(test)]
@@ -1287,6 +2217,9 @@ mod tests {
             args: vec!["server.js".to_string()],
             working_directory: Some(" /tmp ".to_string()),
             env: HashMap::from([("API_TOKEN".to_string(), "super-secret-token".to_string())]),
+            url: None,
+            headers: HashMap::new(),
+            timeout_secs: None,
             enabled: true,
         }
     }
@@ -1315,6 +2248,9 @@ mod tests {
                 args: vec![" -y ".to_string(), "server".to_string()],
                 working_directory: None,
                 env: HashMap::new(),
+                url: None,
+                headers: HashMap::new(),
+                timeout_secs: Some(45),
                 enabled: false,
             },
             &config,
@@ -1328,6 +2264,7 @@ mod tests {
         assert_eq!(saved.name, "Updated");
         assert_eq!(saved.command, "npx");
         assert_eq!(saved.args, vec!["-y", "server"]);
+        assert_eq!(saved.timeout_secs, Some(45));
         assert!(!saved.enabled);
         assert_eq!(saved.status.phase, McpStatusPhase::NotTested);
     }
@@ -1354,6 +2291,9 @@ mod tests {
                     ("API_TOKEN".to_string(), "".to_string()),
                     ("NEW_TOKEN".to_string(), "new-secret".to_string()),
                 ]),
+                url: None,
+                headers: HashMap::new(),
+                timeout_secs: None,
                 enabled: current.enabled,
             },
             &current,
@@ -1379,6 +2319,24 @@ mod tests {
         let mut config = config_from_input(valid_input());
         config.command.clear();
         assert!(validate_server(&config).is_err());
+
+        // Remote transport without valid URL is rejected; with https URL is accepted
+        let mut remote = config_from_input(McpServerInput {
+            id: Some("mcp_remote".to_string()),
+            name: "Context7".to_string(),
+            transport: McpTransport::StreamableHttp,
+            command: String::new(),
+            args: vec![],
+            working_directory: None,
+            env: HashMap::new(),
+            url: None,
+            headers: HashMap::from([("Authorization".to_string(), "Bearer tok".to_string())]),
+            timeout_secs: Some(30),
+            enabled: true,
+        });
+        assert!(validate_server(&remote).is_err());
+        remote.url = Some("https://mcp.context7.com/mcp".to_string());
+        assert!(validate_server(&remote).is_ok());
     }
 
     #[test]
@@ -1605,5 +2563,17 @@ mod tests {
             result.error_category,
             Some(McpToolErrorCategory::InvocationFailed)
         );
+    }
+
+    #[test]
+    fn catalog_contains_eight_curated_entries() {
+        let entries = builtin_mcp_catalog();
+        assert_eq!(entries.len(), 8);
+        assert!(entries
+            .iter()
+            .any(|e| e.transport == McpTransport::StreamableHttp));
+        assert!(entries
+            .iter()
+            .any(|e| e.transport == McpTransport::LocalCommand));
     }
 }

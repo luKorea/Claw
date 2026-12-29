@@ -37,4 +37,23 @@ describe('ToolsSection', () => {
     expect(within(readFile as HTMLElement).queryByText('危险')).not.toBeInTheDocument();
     expect(within(listDir as HTMLElement).queryByText('危险')).not.toBeInTheDocument();
   });
+
+  it('分组展示全部 13 个内置工具及对应风险徽章', () => {
+    render(<ToolsSection />);
+
+    expect(screen.getByText('12 / 13 已启用')).toBeInTheDocument();
+    expect(screen.getByText('run_shell')).toBeInTheDocument();
+    expect(screen.getByText('spawn_subagent')).toBeInTheDocument();
+    expect(screen.getByText('kb_search')).toBeInTheDocument();
+    expect(screen.getByText('edit_file')).toBeInTheDocument();
+
+    const runShellCard = screen.getByText('run_shell').closest('[data-slot="card"]');
+    expect(within(runShellCard as HTMLElement).getByText('终端执行')).toBeInTheDocument();
+
+    const editFileCard = screen.getByText('edit_file').closest('[data-slot="card"]');
+    expect(within(editFileCard as HTMLElement).getByText('需审批写操作')).toBeInTheDocument();
+
+    const grepCard = screen.getByText('grep_search').closest('[data-slot="card"]');
+    expect(within(grepCard as HTMLElement).getByText('只读')).toBeInTheDocument();
+  });
 });

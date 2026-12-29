@@ -12,7 +12,11 @@ import type { Conversation } from '@/types/conversation';
 
 const mockedUseConversations = vi.mocked(useConversations);
 
-function makeConversation(id: string, title: string): Conversation {
+function makeConversation(
+  id: string,
+  title: string,
+  overrides: Partial<Conversation> = {},
+): Conversation {
   return {
     id,
     title,
@@ -22,6 +26,7 @@ function makeConversation(id: string, title: string): Conversation {
     thinking_budget: null,
     created_at: 0,
     updated_at: 0,
+    ...overrides,
   };
 }
 
@@ -63,5 +68,34 @@ describe('ConversationList', () => {
     render(<ConversationList />);
 
     expect(screen.getByRole('button', { name: '选择' })).toBeDisabled();
+  });
+
+  it('按 已置顶 / 今天 / 昨天 / 近 7 天 / 更早 分组展示会话', () => {
+    const now = Date.now();
+    const day = 86_400_000;
+
+    mockedUseConversations.mockReturnValue({
+      list: [
+        makeConversation('p1', '核心架构决策', { pinned: 1, updated_at: now - day * 12 }),
+        makeConversation('t1', '今日联调会话', { updated_at: now - 60_000 }),
+        makeConversation('y1', '昨日代码评审', { updated_at: now - day }),
+        makeConversation('w1', '本周需求梳理', { updated_at: now - day * 3 }),
+        makeConversation('e1', '上月归档记录', { updated_at: now - day * 15 }),
+      ],
+      currentId: 't1',
+      selectConversation: vi.fn(),
+      update: vi.fn(),
+      remove: vi.fn(),
+      removeMany,
+    } as unknown as ReturnType<typeof useConversations>);
+
+    render(<ConversationList />);
+
+    expect(screen.getByText('已置顶')).toBeInTheDocument();
+    expect(screen.getByText('今天')).toBeInTheDocument();
+    expect(screen.getByText('昨天')).toBeInTheDocument();
+    expect(screen.getByText('近 7 天')).toBeInTheDocument();
+    expect(screen.getByText('更早')).toBeInTheDocument();
+    expect(screen.getByText('今日联调会话')).toHaveClass('min-w-0', 'flex-1', 'truncate');
   });
 });

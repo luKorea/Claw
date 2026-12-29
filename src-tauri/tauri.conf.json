@@ -10,8 +10,10 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "macOSPrivateApi": true,
     "windows": [
       {
+        "label": "main",
         "title": "Claw",
         "width": 1200,
         "height": 800,
@@ -23,10 +25,27 @@
         "decorations": true,
         "transparent": false,
         "titleBarStyle": "Visible"
+      },
+      {
+        "label": "spotlight",
+        "title": "Claw Quick Ask",
+        "url": "/?mode=spotlight",
+        "width": 680,
+        "height": 420,
+        "minWidth": 520,
+        "minHeight": 280,
+        "resizable": true,
+        "fullscreen": false,
+        "center": true,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://api.anthropic.com https://api.deepseek.com https://api.openai.com https://api.minimax.io; img-src 'self' data: https:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; script-src 'self'",
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* http://localhost:* https://api.anthropic.com https://api.deepseek.com https://api.openai.com https://api.minimax.io https:; img-src 'self' data: blob: https: asset: http://asset.localhost; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; script-src 'self'; frame-src 'self' blob: data:",
       "assetProtocol": {
         "enable": true,
         "scope": ["**"]
@@ -46,8 +65,8 @@
       "icons/icon.png"
     ],
     "category": "DeveloperTool",
-    "shortDescription": "Multi-provider AI Desktop Client",
-    "longDescription": "A desktop AI client for Anthropic, DeepSeek, OpenAI, and MiniMax with thinking mode, conversation history, and local tools.",
+    "shortDescription": "Claw 2.0 Local-First Multi-Provider AI Workstation",
+    "longDescription": "Claw 2.0 local-first AI desktop workstation for Anthropic, OpenAI, Google Gemini, DeepSeek, MiniMax, custom gateways, and local Ollama/LM Studio — featuring Autonomous Agent 2.0 tools & MCP 2025, AI Image/Video Studio, Multi-Model Arena, SQLite FTS5 RAG Knowledge Base, and Spotlight Quick Ask.",
     "publisher": "Claw",
     "copyright": "Copyright © 2026"
   },

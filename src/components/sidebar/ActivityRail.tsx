@@ -1,0 +1,403 @@
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import {
+  BarChart3Icon,
+  BookOpenIcon,
+  BotIcon,
+  BrainCircuitIcon,
+  ClockIcon,
+  Columns3Icon,
+  ImagePlayIcon,
+  MessageSquareIcon,
+  MoonIcon,
+  PanelLeftIcon,
+  SearchIcon,
+  SettingsIcon,
+  SunIcon,
+  ZapIcon,
+} from 'lucide-react';
+
+import { useApprovalsStore } from '@/stores/approvals';
+import { useSettingsStore } from '@/stores/settings';
+import { useWorkstationStore } from '@/stores/workstation';
+import { cn } from '@/lib/utils';
+import type { SettingsTab, WorkstationNavView } from '@/types/workstation';
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip';
+
+interface ActivityRailProps {
+  sidebarCollapsed: boolean;
+  onToggleSidebar: () => void;
+  onOpenSettings: (tab?: SettingsTab) => void;
+}
+
+interface NavItem {
+  id: WorkstationNavView;
+  label: string;
+  tooltip?: string;
+  shortcut?: string;
+  icon: typeof MessageSquareIcon;
+  match?: (view: WorkstationNavView) => boolean;
+}
+
+const NAV_ITEMS: readonly NavItem[] = [
+  {
+    id: 'chat',
+    label: '对话工作台',
+    tooltip: '对话工作台',
+    icon: MessageSquareIcon,
+  },
+  {
+    id: 'media',
+    label: '视觉创作',
+    tooltip: 'AI 生图与生视频',
+    icon: ImagePlayIcon,
+  },
+  {
+    id: 'arena',
+    label: '多模型 Arena',
+    tooltip: '多模型 Arena 同屏对比',
+    icon: Columns3Icon,
+  },
+  {
+    id: 'agents',
+    label: 'Agent 与 Skills',
+    icon: BotIcon,
+    match: (view) => view === 'agents' || view === 'skills',
+  },
+  {
+    id: 'knowledge',
+    label: '本地知识库',
+    icon: BookOpenIcon,
+  },
+  {
+    id: 'memories',
+    label: '长期记忆',
+    icon: BrainCircuitIcon,
+  },
+  {
+    id: 'automations',
+    label: '定时自动化',
+    icon: ClockIcon,
+  },
+  {
+    id: 'analytics',
+    label: '用量与成本',
+    icon: BarChart3Icon,
+  },
+];
+
+const BRAND_ICON_SRC = '/brand/final/claw-ui-mark.svg';
+const RAIL_BUTTON_SIZE_PX = 36;
+const RAIL_BUTTON_GAP_PX = 4;
+
+/**
+ * 左侧 56px 工作台主导航轨道（Activity Rail）
+ *
+ * 唯一承载品牌标识、核心工作区导航、全局命令 (⌘K)、快问浮窗、主题切换与设置入口，
+ * 避免与会话侧栏产生任何重复 Chrome。
+ */
+export function ActivityRail({
+  sidebarCollapsed,
+  onToggleSidebar,
+  onOpenSettings,
+}: ActivityRailProps) {
+  const activeNavView = useWorkstationStore((s) => s.activeNavView);
+  const setActiveNavView = useWorkstationStore((s) => s.setActiveNavView);
+  const setCommandPaletteOpen = useWorkstationStore((s) => s.setCommandPaletteOpen);
+  const spotlightPreviewOpen = useWorkstationStore((s) => s.spotlightPreviewOpen);
+  const setSpotlightPreviewOpen = useWorkstationStore((s) => s.setSpotlightPreviewOpen);
+  const pendingApprovalCount = useApprovalsStore((s) => s.pending.length);
+  const theme = useSettingsStore((s) => s.theme);
+  const setTheme = useSettingsStore((s) => s.setTheme);
+  const settingsActive = activeNavView === 'settings';
+
+  const navGroupRef = useRef<HTMLDivElement | null>(null);
+  const activeNavIndex = NAV_ITEMS.findIndex((item) =>
+    item.match ? item.match(activeNavView) : activeNavView === item.id,
+  );
+  const hasActivePrimaryNav = activeNavIndex >= 0;
+
+  const [indicatorPos, setIndicatorPos] = useState<{ top: number; height: number }>(() => ({
+    top: Math.max(0, activeNavIndex) * (RAIL_BUTTON_SIZE_PX + RAIL_BUTTON_GAP_PX),
+    height: RAIL_BUTTON_SIZE_PX,
+  }));
+  const [indicatorReady, setIndicatorReady] = useState(false);
+
+  const measureNavIndicator = useCallback(() => {
+    if (activeNavIndex < 0) return;
+
+    const fallbackTop = activeNavIndex * (RAIL_BUTTON_SIZE_PX + RAIL_BUTTON_GAP_PX);
+    const groupEl = navGroupRef.current;
+    const activeItem = NAV_ITEMS[activeNavIndex];
+    const activeBtn =
+      groupEl && activeItem
+        ? groupEl.querySelector<HTMLButtonElement>(
+            `button[data-nav-view="${activeItem.id}"]`,
+          )
+        : null;
+
+    const measuredTop =
+      activeBtn && activeBtn.offsetHeight > 0 ? activeBtn.offsetTop : fallbackTop;
+    const measuredHeight =
+      activeBtn && activeBtn.offsetHeight > 0
+        ? activeBtn.offsetHeight
+        : RAIL_BUTTON_SIZE_PX;
+
+    setIndicatorPos((prev) =>
+      prev.top === measuredTop && prev.height === measuredHeight
+        ? prev
+        : { top: measuredTop, height: measuredHeight },
+    );
+  }, [activeNavIndex]);
+
+  useLayoutEffect(() => {
+    measureNavIndicator();
+
+    const rafId =
+      typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+        ? window.requestAnimationFrame(() => setIndicatorReady(true))
+        : null;
+
+    const groupEl = navGroupRef.current;
+    let resizeObserver: ResizeObserver | null = null;
+    if (groupEl && typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => {
+        measureNavIndicator();
+      });
+      resizeObserver.observe(groupEl);
+    }
+
+    return () => {
+      if (rafId !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(rafId);
+      }
+      resizeObserver?.disconnect();
+    };
+  }, [measureNavIndicator]);
+
+  return (
+    <nav
+      aria-label="工作台主导航"
+      data-testid="activity-rail"
+      className="flex h-full w-14 shrink-0 flex-col items-center border-r border-border/80 bg-rail py-2.5 text-rail-foreground select-none"
+    >
+      {/* Claw 品牌入口（唯一品牌标识位） */}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <button
+            type="button"
+            aria-label="Claw 对话工作台"
+            onClick={() => {
+              if (activeNavView !== 'chat') {
+                setActiveNavView('chat');
+              } else if (sidebarCollapsed) {
+                onToggleSidebar();
+              }
+            }}
+            className={cn(
+              'claw-press group/brand mb-3 flex size-9 items-center justify-center rounded-xl border',
+              'border-border bg-background shadow-2xs hover:border-primary/40 dark:border-white/12 dark:bg-surface-elevated',
+            )}
+          >
+            <img
+              src={BRAND_ICON_SRC}
+              alt="Claw"
+              className="size-6 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] select-none group-hover/brand:scale-[1.04]"
+              draggable={false}
+            />
+          </button>
+        </TooltipTrigger>
+        <TooltipContent side="right" sideOffset={16}>Claw 2.0 Workstation</TooltipContent>
+      </Tooltip>
+
+      {/* 主视图切换 */}
+      <div className="flex flex-1 flex-col items-center gap-1">
+        <div
+          ref={navGroupRef}
+          className="relative flex flex-col items-center gap-1"
+        >
+          {/* 测量驱动的垂直滑动高亮胶囊 + 左侧强调指示条 */}
+          <span
+            aria-hidden="true"
+            data-slot="rail-active-indicator"
+            style={{
+              transform: `translate3d(0, ${indicatorPos.top}px, 0)`,
+              height: `${indicatorPos.height}px`,
+            }}
+            className={cn(
+              'pointer-events-none absolute top-0 left-0 z-0 w-9 rounded-lg bg-background shadow-2xs ring-1 ring-border dark:bg-white/[0.09] dark:ring-white/12',
+              indicatorReady &&
+                'transition-[transform,opacity] duration-220 ease-[cubic-bezier(0.16,1,0.3,1)]',
+              hasActivePrimaryNav ? 'opacity-100' : 'opacity-0',
+            )}
+          >
+            <span className="bg-primary absolute top-2 -left-[10px] h-5 w-[3px] rounded-r-full" />
+          </span>
+
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = item.match
+              ? item.match(activeNavView)
+              : activeNavView === item.id;
+            const showPendingDot = item.id === 'chat' && pendingApprovalCount > 0;
+
+            return (
+              <Tooltip key={item.id}>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    aria-label={item.label}
+                    aria-current={active ? 'page' : undefined}
+                    data-nav-view={item.id}
+                    onClick={() => setActiveNavView(item.id)}
+                    className={cn(
+                      'claw-press group/nav relative z-10 flex size-9 items-center justify-center rounded-lg',
+                      active
+                        ? 'text-accent-foreground'
+                        : 'text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]',
+                    )}
+                  >
+                    <Icon
+                      className="size-[18px] transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] group-hover/nav:scale-[1.05]"
+                      strokeWidth={active ? 2.1 : 1.8}
+                    />
+                    {showPendingDot && (
+                      <span
+                        aria-label={`${pendingApprovalCount} 项待审批`}
+                        className="absolute top-1.5 right-1.5 size-2 rounded-full bg-amber-500 ring-2 ring-rail"
+                      />
+                    )}
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="right" sideOffset={16} className="flex items-center gap-2">
+                  <span>{item.tooltip ?? item.label}</span>
+                  {item.shortcut && <kbd className="kbd-chip">{item.shortcut}</kbd>}
+                </TooltipContent>
+              </Tooltip>
+            );
+          })}
+        </div>
+
+        {activeNavView === 'chat' && sidebarCollapsed && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-label="展开会话侧栏"
+                onClick={onToggleSidebar}
+                className="claw-panel-enter claw-press mt-1 flex size-9 items-center justify-center rounded-lg text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]"
+              >
+                <PanelLeftIcon className="size-4" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="right" sideOffset={16}>展开会话侧栏 (⌘B)</TooltipContent>
+          </Tooltip>
+        )}
+      </div>
+
+      {/* 底部全局工具（独占 ⌘K / Spotlight / 主题 / 设置） */}
+      <div className="mt-2 flex flex-col items-center gap-1 border-t border-border/70 pt-2.5">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              aria-label="全局命令与搜索"
+              onClick={() => setCommandPaletteOpen(true)}
+              className="claw-press group/tool flex size-9 items-center justify-center rounded-lg text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]"
+            >
+              <SearchIcon className="size-[18px] transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] group-hover/tool:scale-[1.05]" />
+            </button>
+          </TooltipTrigger>
+          <TooltipContent side="right" sideOffset={16}>全局搜索与命令 (⌘K)</TooltipContent>
+        </Tooltip>
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              aria-label="快问浮窗"
+              onClick={() => setSpotlightPreviewOpen(!spotlightPreviewOpen)}
+              className={cn(
+                'claw-press group/tool flex size-9 items-center justify-center rounded-lg',
+                spotlightPreviewOpen
+                  ? 'bg-primary/12 text-accent-foreground ring-1 ring-primary/20 dark:bg-primary/18 dark:text-accent-foreground dark:ring-primary/30'
+                  : 'text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]',
+              )}
+            >
+              <ZapIcon className="size-[18px] transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] group-hover/tool:scale-[1.05]" />
+            </button>
+          </TooltipTrigger>
+          <TooltipContent side="right" sideOffset={16}>快问浮窗 Spotlight (⌘⇧P)</TooltipContent>
+        </Tooltip>
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              aria-label={theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'}
+              onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+              className="claw-press flex size-9 items-center justify-center rounded-lg text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]"
+            >
+              <span className="relative flex size-[18px] items-center justify-center">
+                <SunIcon
+                  aria-hidden="true"
+                  className={cn(
+                    'absolute size-[18px] transition-all duration-240 ease-[cubic-bezier(0.34,1.28,0.64,1)]',
+                    theme === 'dark'
+                      ? 'scale-0 -rotate-90 opacity-0'
+                      : 'scale-100 rotate-0 opacity-100',
+                  )}
+                />
+                <MoonIcon
+                  aria-hidden="true"
+                  className={cn(
+                    'absolute size-[18px] transition-all duration-240 ease-[cubic-bezier(0.34,1.28,0.64,1)]',
+                    theme === 'dark'
+                      ? 'scale-100 rotate-0 opacity-100'
+                      : 'scale-0 rotate-90 opacity-0',
+                  )}
+                />
+              </span>
+            </button>
+          </TooltipTrigger>
+          <TooltipContent side="right" sideOffset={16}>
+            {theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
+          </TooltipContent>
+        </Tooltip>
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              aria-label="打开设置"
+              aria-current={settingsActive ? 'page' : undefined}
+              data-nav-view="settings"
+              onClick={() => onOpenSettings('providers')}
+              className={cn(
+                'claw-press group/settings relative flex size-9 items-center justify-center rounded-lg',
+                settingsActive
+                  ? 'bg-background text-accent-foreground shadow-2xs ring-1 ring-border dark:bg-white/[0.09] dark:text-accent-foreground dark:ring-white/12'
+                  : 'text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]',
+              )}
+            >
+              {settingsActive && (
+                <span
+                  aria-hidden="true"
+                  className="bg-primary absolute top-2 -left-[10px] h-5 w-[3px] rounded-r-full"
+                />
+              )}
+              <SettingsIcon
+                className="size-[18px] transition-transform duration-240 ease-[cubic-bezier(0.16,1,0.3,1)] group-hover/settings:rotate-45"
+                strokeWidth={settingsActive ? 2.1 : 1.8}
+              />
+            </button>
+          </TooltipTrigger>
+          <TooltipContent side="right" sideOffset={16}>设置 (⌘,)</TooltipContent>
+        </Tooltip>
+      </div>
+    </nav>
+  );
+}

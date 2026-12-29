@@ -16,13 +16,25 @@ export function chatMessageToAdapter(m: ChatMessage): AdapterMessage[] {
     const toolResults = m.content.filter(
       (b): b is Extract<ContentBlock, { type: 'tool_result' }> => b.type === 'tool_result',
     );
-    const textBlocks = m.content.filter((b) => b.type === 'text');
+    const textBlocks = m.content.filter(
+      (b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text',
+    );
+    const imageBlocks = m.content.filter(
+      (b): b is Extract<ContentBlock, { type: 'image' }> => b.type === 'image',
+    );
 
     const result: AdapterMessage[] = [];
 
-    // 主 user 内容(仅文本)
-    if (textBlocks.length > 0) {
-      const text = textBlocks.map((b) => (b.type === 'text' ? b.text : '')).join('');
+    // 若包含图片多模态块，保留结构化 ContentBlock[] 供各 vision adapter 转换；
+    // 纯文本场景保持 string 形态以兼容既有协议与单测。
+    if (imageBlocks.length > 0) {
+      const multimodalBlocks: ContentBlock[] = m.content.filter(
+        (b): b is Extract<ContentBlock, { type: 'text' | 'image' }> =>
+          b.type === 'text' || b.type === 'image',
+      );
+      result.push({ role: 'user', content: multimodalBlocks });
+    } else if (textBlocks.length > 0) {
+      const text = textBlocks.map((b) => b.text).join('');
       result.push({ role: 'user', content: text });
     }
 

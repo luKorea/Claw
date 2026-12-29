@@ -39,7 +39,7 @@ function errorMessage(err: unknown): string {
 }
 
 function normalizeInput(input: McpServerInput): McpServerInput {
-  return {
+  const normalized: McpServerInput = {
     ...input,
     name: input.name.trim(),
     command: input.command.trim(),
@@ -51,13 +51,39 @@ function normalizeInput(input: McpServerInput): McpServerInput {
         .filter(([key]) => key.length > 0),
     ),
   };
+  if (input.url !== undefined) {
+    normalized.url = input.url.trim() || undefined;
+  }
+  if (input.headers !== undefined) {
+    normalized.headers = Object.fromEntries(
+      Object.entries(input.headers)
+        .map(([key, value]) => [key.trim(), value] as const)
+        .filter(([key]) => key.length > 0),
+    );
+  }
+  return normalized;
 }
 
 export function validateMcpServerInput(input: McpServerInput): string | null {
   if (!input.name.trim()) return 'MCP Server 名称不能为空';
-  if (!input.command.trim()) return 'MCP 启动命令不能为空';
-  if (input.transport !== 'local-command') return '当前仅支持本地命令 MCP Server';
-  return null;
+  if (input.transport === 'local-command') {
+    if (!input.command.trim()) return 'MCP 启动命令不能为空';
+    return null;
+  }
+  if (input.transport === 'streamable-http' || input.transport === 'sse') {
+    const rawUrl = input.url?.trim() ?? '';
+    if (!rawUrl) return '远程 MCP Server 必须填写 URL';
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return '远程 MCP Server URL 必须使用 http 或 https';
+      }
+    } catch {
+      return '远程 MCP Server URL 格式不正确';
+    }
+    return null;
+  }
+  return `不支持的 MCP transport: ${String(input.transport)}`;
 }
 
 function replaceServer(servers: McpServer[], next: McpServer): McpServer[] {

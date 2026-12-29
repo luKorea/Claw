@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { tauriInvoke } from '@/lib/tauri-bridge';
 
 import { BUILTIN_PRESETS, type PromptPreset } from '@/stores/prompts';
 import { now, uuid } from '@/lib/utils';
@@ -6,12 +6,12 @@ import { now, uuid } from '@/lib/utils';
 const SEED_FLAG = 'claw.prompts.seeded.v1';
 
 export const promptApi = {
-  list: () => invoke<PromptPreset[]>('list_prompt_presets'),
+  list: () => tauriInvoke<PromptPreset[]>('list_prompt_presets'),
   create: (input: { name: string; content: string; builtin?: boolean }) =>
-    invoke<PromptPreset>('create_prompt_preset', { input }),
+    tauriInvoke<PromptPreset>('create_prompt_preset', { input }),
   update: (input: { id: string; name?: string; content?: string }) =>
-    invoke<void>('update_prompt_preset', { input }),
-  remove: (id: string) => invoke<void>('delete_prompt_preset', { id }),
+    tauriInvoke<void>('update_prompt_preset', { input }),
+  remove: (id: string) => tauriInvoke<void>('delete_prompt_preset', { id }),
 };
 
 /** 首次启动时把内置预设写入数据库（带幂等检查） */

@@ -1,5 +1,6 @@
 import { useEffect, useMemo } from 'react';
 
+import { inferModelModality } from '@/components/settings/providerCatalog';
 import { useModels } from '@/hooks/useModels';
 import {
   customProviderToModelInfos,
@@ -7,11 +8,13 @@ import {
   useCustomProvidersStore,
 } from '@/stores/customProviders';
 import { useProviderKeysStore } from '@/stores/providerKeys';
+import { useSettingsStore } from '@/stores/settings';
 import {
   ALL_MODELS,
   ALL_PROVIDER_IDS,
   isCustomProviderId,
   MODEL_REGISTRY,
+  parseCustomModelId,
   type ModelInfo,
   type StaticProviderId,
 } from '@/types/providers';
@@ -65,8 +68,8 @@ export function resolveAvailableModelId(
 /**
  * 当前应用唯一的可用模型目录视图。
  *
- * 静态 Provider 只在 API Key 已配置时暴露模型；自定义 Provider 展开为多个
- * `custom-model:*` 引用，避免“一个配置只能选一个写死模型”。
+ * 静态 Provider 只在 API Key 已配置且未被禁用时暴露模型；自定义 Provider 展开为多个
+ * `custom-model:*` 引用，同时实时应用模型服务设置中的隐藏模型与追加自定义模型。
  */
 export function useAvailableModels(): UseAvailableModelsReturn {
   const keys = useProviderKeysStore((state) => state.keys);
@@ -76,6 +79,9 @@ export function useAvailableModels(): UseAvailableModelsReturn {
   const customProviders = useCustomProvidersStore((state) => state.providers);
   const customProvidersHydrated = useCustomProvidersStore((state) => state.hydrated);
   const hydrateCustomProviders = useCustomProvidersStore((state) => state.hydrate);
+  const disabledProviders = useSettingsStore((state) => state.disabledProviders);
+  const providerHiddenModels = useSettingsStore((state) => state.providerHiddenModels);
+  const providerCustomModels = useSettingsStore((state) => state.providerCustomModels);
 
   useEffect(() => {
     if (!keysInitialized) void refreshAllKeys();
@@ -86,24 +92,61 @@ export function useAvailableModels(): UseAvailableModelsReturn {
   }, [customProvidersHydrated, hydrateCustomProviders]);
 
   return useMemo<UseAvailableModelsReturn>(() => {
+    const disabledSet = new Set(disabledProviders);
     const configuredProviders = new Set<StaticProviderId>(
-      ALL_PROVIDER_IDS.filter((provider) => keys[provider].configured),
+      ALL_PROVIDER_IDS.filter(
+        (provider) => keys[provider].configured && !disabledSet.has(provider),
+      ),
     );
     const grouped: Record<string, ModelInfo[]> = {};
 
     for (const provider of ALL_PROVIDER_IDS) {
       if (!configuredProviders.has(provider)) continue;
-      for (const id of mergedByProvider[provider]) {
+      const hiddenIds = new Set(providerHiddenModels[provider] ?? []);
+      const customIds = providerCustomModels[provider] ?? [];
+      const candidateIds = Array.from(
+        new Set([...mergedByProvider[provider], ...customIds]),
+      );
+
+      for (const id of candidateIds) {
+        if (hiddenIds.has(id)) continue;
         const staticMeta = ALL_MODELS.find(
           (model) => model.id === id && model.provider === provider,
         );
+        if (!staticMeta && inferModelModality(id) !== 'chat') continue;
         pushGrouped(grouped, staticMeta ?? dynamicModelInfo(provider, id));
       }
     }
 
     for (const provider of customProviders) {
-      if (!provider.enabled) continue;
-      for (const model of customProviderToModelInfos(provider)) {
+      if (!provider.enabled || disabledSet.has(provider.id)) continue;
+      const hiddenIds = new Set(providerHiddenModels[provider.id] ?? []);
+      const customIds = providerCustomModels[provider.id] ?? [];
+      const mergedIds = Array.from(new Set([...provider.modelIds, ...customIds]));
+      const expandedProvider =
+        mergedIds.length === provider.modelIds.length
+          ? provider
+          : { ...provider, modelIds: mergedIds };
+
+      const visibleModels = customProviderToModelInfos(expandedProvider).filter(
+        (model) => {
+          const rawId = parseCustomModelId(model.id)?.rawModelId;
+          return !(
+            hiddenIds.has(model.id) ||
+            (rawId !== undefined && hiddenIds.has(rawId))
+          );
+        },
+      );
+
+      const chatOnlyModels = visibleModels.filter((model) => {
+        const rawId = parseCustomModelId(model.id)?.rawModelId ?? model.id;
+        return inferModelModality(rawId) === 'chat';
+      });
+
+      const modelsToExpose =
+        chatOnlyModels.length > 0 ? chatOnlyModels : visibleModels;
+
+      for (const model of modelsToExpose) {
         pushGrouped(grouped, model);
       }
     }
@@ -125,5 +168,12 @@ export function useAvailableModels(): UseAvailableModelsReturn {
       },
       getModelLabel: (id: string) => labelById.get(id) ?? id,
     };
-  }, [customProviders, keys, mergedByProvider]);
+  }, [
+    customProviders,
+    disabledProviders,
+    keys,
+    mergedByProvider,
+    providerCustomModels,
+    providerHiddenModels,
+  ]);
 }

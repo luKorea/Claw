@@ -52,12 +52,7 @@ export function Markdown({ className, children }: Props) {
   return (
     <div
       className={cn(
-        'prose prose-sm dark:prose-invert max-w-none',
-        'prose-pre:m-0 prose-pre:bg-transparent prose-pre:p-0',
-        'prose-code:before:content-none prose-code:after:content-none',
-        'prose-p:leading-relaxed prose-li:leading-relaxed',
-        'prose-headings:font-semibold prose-headings:tracking-tight',
-        'prose-a:text-primary prose-a:no-underline hover:prose-a:underline',
+        'claw-markdown min-w-0 max-w-full break-words [overflow-wrap:anywhere]',
         className,
       )}
     >

@@ -4,7 +4,8 @@ import {
   resolveAnthropicMaxTokens,
   toAnthropicMessages,
 } from '@/lib/providers/anthropic';
-import { toOAIMessages } from '@/lib/providers/openai-compatible';
+import { parseSSEEvent, toOAIMessages, type ToolAccEntry } from '@/lib/providers/openai-compatible';
+import { shouldUseBrowserFallback } from '@/lib/tauri-bridge';
 import type {
   AdapterEvent,
   AdapterRequest,
@@ -230,6 +231,332 @@ async function* streamViaTauri(
   }
 }
 
+function resolveBrowserChatEndpoint(
+  protocol: CustomProviderProtocol,
+  baseUrl: string,
+): string {
+  const base = baseUrl.trim().replace(/\/+$/, '');
+  const lower = base.toLowerCase();
+  if (protocol === 'anthropic-compatible') {
+    if (lower.endsWith('/messages')) return base;
+    if (lower.endsWith('/models')) return `${base.slice(0, -'/models'.length)}/messages`;
+    if (lower.endsWith('/v1')) return `${base}/messages`;
+    return `${base}/v1/messages`;
+  }
+  if (lower.endsWith('/chat/completions')) return base;
+  if (lower.endsWith('/models')) return `${base.slice(0, -'/models'.length)}/chat/completions`;
+  try {
+    const parsed = new URL(base);
+    if (parsed.pathname.replace(/^\/+|\/+$/g, '').length === 0) {
+      return `${base}/v1/chat/completions`;
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return `${base}/chat/completions`;
+}
+
+function parseAnthropicSseBlockForBrowser(
+  raw: string,
+  indexToToolId: Map<number, string>,
+  toolInputAcc: Map<string, string>,
+): AdapterEvent[] {
+  const dataLines = raw
+    .split('\n')
+    .filter((line) => line.startsWith('data:'))
+    .map((line) => line.slice(5).trimStart());
+  if (dataLines.length === 0) return [];
+  const data = dataLines.join('\n');
+  if (!data || data === '[DONE]') return [];
+  let payload: Record<string, unknown>;
+  try {
+    payload = JSON.parse(data) as Record<string, unknown>;
+  } catch {
+    return [];
+  }
+  const type = typeof payload.type === 'string' ? payload.type : '';
+  if (type === 'content_block_start') {
+    const block = (payload.content_block ?? {}) as Record<string, unknown>;
+    if (block.type === 'text' && typeof block.text === 'string' && block.text) {
+      return [{ type: 'text_delta', text: block.text }];
+    }
+    if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking) {
+      return [{ type: 'thinking_delta', thinking: block.thinking }];
+    }
+    if (
+      block.type === 'tool_use' &&
+      typeof block.id === 'string' &&
+      typeof block.name === 'string'
+    ) {
+      if (typeof payload.index === 'number') {
+        indexToToolId.set(payload.index, block.id);
+        toolInputAcc.set(block.id, '');
+      }
+      return [{ type: 'tool_use_start', id: block.id, name: block.name }];
+    }
+    return [];
+  }
+  if (type === 'content_block_delta') {
+    const delta = (payload.delta ?? {}) as Record<string, unknown>;
+    if (delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
+      return [{ type: 'text_delta', text: delta.text }];
+    }
+    if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string' && delta.thinking) {
+      return [{ type: 'thinking_delta', thinking: delta.thinking }];
+    }
+    if (delta.type === 'input_json_delta' && typeof payload.index === 'number') {
+      const id = indexToToolId.get(payload.index);
+      const partial = typeof delta.partial_json === 'string' ? delta.partial_json : '';
+      if (id) {
+        toolInputAcc.set(id, (toolInputAcc.get(id) ?? '') + partial);
+        return [{ type: 'tool_use_delta', id, input_delta: partial }];
+      }
+    }
+    return [];
+  }
+  if (type === 'content_block_stop' && typeof payload.index === 'number') {
+    const id = indexToToolId.get(payload.index);
+    if (!id) return [];
+    indexToToolId.delete(payload.index);
+    const rawJson = toolInputAcc.get(id) ?? '';
+    toolInputAcc.delete(id);
+    let parsed: unknown = {};
+    if (rawJson) {
+      try {
+        parsed = JSON.parse(rawJson);
+      } catch {
+        parsed = { __raw: rawJson };
+      }
+    }
+    return [{ type: 'tool_use_end', id, input: parsed }];
+  }
+  if (type === 'message_delta') {
+    const events: AdapterEvent[] = [];
+    if (payload.usage && typeof payload.usage === 'object') {
+      const u = payload.usage as Record<string, unknown>;
+      events.push({
+        type: 'usage',
+        usage: {
+          input_tokens: typeof u.input_tokens === 'number' ? u.input_tokens : 0,
+          output_tokens: typeof u.output_tokens === 'number' ? u.output_tokens : 0,
+        },
+      });
+    }
+    const delta = (payload.delta ?? {}) as Record<string, unknown>;
+    if (typeof delta.stop_reason === 'string') {
+      events.push({ type: 'done', stopReason: delta.stop_reason });
+    }
+    return events;
+  }
+  if (type === 'message_stop') {
+    return [{ type: 'done', stopReason: null }];
+  }
+  return [];
+}
+
+function parseNonStreamJsonForBrowser(
+  protocol: CustomProviderProtocol,
+  data: Record<string, unknown>,
+): AdapterEvent[] {
+  const events: AdapterEvent[] = [];
+  if (protocol === 'openai-compatible' && Array.isArray(data.choices)) {
+    const choice = (data.choices[0] ?? {}) as Record<string, unknown>;
+    const msg = (choice.message ?? {}) as Record<string, unknown>;
+    const reasoning = msg.reasoning_content ?? msg.reasoning ?? msg.thinking;
+    if (typeof reasoning === 'string' && reasoning) {
+      events.push({ type: 'thinking_delta', thinking: reasoning });
+    }
+    if (typeof msg.content === 'string' && msg.content) {
+      events.push({ type: 'text_delta', text: msg.content });
+    }
+    if (Array.isArray(msg.tool_calls)) {
+      for (let i = 0; i < msg.tool_calls.length; i += 1) {
+        const tc = msg.tool_calls[i] as Record<string, unknown>;
+        const id = typeof tc.id === 'string' ? tc.id : `custom_tool_${i}`;
+        const fn = (tc.function ?? {}) as Record<string, unknown>;
+        const name = typeof fn.name === 'string' ? fn.name : 'unknown_tool';
+        const argsRaw = typeof fn.arguments === 'string' ? fn.arguments : '';
+        let parsed: unknown = {};
+        if (argsRaw) {
+          try {
+            parsed = JSON.parse(argsRaw);
+          } catch {
+            parsed = { __raw: argsRaw };
+          }
+        }
+        events.push({ type: 'tool_use_start', id, name });
+        events.push({ type: 'tool_use_end', id, input: parsed });
+      }
+    }
+    if (data.usage && typeof data.usage === 'object') {
+      const u = data.usage as Record<string, unknown>;
+      const compDetails = (u.completion_tokens_details ?? {}) as Record<string, unknown>;
+      const promptDetails = (u.prompt_tokens_details ?? {}) as Record<string, unknown>;
+      events.push({
+        type: 'usage',
+        usage: {
+          input_tokens: typeof u.prompt_tokens === 'number' ? u.prompt_tokens : 0,
+          output_tokens: typeof u.completion_tokens === 'number' ? u.completion_tokens : 0,
+          reasoning_tokens:
+            typeof compDetails.reasoning_tokens === 'number'
+              ? compDetails.reasoning_tokens
+              : undefined,
+          cache_read_input_tokens:
+            typeof u.cache_read_input_tokens === 'number'
+              ? u.cache_read_input_tokens
+              : typeof promptDetails.cached_tokens === 'number'
+                ? promptDetails.cached_tokens
+                : undefined,
+        },
+      });
+    }
+    events.push({
+      type: 'done',
+      stopReason: typeof choice.finish_reason === 'string' ? choice.finish_reason : null,
+    });
+    return events;
+  }
+
+  if (Array.isArray(data.content)) {
+    for (let i = 0; i < data.content.length; i += 1) {
+      const block = data.content[i] as Record<string, unknown>;
+      if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking) {
+        events.push({ type: 'thinking_delta', thinking: block.thinking });
+      } else if (block.type === 'text' && typeof block.text === 'string' && block.text) {
+        events.push({ type: 'text_delta', text: block.text });
+      } else if (block.type === 'tool_use') {
+        const id = typeof block.id === 'string' ? block.id : `custom_tool_${i}`;
+        const name = typeof block.name === 'string' ? block.name : 'unknown_tool';
+        events.push({ type: 'tool_use_start', id, name });
+        events.push({ type: 'tool_use_end', id, input: block.input ?? {} });
+      }
+    }
+  }
+  if (data.usage && typeof data.usage === 'object') {
+    const u = data.usage as Record<string, unknown>;
+    events.push({
+      type: 'usage',
+      usage: {
+        input_tokens: typeof u.input_tokens === 'number' ? u.input_tokens : 0,
+        output_tokens: typeof u.output_tokens === 'number' ? u.output_tokens : 0,
+      },
+    });
+  }
+  events.push({
+    type: 'done',
+    stopReason: typeof data.stop_reason === 'string' ? data.stop_reason : null,
+  });
+  return events;
+}
+
+async function* streamViaBrowserFetch(
+  input: CustomProviderInvokeInput,
+  signal: AbortSignal,
+): AsyncIterable<AdapterEvent> {
+  const url = resolveBrowserChatEndpoint(input.protocol, input.baseUrl);
+  const isAnthropic = input.protocol === 'anthropic-compatible';
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(isAnthropic
+      ? { 'x-api-key': input.apiKey.trim(), 'anthropic-version': '2023-06-01' }
+      : { Authorization: `Bearer ${input.apiKey.trim()}`, 'x-api-key': input.apiKey.trim() }),
+  };
+
+  let resp: Response;
+  try {
+    resp = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(input.body),
+      signal,
+    });
+  } catch (err) {
+    if (!signal.aborted) {
+      yield { type: 'error', error: errorFromUnknown(err) };
+    }
+    return;
+  }
+
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => '');
+    yield {
+      type: 'error',
+      error: new Error(`Custom provider HTTP ${resp.status} (${url}): ${text.slice(0, 300)}`),
+    };
+    return;
+  }
+
+  const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
+  if (input.streamMode === 'non-stream' || contentType.includes('application/json') || !resp.body) {
+    const json = (await resp.json()) as Record<string, unknown>;
+    for (const ev of parseNonStreamJsonForBrowser(input.protocol, json)) {
+      yield ev;
+    }
+    return;
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  const toolAcc = new Map<number, ToolAccEntry>();
+  const anthropicIndexMap = new Map<number, string>();
+  const anthropicAcc = new Map<string, string>();
+  let pendingStopReason: string | null = null;
+  let emittedDone = false;
+
+  try {
+    while (true) {
+      if (signal.aborted) return;
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      let sep: number;
+      while ((sep = buffer.indexOf('\n\n')) !== -1) {
+        const block = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        const events = isAnthropic
+          ? parseAnthropicSseBlockForBrowser(block, anthropicIndexMap, anthropicAcc)
+          : parseSSEEvent(block, toolAcc);
+        for (const ev of events) {
+          if (!isAnthropic && ev.type === 'done') {
+            if (ev.stopReason !== null) pendingStopReason = ev.stopReason;
+            continue;
+          }
+          if (ev.type === 'done') emittedDone = true;
+          yield ev;
+        }
+        if (!isAnthropic && block.split('\n').some((l) => l.trim() === 'data: [DONE]')) {
+          emittedDone = true;
+          yield { type: 'done', stopReason: pendingStopReason };
+          return;
+        }
+      }
+    }
+    if (buffer.trim()) {
+      const events = isAnthropic
+        ? parseAnthropicSseBlockForBrowser(buffer, anthropicIndexMap, anthropicAcc)
+        : parseSSEEvent(buffer, toolAcc);
+      for (const ev of events) {
+        if (!isAnthropic && ev.type === 'done') {
+          if (ev.stopReason !== null) pendingStopReason = ev.stopReason;
+          continue;
+        }
+        if (ev.type === 'done') emittedDone = true;
+        yield ev;
+      }
+    }
+    if (!emittedDone) {
+      yield { type: 'done', stopReason: pendingStopReason };
+    }
+  } catch (err) {
+    if (!signal.aborted) {
+      yield { type: 'error', error: errorFromUnknown(err) };
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export class CustomProviderAdapter implements ProviderAdapter {
   readonly id: CustomProvider['id'];
   readonly baseUrl: string;
@@ -263,24 +590,25 @@ export class CustomProviderAdapter implements ProviderAdapter {
       this.provider.streamMode === 'auto'
         ? alternateProtocol(this.provider.protocol)
         : undefined;
-    return streamViaTauri(
-      {
-        requestId: makeRequestId(),
-        protocol: this.provider.protocol,
-        streamMode: this.provider.streamMode,
-        fallbackProtocol,
-        baseUrl: this.provider.baseUrl,
-        apiKey,
-        body: buildCustomProviderRequestBody(this.provider, req),
-        fallbackBody: fallbackProtocol
-          ? buildCustomProviderRequestBodyForProtocol(
-              this.provider,
-              fallbackProtocol,
-              req,
-            )
-          : undefined,
-      },
-      signal,
-    );
+    const invokeInput: CustomProviderInvokeInput = {
+      requestId: makeRequestId(),
+      protocol: this.provider.protocol,
+      streamMode: this.provider.streamMode,
+      fallbackProtocol,
+      baseUrl: this.provider.baseUrl,
+      apiKey,
+      body: buildCustomProviderRequestBody(this.provider, req),
+      fallbackBody: fallbackProtocol
+        ? buildCustomProviderRequestBodyForProtocol(
+            this.provider,
+            fallbackProtocol,
+            req,
+          )
+        : undefined,
+    };
+    if (shouldUseBrowserFallback()) {
+      return streamViaBrowserFetch(invokeInput, signal);
+    }
+    return streamViaTauri(invokeInput, signal);
   }
 }

@@ -1,33 +1,55 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  ArrowUpRightIcon,
+  BookOpenIcon,
+  BotIcon,
+  CheckCircle2Icon,
   ChevronDownIcon,
-  CalendarDaysIcon,
-  LanguagesIcon,
-  PenLineIcon,
-  SparklesIcon,
+  Columns3Icon,
+  FileCode2Icon,
+  FilmIcon,
+  FolderGit2Icon,
+  GitBranchIcon,
+  GitForkIcon,
+  ImageIcon,
+  ShieldCheckIcon,
+  WrenchIcon,
+  XCircleIcon,
 } from 'lucide-react';
 
-import { useChatStore } from '@/stores/chat';
 import { useChat } from '@/hooks/useChat';
+import { useAgentsStore } from '@/stores/agents';
+import { useApprovalsStore } from '@/stores/approvals';
+import { useChatStore, type ActiveSubagentRun } from '@/stores/chat';
+import { useKnowledgeStore } from '@/stores/knowledge';
+import { useMediaStore } from '@/stores/media';
+import { useSkillsStore } from '@/stores/skills';
+import { useWorkspacesStore } from '@/stores/workspaces';
+import { useWorkstationStore } from '@/stores/workstation';
+import { cn } from '@/lib/utils';
 
 import { MessageItem } from './MessageItem';
+import { ToolApprovalCard } from './ToolApprovalCard';
 
 import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Spinner } from '@/components/ui/spinner';
 
 export function MessageList() {
+  const conversationId = useChatStore((s) => s.conversationId);
   const messages = useChatStore((s) => s.messages);
+  const activeSubagents = useChatStore((s) => s.activeSubagents);
   const isStreaming = useChatStore((s) => s.isStreaming);
   const error = useChatStore((s) => s.error);
+  const pendingApprovals = useApprovalsStore((s) => s.pending);
+
   const scrollRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const [showJump, setShowJump] = useState(false);
 
   useEffect(() => {
-    // 自动滚到底部
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages, isStreaming]);
+  }, [messages, isStreaming, pendingApprovals.length, activeSubagents.length]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -40,91 +62,310 @@ export function MessageList() {
     return () => el.removeEventListener('scroll', onScroll);
   }, []);
 
+  const isEmptyWelcomeOnly =
+    messages.length === 0 &&
+    activeSubagents.length === 0 &&
+    pendingApprovals.length === 0;
+
   return (
-    <div className="relative flex-1 overflow-hidden">
-      <ScrollArea className="h-full" ref={scrollRef}>
-        <div className="mx-auto w-full max-w-3xl pb-32">
+    <div className="@container relative min-h-0 min-w-0 flex-1 overflow-hidden bg-background">
+      <ScrollArea
+        className="chat-scroll-area h-full w-full [&_[data-radix-scroll-area-viewport]>div]:!block [&_[data-radix-scroll-area-viewport]>div]:!min-w-0 [&_[data-radix-scroll-area-viewport]>div]:!w-full"
+        ref={scrollRef}
+      >
+        <div
+          key={conversationId ?? 'empty'}
+          className={cn(
+            'claw-panel-enter mx-auto w-full min-w-0 max-w-3xl space-y-6 px-4 @[520px]:px-6',
+            isEmptyWelcomeOnly ? 'py-2 @[520px]:py-3' : 'py-5 pb-16 @[520px]:py-6 @[520px]:pb-20',
+          )}
+        >
           {messages.length === 0 ? (
             <EmptyState />
           ) : (
             messages.map((m) => <MessageItem key={m.id} message={m} />)
           )}
-          {isStreaming && messages[messages.length - 1]?.role === 'user' && (
-            <div className="flex items-center gap-2 px-6 py-2 text-sm text-muted-foreground">
-              <Spinner size="sm" />
-              模型正在思考…
-            </div>
+
+          {activeSubagents.length > 0 && (
+            <SubagentsBanner runs={activeSubagents} />
           )}
+
+          {pendingApprovals.map((req) => (
+            <ToolApprovalCard key={req.id} request={req} />
+          ))}
+
+          {isStreaming &&
+            pendingApprovals.length === 0 &&
+            messages[messages.length - 1]?.role === 'user' && (
+              <div className="claw-panel-enter flex items-center gap-2 py-2 text-sm text-muted-foreground">
+                <Spinner size="sm" />
+                模型正在思考…
+              </div>
+            )}
+
           {error && (
-            <div className="mx-6 my-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+            <div className="claw-panel-enter rounded-xl border border-destructive/40 bg-destructive/8 px-3.5 py-2.5 text-sm text-destructive">
               错误：{error}
             </div>
           )}
+
           <div ref={bottomRef} />
         </div>
       </ScrollArea>
 
       {showJump && (
-        <Button
-          variant="outline"
-          size="icon-sm"
-          className="absolute bottom-4 left-1/2 -translate-x-1/2 rounded-full shadow-md"
-          onClick={() =>
-            bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-          }
-        >
-          <ChevronDownIcon className="size-4" />
-        </Button>
+        <div className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2">
+          <Button
+            variant="outline"
+            size="icon-sm"
+            aria-label="滚动到底部"
+            className="claw-panel-enter claw-press pointer-events-auto rounded-full bg-background/95 shadow-md transition-all duration-180 ease-[cubic-bezier(0.16,1,0.3,1)] hover:-translate-y-0.5 hover:shadow-lg"
+            onClick={() =>
+              bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+            }
+          >
+            <ChevronDownIcon className="size-4" />
+          </Button>
+        </div>
       )}
     </div>
   );
 }
 
+function SubagentsBanner({ runs }: { runs: readonly ActiveSubagentRun[] }) {
+  return (
+    <div
+      data-testid="subagents-banner"
+      className="claw-panel-enter space-y-2 rounded-xl border border-primary/25 bg-primary/5 p-3 dark:bg-primary/10"
+    >
+      <div className="flex items-center gap-1.5 text-xs font-semibold text-accent-foreground">
+        <GitForkIcon className="size-3.5" />
+        <span>子代理并行协作</span>
+        <span className="tabular-nums ml-auto text-[11px] font-normal text-muted-foreground">
+          {runs.filter((r) => r.status === 'running').length} 运行中 / 共 {runs.length}
+        </span>
+      </div>
+      <div className="space-y-1.5">
+        {runs.map((run) => (
+          <div
+            key={run.toolUseId}
+            className="claw-panel-enter rounded-lg border bg-background/90 px-2.5 py-2 text-xs transition-colors duration-180"
+          >
+            <div className="flex items-center gap-2">
+              {run.status === 'running' ? (
+                <Spinner size="sm" className="size-3.5 shrink-0 text-primary" />
+              ) : run.status === 'done' ? (
+                <CheckCircle2Icon className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <XCircleIcon className="size-3.5 shrink-0 text-destructive" />
+              )}
+              <span className="font-medium text-foreground">
+                {run.role || 'Sub-Agent'}
+              </span>
+              <span className="truncate text-muted-foreground">{run.task}</span>
+              <span className="tabular-nums ml-auto shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                {run.model}
+                {run.turns !== undefined ? ` · ${run.turns} 轮` : ''}
+              </span>
+            </div>
+            {run.summary && (
+              <p className="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-muted-foreground">
+                {run.summary}
+              </p>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+interface WelcomeModeCard {
+  id: string;
+  icon: typeof FileCode2Icon;
+  title: string;
+  description: string;
+  tag: string;
+  onClick: () => void;
+}
+
 function EmptyState() {
   const { send, isStreaming } = useChat();
-  const suggestions = [
+  const workspaces = useWorkspacesStore((s) => s.workspaces);
+  const activeWorkspaceId = useWorkspacesStore((s) => s.activeWorkspaceId);
+  const activeContext = useWorkspacesStore((s) => s.activeContext);
+  const agents = useAgentsStore((s) => s.profiles);
+  const activeProfileId = useAgentsStore((s) => s.activeProfileId);
+  const selectedSkillNames = useSkillsStore((s) => s.selectedSkillNames);
+  const selectedKbIds = useKnowledgeStore((s) => s.selectedKbIds);
+  const setActiveNavView = useWorkstationStore((s) => s.setActiveNavView);
+
+  const activeWorkspace =
+    workspaces.find((w) => w.id === activeWorkspaceId) ?? null;
+  const activeProfile =
+    agents.find((a) => a.id === activeProfileId) ?? null;
+  const hasMatchingContext =
+    Boolean(activeWorkspace && activeContext) &&
+    activeContext?.workspace.id === activeWorkspace?.id;
+  const rulesFiles = hasMatchingContext ? (activeContext?.rulesFiles ?? []) : [];
+  const gitBranch =
+    hasMatchingContext && activeContext?.gitStatus.isRepo
+      ? activeContext.gitStatus.branch
+      : null;
+
+  const modeCards: readonly WelcomeModeCard[] = [
     {
-      icon: PenLineIcon,
-      text: '帮我写一篇产品介绍',
+      id: 'code-review',
+      icon: FileCode2Icon,
+      title: '代码与架构深度分析',
+      description: '梳理当前工作区模块边界、状态流与可维护性风险，输出可执行改进清单',
+      tag: '工程审查',
+      onClick: () => {
+        if (isStreaming) return;
+        void send({
+          text: '读取当前工作区目录结构，梳理核心模块边界与潜在架构风险，并给出可落地的改进建议。',
+        });
+      },
     },
     {
-      icon: SparklesIcon,
-      text: '分析这段代码',
+      id: 'image-studio',
+      icon: ImageIcon,
+      title: 'AI 图像创作工坊',
+      description: '文生图与图生图一站式创作，支持多模型切换、画幅预设与高清画廊管理',
+      tag: '文生图 · 图生图',
+      onClick: () => {
+        useMediaStore.getState().setActiveTab('image');
+        setActiveNavView('media');
+      },
     },
     {
-      icon: LanguagesIcon,
-      text: '帮我翻译这段文字',
+      id: 'video-studio',
+      icon: FilmIcon,
+      title: 'AI 视频导演台',
+      description: '文生视频与首尾帧图生视频，内置运镜指令胶囊与实时异步渲染队列',
+      tag: '文生视频 · 首尾帧 I2V',
+      onClick: () => {
+        useMediaStore.getState().setActiveTab('video');
+        setActiveNavView('media');
+      },
     },
     {
-      icon: CalendarDaysIcon,
-      text: '生成一份周报',
+      id: 'multi-arena',
+      icon: Columns3Icon,
+      title: '多模型 Arena 同屏对比',
+      description: '单次提问并排对比 2–4 个旗舰模型输出质量、推理耗时与预估成本',
+      tag: '2–4 模型并排',
+      onClick: () => {
+        setActiveNavView('arena');
+      },
     },
   ];
 
   return (
-    <div className="flex min-h-[420px] flex-col items-center justify-center px-6 pt-16 text-center">
-      <div className="mb-5 flex size-16 items-center justify-center rounded-2xl border border-border/80 bg-card shadow-xs">
+    <div className="flex min-h-0 flex-col items-center justify-center py-4 text-center sm:py-6">
+      {/* Claw Provider Triad Emblem */}
+      <div className="mb-3.5 flex size-12 items-center justify-center rounded-2xl border border-border bg-card shadow-xs dark:border-white/12 dark:bg-neutral-900">
         <img
           src="/brand/final/claw-ui-mark.svg"
           alt="Claw"
-          className="size-10"
+          className="size-7.5 select-none"
+          draggable={false}
         />
       </div>
-      <h2 className="text-2xl font-semibold">你好，我是 Claw</h2>
-      <p className="mt-2 max-w-md text-sm text-muted-foreground">
-        选择一个问题开始，或直接在下方输入你的内容。
+
+      <h2 className="text-xl font-semibold tracking-tight text-foreground sm:text-2xl">
+        今天想打造什么？
+      </h2>
+      <p className="mt-1.5 max-w-lg text-balance text-sm text-muted-foreground">
+        Claw Workstation · 多模型工程对话、可视化画布与 AI 视觉创作台
       </p>
-      <ul className="mt-6 grid w-full max-w-2xl grid-cols-1 gap-2 text-left sm:grid-cols-2">
-        {suggestions.map(({ icon: Icon, text }) => (
-          <li key={text}>
+
+      {/* 当前工作区与 Agent 静默胶囊 */}
+      <div
+        data-testid="empty-context-pills"
+        className="mt-3.5 flex flex-wrap items-center justify-center gap-2 text-xs"
+      >
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-subtle px-3 py-1 text-foreground/90">
+          <FolderGit2Icon className="size-3.5 shrink-0 text-primary" />
+          <span className="font-medium">
+            {activeWorkspace ? activeWorkspace.name : '未绑定工作区'}
+          </span>
+          {gitBranch && (
+            <span className="inline-flex items-center gap-0.5 text-muted-foreground">
+              <GitBranchIcon className="size-3 shrink-0" />
+              {gitBranch}
+            </span>
+          )}
+          {rulesFiles.length > 0 && (
+            <span className="inline-flex items-center gap-0.5 rounded-full bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+              <ShieldCheckIcon className="size-2.5 shrink-0" />
+              {rulesFiles[0]?.name}
+            </span>
+          )}
+        </span>
+
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-subtle px-3 py-1 text-foreground/90">
+          <BotIcon className="size-3.5 shrink-0 text-primary" />
+          <span>{activeProfile ? activeProfile.name : '默认助手'}</span>
+        </span>
+
+        {selectedSkillNames.length > 0 && (
+          <span className="tabular-nums inline-flex items-center gap-1 rounded-full border border-border bg-surface-subtle px-2.5 py-1 text-muted-foreground">
+            <WrenchIcon className="size-3 shrink-0 text-primary" />
+            {selectedSkillNames.length} Skills
+          </span>
+        )}
+
+        {selectedKbIds.length > 0 && (
+          <span className="tabular-nums inline-flex items-center gap-1 rounded-full border border-border bg-surface-subtle px-2.5 py-1 text-muted-foreground">
+            <BookOpenIcon className="size-3 shrink-0 text-primary" />
+            {selectedKbIds.length} 知识库
+          </span>
+        )}
+      </div>
+
+      {/* 2×2 核心工作模式卡片 */}
+      <ul
+        data-testid="welcome-mode-cards"
+        className="mt-5 grid w-full max-w-2xl grid-cols-1 gap-2.5 text-left @[400px]:grid-cols-2"
+      >
+        {modeCards.map(({ id, icon: Icon, title, description, tag, onClick }, idx) => (
+          <li
+            key={id}
+            className="claw-panel-enter min-w-0"
+            style={{
+              animationDelay: `${idx * 40}ms`,
+              animationFillMode: 'both',
+            }}
+          >
             <button
               type="button"
-              disabled={isStreaming}
-              className="flex h-12 w-full items-center gap-3 rounded-md border bg-card px-3 text-left text-sm text-card-foreground shadow-xs transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-60"
-              onClick={() => void send({ text })}
+              data-testid={`welcome-card-${id}`}
+              disabled={id === 'code-review' && isStreaming}
+              onClick={onClick}
+              className={cn(
+                'claw-press group flex h-full w-full min-w-0 flex-col justify-between gap-2.5 rounded-2xl border border-border bg-card p-3.5 text-left shadow-2xs transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]',
+                'hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-sm disabled:cursor-not-allowed disabled:opacity-60',
+              )}
             >
-              <Icon className="size-4 text-primary" />
-              <span className="truncate">{text}</span>
+              <div className="flex items-start justify-between gap-2">
+                <span className="flex size-8.5 shrink-0 items-center justify-center rounded-xl border border-border bg-surface-subtle text-primary transition-colors group-hover:border-primary/30 group-hover:bg-primary/10">
+                  <Icon className="size-4" strokeWidth={1.9} />
+                </span>
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-surface-subtle px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-foreground/80 transition-colors group-hover:border-primary/25 group-hover:bg-primary/12 group-hover:text-accent-foreground dark:group-hover:bg-primary/18 dark:group-hover:text-accent-foreground">
+                  {tag}
+                  <ArrowUpRightIcon className="size-3 shrink-0 opacity-60 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:opacity-100" />
+                </span>
+              </div>
+
+              <div className="min-w-0">
+                <div className="truncate text-sm font-semibold tracking-tight text-card-foreground">
+                  {title}
+                </div>
+                <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+                  {description}
+                </p>
+              </div>
             </button>
           </li>
         ))}

@@ -109,6 +109,8 @@ export interface ModelInfo {
   family: string;
   /** 是否支持扩展 thinking / reasoning 块 */
   supportsThinking: boolean;
+  /** 是否支持图像多模态输入 */
+  supportsVision?: boolean;
   /** 上下文窗口大小 (tokens),用于 UI 限流 */
   maxContextTokens?: number;
   /** 聊天标签,UI 显示 */
@@ -116,32 +118,32 @@ export interface ModelInfo {
 }
 
 const ANTHROPIC_MODELS: ModelInfo[] = [
-  { id: 'claude-opus-4-8', provider: 'anthropic', label: 'Claude Opus 4.8', family: 'opus', supportsThinking: true, maxContextTokens: 200_000, groupLabel: 'Anthropic' },
-  { id: 'claude-sonnet-4-6', provider: 'anthropic', label: 'Claude Sonnet 4.6', family: 'sonnet', supportsThinking: true, maxContextTokens: 200_000, groupLabel: 'Anthropic' },
-  { id: 'claude-haiku-4-5-20251001', provider: 'anthropic', label: 'Claude Haiku 4.5', family: 'haiku', supportsThinking: false, maxContextTokens: 200_000, groupLabel: 'Anthropic' },
+  { id: 'claude-opus-4-8', provider: 'anthropic', label: 'Claude Opus 4.8', family: 'opus', supportsThinking: true, supportsVision: true, maxContextTokens: 200_000, groupLabel: 'Anthropic' },
+  { id: 'claude-sonnet-4-6', provider: 'anthropic', label: 'Claude Sonnet 4.6', family: 'sonnet', supportsThinking: true, supportsVision: true, maxContextTokens: 200_000, groupLabel: 'Anthropic' },
+  { id: 'claude-haiku-4-5-20251001', provider: 'anthropic', label: 'Claude Haiku 4.5', family: 'haiku', supportsThinking: false, supportsVision: true, maxContextTokens: 200_000, groupLabel: 'Anthropic' },
 ];
 
 const DEEPSEEK_MODELS: ModelInfo[] = [
-  { id: 'deepseek-chat', provider: 'deepseek', label: 'DeepSeek-V3 Chat', family: 'v3', supportsThinking: false, maxContextTokens: 64_000, groupLabel: 'DeepSeek' },
-  { id: 'deepseek-reasoner', provider: 'deepseek', label: 'DeepSeek-R1 Reasoner', family: 'r1', supportsThinking: true, maxContextTokens: 64_000, groupLabel: 'DeepSeek' },
+  { id: 'deepseek-chat', provider: 'deepseek', label: 'DeepSeek-V3 Chat', family: 'v3', supportsThinking: false, supportsVision: false, maxContextTokens: 64_000, groupLabel: 'DeepSeek' },
+  { id: 'deepseek-reasoner', provider: 'deepseek', label: 'DeepSeek-R1 Reasoner', family: 'r1', supportsThinking: true, supportsVision: false, maxContextTokens: 64_000, groupLabel: 'DeepSeek' },
 ];
 
 const OPENAI_MODELS: ModelInfo[] = [
-  { id: 'gpt-5', provider: 'openai', label: 'GPT-5', family: 'gpt-5', supportsThinking: true, maxContextTokens: 400_000, groupLabel: 'OpenAI' },
-  { id: 'gpt-5-mini', provider: 'openai', label: 'GPT-5 mini', family: 'gpt-5', supportsThinking: true, maxContextTokens: 400_000, groupLabel: 'OpenAI' },
-  { id: 'gpt-4o', provider: 'openai', label: 'GPT-4o', family: 'gpt-4o', supportsThinking: false, maxContextTokens: 128_000, groupLabel: 'OpenAI' },
-  { id: 'gpt-4o-mini', provider: 'openai', label: 'GPT-4o mini', family: 'gpt-4o', supportsThinking: false, maxContextTokens: 128_000, groupLabel: 'OpenAI' },
+  { id: 'gpt-5', provider: 'openai', label: 'GPT-5', family: 'gpt-5', supportsThinking: true, supportsVision: true, maxContextTokens: 400_000, groupLabel: 'OpenAI' },
+  { id: 'gpt-5-mini', provider: 'openai', label: 'GPT-5 mini', family: 'gpt-5', supportsThinking: true, supportsVision: true, maxContextTokens: 400_000, groupLabel: 'OpenAI' },
+  { id: 'gpt-4o', provider: 'openai', label: 'GPT-4o', family: 'gpt-4o', supportsThinking: false, supportsVision: true, maxContextTokens: 128_000, groupLabel: 'OpenAI' },
+  { id: 'gpt-4o-mini', provider: 'openai', label: 'GPT-4o mini', family: 'gpt-4o', supportsThinking: false, supportsVision: true, maxContextTokens: 128_000, groupLabel: 'OpenAI' },
 ];
 
 const MINIMAXI_MODELS: ModelInfo[] = [
-  { id: 'MiniMax-M2.7', provider: 'minimaxi', label: 'MiniMax M2.7', family: 'm2', supportsThinking: true, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
-  { id: 'MiniMax-M2.7-highspeed', provider: 'minimaxi', label: 'MiniMax M2.7 Highspeed', family: 'm2', supportsThinking: true, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
-  { id: 'MiniMax-M3', provider: 'minimaxi', label: 'MiniMax M3', family: 'm3', supportsThinking: true, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
-  { id: 'MiniMax-M2.5', provider: 'minimaxi', label: 'MiniMax M2.5', family: 'm2', supportsThinking: false, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
-  { id: 'MiniMax-M2.5-highspeed', provider: 'minimaxi', label: 'MiniMax M2.5 Highspeed', family: 'm2', supportsThinking: false, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
-  { id: 'MiniMax-M2.1', provider: 'minimaxi', label: 'MiniMax M2.1', family: 'm2', supportsThinking: false, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
-  { id: 'MiniMax-M2.1-highspeed', provider: 'minimaxi', label: 'MiniMax M2.1 Highspeed', family: 'm2', supportsThinking: false, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
-  { id: 'MiniMax-M2', provider: 'minimaxi', label: 'MiniMax M2', family: 'm2', supportsThinking: false, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
+  { id: 'MiniMax-M2.7', provider: 'minimaxi', label: 'MiniMax M2.7', family: 'm2', supportsThinking: true, supportsVision: true, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
+  { id: 'MiniMax-M2.7-highspeed', provider: 'minimaxi', label: 'MiniMax M2.7 Highspeed', family: 'm2', supportsThinking: true, supportsVision: true, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
+  { id: 'MiniMax-M3', provider: 'minimaxi', label: 'MiniMax M3', family: 'm3', supportsThinking: true, supportsVision: true, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
+  { id: 'MiniMax-M2.5', provider: 'minimaxi', label: 'MiniMax M2.5', family: 'm2', supportsThinking: false, supportsVision: false, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
+  { id: 'MiniMax-M2.5-highspeed', provider: 'minimaxi', label: 'MiniMax M2.5 Highspeed', family: 'm2', supportsThinking: false, supportsVision: false, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
+  { id: 'MiniMax-M2.1', provider: 'minimaxi', label: 'MiniMax M2.1', family: 'm2', supportsThinking: false, supportsVision: false, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
+  { id: 'MiniMax-M2.1-highspeed', provider: 'minimaxi', label: 'MiniMax M2.1 Highspeed', family: 'm2', supportsThinking: false, supportsVision: false, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
+  { id: 'MiniMax-M2', provider: 'minimaxi', label: 'MiniMax M2', family: 'm2', supportsThinking: false, supportsVision: false, maxContextTokens: 128_000, groupLabel: 'MiniMax' },
 ];
 
 export const ALL_MODELS: readonly ModelInfo[] = [

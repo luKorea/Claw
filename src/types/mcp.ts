@@ -1,4 +1,4 @@
-export type McpTransport = 'local-command';
+export type McpTransport = 'local-command' | 'streamable-http' | 'sse';
 
 export type McpStatusPhase = 'not_tested' | 'ready' | 'failed';
 
@@ -39,6 +39,9 @@ export interface McpServer {
   args: string[];
   workingDirectory?: string;
   envKeys: string[];
+  url?: string;
+  headerKeys?: string[];
+  timeoutSecs?: number;
   enabled: boolean;
   status: McpServerStatus;
   tools: McpTool[];
@@ -53,6 +56,9 @@ export interface McpServerInput {
   args: string[];
   workingDirectory?: string;
   env: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  timeoutSecs?: number;
   enabled: boolean;
 }
 
@@ -78,3 +84,11 @@ export interface McpToolCallResult {
     | 'timeout';
   summary?: string;
 }
+
+export type {
+  McpCatalogEntry,
+  McpPrompt,
+  McpPromptArgument,
+  McpResource,
+  McpResourceContent,
+} from '@/types/workstation';

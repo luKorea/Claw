@@ -1,33 +1,40 @@
 /**
- * Chat engine (v1.3 重构)
+ * Chat engine (Claw 2.0 Agent Runtime)
  *
- * 把 useChat 的多轮 tool_use 状态机从 hook 抽到 lib,语义层独立。
- * 暴露 `runChatTurn(ctx)` 作为 AsyncGenerator,消费方只关心 event 流。
+ * 把多轮 tool_use 状态机、工具审批门禁与子代理分派独立到纯引擎层。
+ * 暴露 `runChatTurn(ctx)` 作为 AsyncGenerator，消费方只关心事件流。
  *
- * 设计动机:
- * - useChat 之前 280 行,业务逻辑(请求拼装、tool 执行、消息合并)全在 hook 里,
- *   单元测试只能"用 renderHook mock 整个 SDK",覆盖不到核心循环。
- * - 抽成纯函数 generator 后,可以用一个 mock adapter 直接断言多轮 event 序列。
- * - 历史消息通过 ctx.history() 函数注入,绕开 React 闭包陷阱:
- *   round ≥ 2 时,即使外部 store 状态已变更,引擎也能拿到最新 messages。
- *
- * 调用方契约:
- * - 引擎**只 yield 事件**,不写 store。所有 store 副作用(append / update / persist)
- *   由 useChat 订阅 event 流并分发。
- * - engine 内部不抛非流式错误(除了 AbortError 透传),所有错误都走 event 流
- *   { type: 'error', message, recoverable }。
+ * 核心能力：
+ * - 默认最多 25 轮自主工具循环（可通过 `maxRounds` 调整，硬上限 50）
+ * - 工具审批门禁（`read-only` / `ask` / `workspace-auto` / `full-auto` + 会话级授权）
+ * - 原生 `spawn_subagent` 嵌套子代理调度（限制最大递归深度 2，避免无限递归）
+ * - 浏览器预览降级流式仿真（仅在非 Tauri 且非 Vitest 的演示模式下触发）
  */
 
 import type { ChatMessage, ContentBlock, Usage } from '@/types/claude';
 import type { ProviderId } from '@/types/providers';
 import type { ToolDefinition } from '@/types/tool';
+import type {
+  ApprovalDecision,
+  ApprovalMode,
+  ArtifactItem,
+  MemoryEntry,
+  ShellExecResult,
+  ToolApprovalRequest,
+  ToolApprovalRisk,
+} from '@/types/workstation';
 import {
   buildAdapterMessages,
   resolveAnthropicMaxTokens,
   selectAdapter,
+  type AdapterEvent,
   type AdapterRequest,
 } from '@/lib/providers';
-import { executeTool } from '@/lib/tools/executor';
+import { BROWSER_DEMO_API_KEY } from '@/lib/browser-fallback';
+import { shouldUseBrowserFallback } from '@/lib/tauri-bridge';
+import { getToolRisk, isReadOnlyTool } from '@/lib/tools/builtin';
+import { executeTool, type ToolExecOptions } from '@/lib/tools/executor';
+import { now, uuid } from '@/lib/utils';
 
 /** 引擎对外的事件流。一个 turn 可能 yield 几十个 delta 事件,直到 final_done。 */
 export type EngineEvent =
@@ -37,6 +44,31 @@ export type EngineEvent =
   | { type: 'tool_use_start'; messageId: string; id: string; name: string }
   | { type: 'tool_use_delta'; messageId: string; id: string; inputDelta: string }
   | { type: 'tool_use_end'; messageId: string; id: string; input: unknown }
+  | { type: 'tool_approval_required'; request: ToolApprovalRequest }
+  | {
+      type: 'tool_approval_resolved';
+      requestId: string;
+      toolUseId: string;
+      toolName: string;
+      decision: ApprovalDecision;
+    }
+  | {
+      type: 'subagent_start';
+      toolUseId: string;
+      subagentId: string;
+      task: string;
+      role?: string;
+      model: string;
+    }
+  | {
+      type: 'subagent_done';
+      toolUseId: string;
+      subagentId: string;
+      ok: boolean;
+      summary: string;
+      turns: number;
+      usage: Usage | null;
+    }
   | { type: 'tool_executing'; toolUseId: string; name: string }
   | { type: 'tool_result'; toolUseId: string; content: string; isError: boolean }
   | { type: 'turn_done'; turn: number; messageId: string; usage: Usage | null }
@@ -54,37 +86,275 @@ export interface ChatTurnContext {
   tools: ToolDefinition[];
   /** 拉取最新历史消息的闭包。引擎每轮都会调,绕闭包陷阱。 */
   history: () => ChatMessage[];
-  /** 注入 tool_result 时使用的临时 assistant 消息 id 工厂 */
+  /** 注入 assistant 消息 id 工厂 */
   nextAssistantId: () => string;
   signal: AbortSignal;
+  /** 单 turn 最大工具循环轮数（默认 25，上限 50） */
+  maxRounds?: number;
+  /** 审批策略模式（未传入且无 requestApproval 时保留旧行为） */
+  approvalMode?: ApprovalMode;
+  /** 当前会话已被用户授权免审的工具名集合 */
+  sessionAllowedTools?: ReadonlySet<string>;
+  /** 当用户选择 allow-session 时通知外部同步保存 */
+  onSessionAllowTool?: (toolName: string) => void;
+  /** 挂起等待用户审批决策的回调 */
+  requestApproval?: (req: ToolApprovalRequest) => Promise<ApprovalDecision>;
+  /** 透传给本地工具的工作区上下文 */
+  workspaceRoot?: string;
+  workspaceId?: string;
+  conversationId?: string;
+  kbIds?: string[];
+  existingArtifacts?: () => readonly ArtifactItem[];
+  onArtifactCreated?: (artifact: ArtifactItem) => void;
+  onCheckpointCreated?: (checkpointId: string, filePath: string, diff: string) => void;
+  onMemorySaved?: (entry: MemoryEntry) => void;
+  onShellStarted?: (runId: string, command: string, cwd?: string) => void;
+  onShellFinished?: (result: ShellExecResult) => void;
+  /** 子代理递归深度（内部使用，上限 2） */
+  subagentDepth?: number;
 }
 
-/** 单 turn 内最多允许的 tool_use 循环轮数(防失控)。 */
-export const MAX_TOOL_ROUNDS = 5;
+/** 单 turn 默认最多允许的 tool_use 循环轮数 */
+export const MAX_TOOL_ROUNDS = 25;
+
+/** 引擎允许配置的绝对循环上限 */
+export const HARD_MAX_TOOL_ROUNDS = 50;
+
+/** 子代理最大允许嵌套深度 */
+export const MAX_SUBAGENT_DEPTH = 2;
+
+export interface ToolApprovalEvaluation {
+  action: 'allow' | 'deny' | 'ask';
+  risk: ToolApprovalRisk;
+  reason: string;
+}
+
+function normalizePathForCheck(p: string): string {
+  return p.replace(/\\/g, '/').replace(/\/+$/, '');
+}
+
+function isPathInsideWorkspace(targetPath: string, workspaceRoot?: string): boolean {
+  if (!workspaceRoot || !targetPath) return false;
+  const normRoot = normalizePathForCheck(workspaceRoot);
+  const normTarget = normalizePathForCheck(targetPath);
+  if (!normRoot || normTarget.includes('..')) return false;
+  return normTarget === normRoot || normTarget.startsWith(`${normRoot}/`);
+}
+
+function extractTargetPath(input: unknown): string | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
+  const record = input as Record<string, unknown>;
+  if (typeof record.path === 'string' && record.path.trim()) return record.path.trim();
+  return undefined;
+}
+
+function buildApprovalPreview(toolName: string, input: unknown): string {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return `${toolName}()`;
+  }
+  const record = input as Record<string, unknown>;
+  if (toolName === 'run_shell' && typeof record.command === 'string') {
+    return `$ ${record.command}`;
+  }
+  if ((toolName === 'write_file' || toolName === 'edit_file') && typeof record.path === 'string') {
+    return `${toolName} -> ${record.path}`;
+  }
+  const serialized = JSON.stringify(input);
+  return serialized.length > 200 ? `${serialized.slice(0, 200)}…` : serialized;
+}
 
 /**
- * 跑一个 user turn(可能多轮 tool_use)。
- *
- * - `turn_start` 携带本轮新 assistant 的 messageId(消费方在 store 里建占位)
- * - `text_delta` / `thinking_delta` 边收边 yield
- * - `tool_use_*` 三段式事件
- * - `tool_executing` / `tool_result` 表达"工具执行阶段"
- * - `turn_done` 表达"本轮 assistant 完成(可落库)"
- * - `final_done` 表达"整个 turn 结束"
- *
- * 错误处理:
- * - 同步抛错(参数缺失等)→ throw(调用方必须 try)
- * - 流式错误 → yield { type: 'error', ... }
- * - AbortSignal 触发 → yield { type: 'aborted' } 后 return
+ * 评估一次工具调用在给定审批模式下应自动放行、直接拒绝还是请求用户审批。
+ */
+export function needsToolApproval(
+  toolName: string,
+  input: unknown,
+  mode: ApprovalMode,
+  sessionAllowed?: ReadonlySet<string>,
+  workspaceRoot?: string,
+): ToolApprovalEvaluation {
+  const risk = getToolRisk(toolName);
+
+  if (isReadOnlyTool(toolName)) {
+    return { action: 'allow', risk: 'low', reason: '只读或展示类工具自动放行' };
+  }
+
+  if (mode === 'read-only') {
+    return {
+      action: 'deny',
+      risk,
+      reason: `当前会话处于只读模式（read-only），禁止执行工具 ${toolName}`,
+    };
+  }
+
+  if (mode === 'full-auto') {
+    return { action: 'allow', risk, reason: '全自动模式（full-auto）自动放行' };
+  }
+
+  if (sessionAllowed?.has(toolName)) {
+    return { action: 'allow', risk, reason: `本会话已授权工具 ${toolName}` };
+  }
+
+  if (mode === 'workspace-auto') {
+    if (toolName === 'memory_save') {
+      return { action: 'allow', risk: 'low', reason: '工作区自动模式放行长期记忆写入' };
+    }
+    if (toolName === 'write_file' || toolName === 'edit_file') {
+      const targetPath = extractTargetPath(input);
+      if (targetPath && isPathInsideWorkspace(targetPath, workspaceRoot)) {
+        return {
+          action: 'allow',
+          risk,
+          reason: '目标文件位于当前工作区内（workspace-auto）自动放行',
+        };
+      }
+      return {
+        action: 'ask',
+        risk: 'high',
+        reason: `写入目标位于当前工作区外，需要人工确认（${toolName}）`,
+      };
+    }
+    return {
+      action: 'ask',
+      risk,
+      reason: `工具 ${toolName} 涉及命令或外部副作用，需要确认`,
+    };
+  }
+
+  // ask 模式
+  return {
+    action: 'ask',
+    risk,
+    reason: `工具 ${toolName} 会修改本机状态或执行外部动作，等待人工审批`,
+  };
+}
+
+function buildExecOptions(
+  ctx: ChatTurnContext,
+  toolUseId: string,
+  messageId: string,
+): ToolExecOptions {
+  const opts: ToolExecOptions = { toolUseId };
+  const hasExtended =
+    ctx.workspaceRoot !== undefined ||
+    ctx.workspaceId !== undefined ||
+    ctx.conversationId !== undefined ||
+    ctx.kbIds !== undefined ||
+    ctx.existingArtifacts !== undefined ||
+    ctx.onArtifactCreated !== undefined ||
+    ctx.onCheckpointCreated !== undefined ||
+    ctx.onMemorySaved !== undefined ||
+    ctx.onShellStarted !== undefined ||
+    ctx.onShellFinished !== undefined;
+
+  if (!hasExtended) {
+    return opts;
+  }
+
+  if (ctx.workspaceRoot !== undefined) opts.workspaceRoot = ctx.workspaceRoot;
+  if (ctx.workspaceId !== undefined) opts.workspaceId = ctx.workspaceId;
+  if (ctx.conversationId !== undefined) opts.conversationId = ctx.conversationId;
+  opts.messageId = messageId;
+  if (ctx.kbIds !== undefined) opts.kbIds = ctx.kbIds;
+  if (ctx.existingArtifacts !== undefined) opts.existingArtifacts = ctx.existingArtifacts();
+  if (ctx.onArtifactCreated !== undefined) opts.onArtifactCreated = ctx.onArtifactCreated;
+  if (ctx.onCheckpointCreated !== undefined) opts.onCheckpointCreated = ctx.onCheckpointCreated;
+  if (ctx.onMemorySaved !== undefined) opts.onMemorySaved = ctx.onMemorySaved;
+  if (ctx.onShellStarted !== undefined) opts.onShellStarted = ctx.onShellStarted;
+  if (ctx.onShellFinished !== undefined) opts.onShellFinished = ctx.onShellFinished;
+  return opts;
+}
+
+/** 浏览器演示模式流式仿真器（仅当使用内置 demo key 且运行在非 Tauri 浏览器中时触发） */
+async function* streamBrowserDemoResponse(
+  req: AdapterRequest,
+  signal: AbortSignal,
+): AsyncIterable<AdapterEvent> {
+  const lastUser = [...req.messages].reverse().find((m) => m.role === 'user');
+  const promptText =
+    typeof lastUser?.content === 'string'
+      ? lastUser.content
+      : Array.isArray(lastUser?.content)
+        ? lastUser.content
+            .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+            .map((b) => b.text)
+            .join(' ')
+        : '';
+
+  const thinkingText = `正在浏览器演示模式下分析请求（模型：${req.model}）并整理结构化响应。`;
+  const replyText = [
+    `**[${req.model} · Browser Demo Preview]**`,
+    '',
+    `已收到你的指令：\`${promptText.slice(0, 120) || '（空消息）'}\``,
+    '',
+    '- 当前运行于纯浏览器预览降级模式，已自动加载工作区规则、知识库与长期记忆上下文。',
+    '- 配置真实 Provider API Key 或在 Tauri 桌面端启动后，将直连对应模型与本地工具链。',
+  ].join('\n');
+
+  if (req.thinking) {
+    yield { type: 'thinking_delta', thinking: thinkingText };
+  }
+
+  const chunkSize = 24;
+  for (let i = 0; i < replyText.length; i += chunkSize) {
+    if (signal.aborted) return;
+    yield { type: 'text_delta', text: replyText.slice(i, i + chunkSize) };
+    await new Promise((resolve) => setTimeout(resolve, 12));
+  }
+
+  yield {
+    type: 'usage',
+    usage: {
+      input_tokens: Math.max(120, Math.ceil(promptText.length / 2)),
+      output_tokens: Math.max(80, Math.ceil(replyText.length / 2)),
+    },
+  };
+  yield { type: 'done', stopReason: 'end_turn' };
+}
+
+function mergeUsage(acc: Usage | null, next: Usage | null): Usage | null {
+  if (!next) return acc;
+  if (!acc) return { ...next };
+  return {
+    input_tokens: acc.input_tokens + next.input_tokens,
+    output_tokens: acc.output_tokens + next.output_tokens,
+    reasoning_tokens:
+      acc.reasoning_tokens !== undefined || next.reasoning_tokens !== undefined
+        ? (acc.reasoning_tokens ?? 0) + (next.reasoning_tokens ?? 0)
+        : undefined,
+    cache_read_input_tokens:
+      acc.cache_read_input_tokens !== undefined || next.cache_read_input_tokens !== undefined
+        ? (acc.cache_read_input_tokens ?? 0) + (next.cache_read_input_tokens ?? 0)
+        : undefined,
+    cache_creation_input_tokens:
+      acc.cache_creation_input_tokens !== undefined || next.cache_creation_input_tokens !== undefined
+        ? (acc.cache_creation_input_tokens ?? 0) + (next.cache_creation_input_tokens ?? 0)
+        : undefined,
+  };
+}
+
+/**
+ * 跑一个 user turn(可能多轮 tool_use、工具审批与子代理调度)。
  */
 export async function* runChatTurn(
   ctx: ChatTurnContext,
 ): AsyncGenerator<EngineEvent, void, void> {
-  const adapter = selectAdapter(ctx.provider);
+  const useDemoStream =
+    shouldUseBrowserFallback() && ctx.apiKey === BROWSER_DEMO_API_KEY;
+  const adapter = useDemoStream ? null : selectAdapter(ctx.provider);
+  const maxRounds = Math.min(
+    Math.max(1, ctx.maxRounds ?? MAX_TOOL_ROUNDS),
+    HARD_MAX_TOOL_ROUNDS,
+  );
+  const localSessionAllowed = new Set<string>(ctx.sessionAllowedTools ?? []);
+  const approvalGateEnabled =
+    ctx.approvalMode !== undefined || ctx.requestApproval !== undefined;
+  const effectiveApprovalMode: ApprovalMode = ctx.approvalMode ?? 'ask';
+
   let round = 0;
   let lastUsage: Usage | null = null;
 
-  while (round < MAX_TOOL_ROUNDS) {
+  while (round < maxRounds) {
     round += 1;
 
     if (ctx.signal.aborted) {
@@ -126,13 +396,10 @@ export async function* runChatTurn(
     let usage: Usage | null = null;
     let streamDone = false;
 
-    /**
-     * 直接遍历 adapter stream,绕过 consumeStream 的合并:
-     * 每个 delta 立刻 yield,保持 streaming 语义。
-     * 用闭包变量收集"完整 blocks"用于 turn_done 时的落库。
-     */
     try {
-      const sdkStream = adapter.stream(req, ctx.apiKey, ctx.signal);
+      const sdkStream = useDemoStream
+        ? streamBrowserDemoResponse(req, ctx.signal)
+        : adapter!.stream(req, ctx.apiKey, ctx.signal);
       for await (const ev of sdkStream) {
         switch (ev.type) {
           case 'text_delta': {
@@ -161,7 +428,6 @@ export async function* runChatTurn(
             break;
           }
           case 'tool_use_delta': {
-            // 累积到 tool_use.input.__raw,跟 consumeStream 行为一致
             const tu = collected.find(
               (b): b is Extract<ContentBlock, { type: 'tool_use' }> =>
                 b.type === 'tool_use' && b.id === ev.id,
@@ -229,11 +495,284 @@ export async function* runChatTurn(
       break;
     }
 
-    // 执行工具(本函数不负责更新 toolResultsBuffer,只 yield 事件)
     for (const tu of toolUses) {
+      if (ctx.signal.aborted) {
+        yield { type: 'aborted' };
+        return;
+      }
+
+      // 1. 原生子代理分派 (`spawn_subagent`)
+      if (tu.name === 'spawn_subagent') {
+        const depth = ctx.subagentDepth ?? 0;
+        if (depth >= MAX_SUBAGENT_DEPTH) {
+          yield {
+            type: 'tool_result',
+            toolUseId: tu.id,
+            content: `子代理递归深度已达上限 (${MAX_SUBAGENT_DEPTH})，请在当前上下文直接完成任务。`,
+            isError: true,
+          };
+          continue;
+        }
+
+        const raw =
+          tu.input && typeof tu.input === 'object' && !Array.isArray(tu.input)
+            ? (tu.input as Record<string, unknown>)
+            : {};
+        const task = typeof raw.task === 'string' ? raw.task.trim() : '';
+        const role = typeof raw.role === 'string' ? raw.role.trim() : undefined;
+        const subModel =
+          typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : ctx.model;
+        const subMaxRounds =
+          typeof raw.max_rounds === 'number' && Number.isFinite(raw.max_rounds)
+            ? Math.min(Math.max(1, Math.floor(raw.max_rounds)), 12)
+            : 8;
+
+        if (!task) {
+          yield {
+            type: 'tool_result',
+            toolUseId: tu.id,
+            content: 'spawn_subagent 缺少有效的 task 描述',
+            isError: true,
+          };
+          continue;
+        }
+
+        const subagentId = `sub_${uuid().slice(0, 8)}`;
+        yield {
+          type: 'subagent_start',
+          toolUseId: tu.id,
+          subagentId,
+          task,
+          role,
+          model: subModel,
+        };
+        yield { type: 'tool_executing', toolUseId: tu.id, name: tu.name };
+
+        const subHistory: ChatMessage[] = [
+          {
+            id: `${subagentId}_u1`,
+            role: 'user',
+            content: [{ type: 'text', text: task }],
+            createdAt: now(),
+          },
+        ];
+        const subTools =
+          depth + 1 >= MAX_SUBAGENT_DEPTH
+            ? ctx.tools.filter((t) => t.name !== 'spawn_subagent')
+            : ctx.tools;
+        const subSystem = [
+          ctx.system,
+          role ? `你当前以子代理角色执行任务：${role}` : '你是一个专注执行子任务的自主子代理。',
+          '请直接给出结构化结论、发现的关键事实与可执行建议。',
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+
+        let subCounter = 0;
+        let activeSubAssistant: ChatMessage | null = null;
+        let subTurns = 0;
+        let subUsage: Usage | null = null;
+        let subError: string | null = null;
+
+        const subGen = runChatTurn({
+          ...ctx,
+          model: subModel,
+          system: subSystem,
+          tools: subTools,
+          maxRounds: subMaxRounds,
+          subagentDepth: depth + 1,
+          sessionAllowedTools: localSessionAllowed,
+          history: () => subHistory,
+          nextAssistantId: () => `${subagentId}_a_${++subCounter}`,
+        });
+
+        for await (const subEv of subGen) {
+          switch (subEv.type) {
+            case 'turn_start': {
+              activeSubAssistant = {
+                id: subEv.messageId,
+                role: 'assistant',
+                content: [],
+                createdAt: now(),
+              };
+              subHistory.push(activeSubAssistant);
+              break;
+            }
+            case 'text_delta': {
+              if (!activeSubAssistant) break;
+              const last = activeSubAssistant.content[activeSubAssistant.content.length - 1];
+              if (last && last.type === 'text') {
+                last.text += subEv.text;
+              } else {
+                activeSubAssistant.content.push({ type: 'text', text: subEv.text });
+              }
+              break;
+            }
+            case 'tool_use_start': {
+              activeSubAssistant?.content.push({
+                type: 'tool_use',
+                id: subEv.id,
+                name: subEv.name,
+                input: {},
+              });
+              break;
+            }
+            case 'tool_use_end': {
+              if (!activeSubAssistant) break;
+              const target = activeSubAssistant.content.find(
+                (b): b is Extract<ContentBlock, { type: 'tool_use' }> =>
+                  b.type === 'tool_use' && b.id === subEv.id,
+              );
+              if (target) target.input = subEv.input;
+              break;
+            }
+            case 'tool_result': {
+              activeSubAssistant?.content.push({
+                type: 'tool_result',
+                tool_use_id: subEv.toolUseId,
+                content: subEv.content,
+                is_error: subEv.isError,
+              });
+              break;
+            }
+            case 'turn_done': {
+              subTurns = subEv.turn;
+              subUsage = mergeUsage(subUsage, subEv.usage);
+              break;
+            }
+            case 'tool_approval_required':
+            case 'tool_approval_resolved': {
+              // 透传子代理触发的审批事件给主 UI
+              yield subEv;
+              break;
+            }
+            case 'error': {
+              subError = subEv.message;
+              break;
+            }
+            case 'aborted': {
+              subError = '子代理任务已中止';
+              break;
+            }
+          }
+        }
+
+        const summary = subError
+          ? `子代理执行失败: ${subError}`
+          : subHistory
+              .filter((m) => m.role === 'assistant')
+              .map((m) =>
+                m.content
+                  .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+                  .map((b) => b.text)
+                  .join(''),
+              )
+              .filter((t) => t.trim().length > 0)
+              .join('\n\n') || '(子代理未输出文本摘要)';
+
+        const ok = !subError;
+        yield {
+          type: 'subagent_done',
+          toolUseId: tu.id,
+          subagentId,
+          ok,
+          summary,
+          turns: subTurns,
+          usage: subUsage,
+        };
+        yield {
+          type: 'tool_result',
+          toolUseId: tu.id,
+          content: JSON.stringify(
+            { subagentId, role: role ?? 'subagent', model: subModel, turns: subTurns, summary },
+            null,
+            2,
+          ),
+          isError: !ok,
+        };
+        continue;
+      }
+
+      // 2. 工具审批门禁
+      if (approvalGateEnabled) {
+        const evalResult = needsToolApproval(
+          tu.name,
+          tu.input,
+          effectiveApprovalMode,
+          localSessionAllowed,
+          ctx.workspaceRoot,
+        );
+
+        if (evalResult.action === 'deny') {
+          const reqId = `apr_${uuid().slice(0, 8)}`;
+          yield {
+            type: 'tool_approval_resolved',
+            requestId: reqId,
+            toolUseId: tu.id,
+            toolName: tu.name,
+            decision: 'deny',
+          };
+          yield {
+            type: 'tool_result',
+            toolUseId: tu.id,
+            content: evalResult.reason,
+            isError: true,
+          };
+          continue;
+        }
+
+        if (evalResult.action === 'ask') {
+          const approvalRequest: ToolApprovalRequest = {
+            id: `apr_${uuid().slice(0, 8)}`,
+            toolUseId: tu.id,
+            toolName: tu.name,
+            input: tu.input,
+            risk: evalResult.risk,
+            reason: evalResult.reason,
+            preview: buildApprovalPreview(tu.name, tu.input),
+            createdAt: now(),
+          };
+          yield { type: 'tool_approval_required', request: approvalRequest };
+
+          const decision: ApprovalDecision = ctx.requestApproval
+            ? await ctx.requestApproval(approvalRequest)
+            : 'deny';
+
+          yield {
+            type: 'tool_approval_resolved',
+            requestId: approvalRequest.id,
+            toolUseId: tu.id,
+            toolName: tu.name,
+            decision,
+          };
+
+          if (ctx.signal.aborted) {
+            yield { type: 'aborted' };
+            return;
+          }
+
+          if (decision === 'deny') {
+            yield {
+              type: 'tool_result',
+              toolUseId: tu.id,
+              content: `用户已拒绝执行工具 ${tu.name}`,
+              isError: true,
+            };
+            continue;
+          }
+
+          if (decision === 'allow-session') {
+            localSessionAllowed.add(tu.name);
+            ctx.onSessionAllowTool?.(tu.name);
+          }
+        }
+      }
+
+      // 3. 执行工具
       yield { type: 'tool_executing', toolUseId: tu.id, name: tu.name };
       try {
-        const r = await executeTool(tu.name, tu.input, { toolUseId: tu.id });
+        const execOpts = buildExecOptions(ctx, tu.id, messageId);
+        const r = await executeTool(tu.name, tu.input, execOpts);
         yield {
           type: 'tool_result',
           toolUseId: tu.id,
@@ -250,8 +789,6 @@ export async function* runChatTurn(
         };
       }
     }
-    // 工具结果由 useChat 同步追加到对应 assistant message 的 tool_result block,
-    // 下一轮 history() 会读到最新状态并由 providers/messages 转为 role=tool。
   }
 
   yield { type: 'final_done', totalTurns: round, lastUsage };

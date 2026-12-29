@@ -1,8 +1,27 @@
-import { invoke } from '@tauri-apps/api/core';
-
+import { tauriInvoke } from '@/lib/tauri-bridge';
 import { callMcpTool } from '@/lib/mcp';
+import { buildArtifactFromToolInput } from '@/lib/artifacts';
+import {
+  editFilePatch,
+  findFiles,
+  grepSearch,
+  runShellCommand,
+  saveArtifact,
+  saveMemory,
+  searchKnowledgeBase,
+  webFetch,
+  webSearch,
+} from '@/lib/workstation';
+import { uuid } from '@/lib/utils';
 import type { McpTool } from '@/types/mcp';
 import type { ToolDefinition, ToolParameters } from '@/types/tool';
+import type {
+  ArtifactItem,
+  MemoryCategory,
+  MemoryEntry,
+  MemoryScope,
+  ShellExecResult,
+} from '@/types/workstation';
 
 export interface ToolExecResult {
   ok: boolean;
@@ -11,6 +30,17 @@ export interface ToolExecResult {
 
 export interface ToolExecOptions {
   toolUseId?: string;
+  workspaceRoot?: string;
+  workspaceId?: string;
+  conversationId?: string;
+  messageId?: string;
+  kbIds?: string[];
+  existingArtifacts?: readonly ArtifactItem[];
+  onArtifactCreated?: (artifact: ArtifactItem) => void;
+  onCheckpointCreated?: (checkpointId: string, filePath: string, diff: string) => void;
+  onMemorySaved?: (entry: MemoryEntry) => void;
+  onShellStarted?: (runId: string, command: string, cwd?: string) => void;
+  onShellFinished?: (result: ShellExecResult) => void;
 }
 
 export const MCP_TOOL_PREFIX = 'mcp__';
@@ -41,6 +71,8 @@ export function mcpToolToDefinition(tool: McpTool): ToolDefinition {
     description: `[MCP: ${tool.serverName}] ${tool.description || tool.originalName}`,
     parameters: normalizeToolParameters(tool.inputSchema),
     source: 'mcp',
+    category: 'mcp',
+    risk: 'network',
     mcp_server_id: tool.serverId,
     mcp_original_name: tool.originalName,
     mcp_server_name: tool.serverName,
@@ -75,6 +107,27 @@ function normalizeToolParameters(schema: Record<string, unknown>): ToolParameter
   };
 }
 
+function asRecord(input: unknown): Record<string, unknown> {
+  if (input && typeof input === 'object' && !Array.isArray(input)) {
+    return input as Record<string, unknown>;
+  }
+  return {};
+}
+
+function asOptionalString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+function asOptionalNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function asStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const filtered = value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+  return filtered.length > 0 ? filtered : undefined;
+}
+
 /**
  * 执行一个内置工具调用。
  * 返回的 content 是 JSON 字符串或纯文本，将作为 tool_result 块回传模型。
@@ -82,12 +135,13 @@ function normalizeToolParameters(schema: Record<string, unknown>): ToolParameter
 export async function executeBuiltinTool(
   name: string,
   input: unknown,
+  options: ToolExecOptions = {},
 ): Promise<ToolExecResult> {
   try {
     switch (name) {
       case 'read_file': {
         const args = input as { path: string; max_bytes?: number };
-        const result = await invoke<{ path: string; content: string; size: number }>(
+        const result = await tauriInvoke<{ path: string; content: string; size: number }>(
           'read_text_file',
           { path: args.path, maxBytes: args.max_bytes },
         );
@@ -102,7 +156,7 @@ export async function executeBuiltinTool(
       }
       case 'list_dir': {
         const args = input as { path: string };
-        const result = await invoke<{
+        const result = await tauriInvoke<{
           path: string;
           entries: { name: string; path: string; is_dir: boolean; size: number }[];
         }>('list_dir', { path: args.path });
@@ -110,7 +164,7 @@ export async function executeBuiltinTool(
       }
       case 'write_file': {
         const args = input as { path: string; content: string };
-        const result = await invoke<{ path: string; bytes_written: number }>(
+        const result = await tauriInvoke<{ path: string; bytes_written: number }>(
           'write_text_file',
           { path: args.path, content: args.content },
         );
@@ -119,6 +173,164 @@ export async function executeBuiltinTool(
           content: JSON.stringify(
             { path: result.path, bytes_written: result.bytes_written },
           ),
+        };
+      }
+      case 'edit_file': {
+        const raw = asRecord(input);
+        const path = String(raw.path ?? '');
+        const target = String(raw.target ?? '');
+        const replacement = String(raw.replacement ?? '');
+        const replaceAll = raw.replace_all === true || raw.replaceAll === true;
+        const result = await editFilePatch({
+          path,
+          target,
+          replacement,
+          replaceAll,
+          workspaceRoot: options.workspaceRoot,
+          conversationId: options.conversationId,
+          messageId: options.messageId,
+          toolUseId: options.toolUseId,
+        });
+        options.onCheckpointCreated?.(result.checkpointId, result.path, result.diff);
+        return { ok: true, content: JSON.stringify(result, null, 2) };
+      }
+      case 'grep_search': {
+        const raw = asRecord(input);
+        const pattern = String(raw.pattern ?? '');
+        const rootPath =
+          asOptionalString(raw.root_path) ??
+          asOptionalString(raw.rootPath) ??
+          options.workspaceRoot ??
+          '.';
+        const result = await grepSearch({
+          pattern,
+          rootPath,
+          glob: asOptionalString(raw.glob),
+          caseSensitive: raw.case_sensitive === true || raw.caseSensitive === true,
+          maxResults: asOptionalNumber(raw.max_results) ?? asOptionalNumber(raw.maxResults),
+        });
+        return { ok: true, content: JSON.stringify(result, null, 2) };
+      }
+      case 'find_files': {
+        const raw = asRecord(input);
+        const pattern = String(raw.pattern ?? '');
+        const rootPath =
+          asOptionalString(raw.root_path) ??
+          asOptionalString(raw.rootPath) ??
+          options.workspaceRoot ??
+          '.';
+        const result = await findFiles({
+          pattern,
+          rootPath,
+          maxResults: asOptionalNumber(raw.max_results) ?? asOptionalNumber(raw.maxResults),
+        });
+        return { ok: true, content: JSON.stringify(result, null, 2) };
+      }
+      case 'run_shell': {
+        const raw = asRecord(input);
+        const command = String(raw.command ?? '');
+        const cwd = asOptionalString(raw.cwd) ?? options.workspaceRoot;
+        const timeoutSecs =
+          asOptionalNumber(raw.timeout_secs) ?? asOptionalNumber(raw.timeoutSecs);
+        const runId = `sh_${uuid().slice(0, 8)}`;
+        options.onShellStarted?.(runId, command, cwd);
+        const result = await runShellCommand({
+          runId,
+          command,
+          cwd,
+          timeoutSecs,
+        });
+        options.onShellFinished?.(result);
+        return {
+          ok: !result.timedOut && !result.cancelled && (result.exitCode === 0 || result.exitCode === null),
+          content: JSON.stringify(result, null, 2),
+        };
+      }
+      case 'web_fetch': {
+        const raw = asRecord(input);
+        const url = String(raw.url ?? '');
+        const maxChars = asOptionalNumber(raw.max_chars) ?? asOptionalNumber(raw.maxChars);
+        const result = await webFetch(url, maxChars);
+        return { ok: true, content: JSON.stringify(result, null, 2) };
+      }
+      case 'web_search': {
+        const raw = asRecord(input);
+        const query = String(raw.query ?? '');
+        const maxResults =
+          asOptionalNumber(raw.max_results) ?? asOptionalNumber(raw.maxResults);
+        const hits = await webSearch(query, maxResults);
+        return { ok: true, content: JSON.stringify({ query, hits }, null, 2) };
+      }
+      case 'kb_search': {
+        const raw = asRecord(input);
+        const query = String(raw.query ?? '');
+        const kbIds =
+          asStringArray(raw.kb_ids) ??
+          asStringArray(raw.kbIds) ??
+          options.kbIds ??
+          [];
+        const topK = asOptionalNumber(raw.top_k) ?? asOptionalNumber(raw.topK);
+        const hits = await searchKnowledgeBase(kbIds, query, topK);
+        return { ok: true, content: JSON.stringify({ query, hits }, null, 2) };
+      }
+      case 'memory_save': {
+        const raw = asRecord(input);
+        const content = String(raw.content ?? '').trim();
+        if (!content) {
+          return { ok: false, content: '记忆内容不能为空' };
+        }
+        const rawCategory = asOptionalString(raw.category);
+        const category: MemoryCategory =
+          rawCategory === 'preference' ||
+          rawCategory === 'fact' ||
+          rawCategory === 'decision' ||
+          rawCategory === 'workflow'
+            ? rawCategory
+            : 'fact';
+        const rawScope = asOptionalString(raw.scope);
+        const scope: MemoryScope =
+          rawScope === 'workspace' && options.workspaceId ? 'workspace' : 'global';
+        const saved = await saveMemory({
+          scope,
+          workspaceId: scope === 'workspace' ? options.workspaceId ?? null : null,
+          category,
+          content,
+          sourceConversationId: options.conversationId ?? null,
+          enabled: true,
+        });
+        options.onMemorySaved?.(saved);
+        return { ok: true, content: JSON.stringify(saved, null, 2) };
+      }
+      case 'create_artifact': {
+        const conversationId = options.conversationId ?? 'local';
+        const parsed = buildArtifactFromToolInput(input, {
+          conversationId,
+          messageId: options.messageId,
+          existingArtifacts: options.existingArtifacts,
+        });
+        if (!parsed) {
+          return { ok: false, content: 'Artifact 参数无效：需要非空 content' };
+        }
+        const saved = await saveArtifact(parsed);
+        options.onArtifactCreated?.(saved);
+        return {
+          ok: true,
+          content: JSON.stringify(
+            {
+              id: saved.id,
+              title: saved.title,
+              kind: saved.kind,
+              version: saved.version,
+            },
+            null,
+            2,
+          ),
+        };
+      }
+      case 'spawn_subagent': {
+        return {
+          ok: false,
+          content: 'spawn_subagent 必须由 chat-engine 运行时调度执行',
         };
       }
       default:
@@ -149,7 +361,7 @@ export async function executeTool(
   options: ToolExecOptions = {},
 ): Promise<ToolExecResult> {
   if (!isMcpRuntimeToolName(name)) {
-    return executeBuiltinTool(name, input);
+    return executeBuiltinTool(name, input, options);
   }
 
   try {

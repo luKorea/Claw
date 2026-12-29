@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { tauriInvoke } from '@/lib/tauri-bridge';
 
 import type {
   CustomProvider,
@@ -15,14 +15,14 @@ export interface CreateCustomProviderPayload extends CustomProviderInput {
 
 /** 从本机 SQLite 配置读取所有自定义 Provider。 */
 export async function listCustomProviders(): Promise<CustomProvider[]> {
-  return invoke<CustomProvider[]>('list_custom_providers');
+  return tauriInvoke<CustomProvider[]>('list_custom_providers');
 }
 
 /** 创建自定义 Provider 配置。 */
 export async function createCustomProvider(
   input: CreateCustomProviderPayload,
 ): Promise<CustomProvider> {
-  return invoke<CustomProvider>('create_custom_provider', { input });
+  return tauriInvoke<CustomProvider>('create_custom_provider', { input });
 }
 
 /** 更新自定义 Provider 配置。 */
@@ -30,12 +30,12 @@ export async function updateCustomProvider(
   id: CustomProviderId,
   patch: CustomProviderPatch,
 ): Promise<CustomProvider> {
-  return invoke<CustomProvider>('update_custom_provider', { id, patch });
+  return tauriInvoke<CustomProvider>('update_custom_provider', { id, patch });
 }
 
 /** 删除自定义 Provider 配置,并清理对应 API Key。 */
 export async function deleteCustomProvider(id: CustomProviderId): Promise<void> {
-  await invoke('delete_custom_provider', { id });
+  await tauriInvoke('delete_custom_provider', { id });
 }
 
 export interface TestCustomProviderChatInput {
@@ -59,5 +59,5 @@ export interface TestCustomProviderChatResult {
 export async function testCustomProviderChat(
   input: TestCustomProviderChatInput,
 ): Promise<TestCustomProviderChatResult> {
-  return invoke<TestCustomProviderChatResult>('test_custom_provider_chat', { input });
+  return tauriInvoke<TestCustomProviderChatResult>('test_custom_provider_chat', { input });
 }

@@ -14,7 +14,7 @@ import type {
   ProviderAdapter,
 } from '@/lib/providers/types';
 import type { ToolDefinition } from '@/types/tool';
-import type { Usage } from '@/types/claude';
+import type { ContentBlock, Usage } from '@/types/claude';
 import type { ProviderId } from '@/types/providers';
 
 export interface OpenAICompatConfig {
@@ -46,9 +46,13 @@ export interface ToolAccEntry {
   args: string;
 }
 
+type OAIMessageContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
+
 interface OAIMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
-  content?: string | null;
+  content?: string | OAIMessageContentPart[] | null;
   tool_call_id?: string;
   tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>;
 }
@@ -75,8 +79,10 @@ interface OAIChunk {
     delta: {
       role?: 'assistant';
       content?: string | null;
-      /** DeepSeek 扩展:推理内容与 content 并列 */
+      /** DeepSeek / Qwen / NewAPI 扩展:推理内容与 content 并列 */
       reasoning_content?: string | null;
+      reasoning?: string | null;
+      thinking?: string | null;
       tool_calls?: Array<{
         index: number;
         id?: string;
@@ -91,10 +97,26 @@ interface OAIChunk {
     prompt_tokens: number;
     completion_tokens: number;
     total_tokens: number;
-    /** OpenAI o-series: 推理 token 单独计 */
+    /** OpenAI o-series / Qwen / DeepSeek: 推理与缓存 token 单独计 */
+    prompt_tokens_details?: { cached_tokens?: number };
     completion_tokens_details?: { reasoning_tokens?: number };
     cache_read_input_tokens?: number;
   };
+}
+
+function toOAIContentParts(blocks: readonly ContentBlock[]): OAIMessageContentPart[] {
+  const parts: OAIMessageContentPart[] = [];
+  for (const block of blocks) {
+    if (block.type === 'text') {
+      if (block.text) parts.push({ type: 'text', text: block.text });
+    } else if (block.type === 'image') {
+      parts.push({
+        type: 'image_url',
+        image_url: { url: block.data_url },
+      });
+    }
+  }
+  return parts;
 }
 
 export function toOAIMessages(msgs: AdapterMessage[]): OAIMessage[] {
@@ -118,6 +140,13 @@ export function toOAIMessages(msgs: AdapterMessage[]): OAIMessage[] {
             arguments: typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments),
           },
         })),
+      };
+    }
+    if (Array.isArray(m.content)) {
+      const parts = toOAIContentParts(m.content);
+      return {
+        role: m.role as 'system' | 'user' | 'assistant',
+        content: parts.length > 0 ? parts : '',
       };
     }
     return {
@@ -225,13 +254,15 @@ export class OpenAICompatAdapter implements ProviderAdapter {
 
     // tool_calls delta 累积:index → ToolAccEntry
     const toolAcc = new Map<number, ToolAccEntry>();
+    let pendingStopReason: string | null = null;
+    let sawFinish = false;
 
     try {
       while (true) {
         if (signal.aborted) return;
         const { value, done } = await reader.read();
         if (done) break;
-        buffer += decoder.decode(value, { stream: true });
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
 
         // 按 \n\n 切分事件
         let sep: number;
@@ -239,15 +270,32 @@ export class OpenAICompatAdapter implements ProviderAdapter {
           const raw = buffer.slice(0, sep);
           buffer = buffer.slice(sep + 2);
           for (const ev of parseSSEEvent(raw, toolAcc)) {
+            if (ev.type === 'done') {
+              sawFinish = true;
+              if (ev.stopReason !== null) pendingStopReason = ev.stopReason;
+              continue;
+            }
             yield ev;
+          }
+          if (raw.split('\n').some((l) => l.trim() === 'data: [DONE]')) {
+            yield { type: 'done', stopReason: pendingStopReason };
+            return;
           }
         }
       }
       // flush 尾部
       if (buffer.trim()) {
         for (const ev of parseSSEEvent(buffer, toolAcc)) {
+          if (ev.type === 'done') {
+            sawFinish = true;
+            if (ev.stopReason !== null) pendingStopReason = ev.stopReason;
+            continue;
+          }
           yield ev;
         }
+      }
+      if (sawFinish || !signal.aborted) {
+        yield { type: 'done', stopReason: pendingStopReason };
       }
     } catch (err) {
       if (!signal.aborted) {
@@ -314,13 +362,13 @@ export function parseSSEEvent(
   }
 
   // 单独 usage chunk
-  if (chunk.usage && (!chunk.choices || chunk.choices.length === 0)) {
+  if (chunk.usage && typeof chunk.usage === 'object' && (!chunk.choices || chunk.choices.length === 0)) {
     const u = chunk.usage;
     const usage: Usage = {
       input_tokens: u.prompt_tokens ?? 0,
       output_tokens: u.completion_tokens ?? 0,
       reasoning_tokens: u.completion_tokens_details?.reasoning_tokens,
-      cache_read_input_tokens: u.cache_read_input_tokens,
+      cache_read_input_tokens: u.cache_read_input_tokens ?? u.prompt_tokens_details?.cached_tokens,
       raw: u as unknown as Record<string, unknown>,
     };
     events.push({ type: 'usage', usage });
@@ -332,7 +380,8 @@ export function parseSSEEvent(
   for (const choice of chunk.choices) {
     const d = choice.delta;
     if (d.content) events.push({ type: 'text_delta', text: d.content });
-    if (d.reasoning_content) events.push({ type: 'thinking_delta', thinking: d.reasoning_content });
+    const reasoningText = d.reasoning_content ?? d.reasoning ?? d.thinking;
+    if (reasoningText) events.push({ type: 'thinking_delta', thinking: reasoningText });
 
     if (d.tool_calls) {
       for (const tc of d.tool_calls) {
@@ -379,7 +428,7 @@ export function parseSSEEvent(
   }
 
   // chunk 自带 usage(非空 choices 也有)
-  if (chunk.usage) {
+  if (chunk.usage && typeof chunk.usage === 'object') {
     const u = chunk.usage;
     events.push({
       type: 'usage',
@@ -387,7 +436,7 @@ export function parseSSEEvent(
         input_tokens: u.prompt_tokens ?? 0,
         output_tokens: u.completion_tokens ?? 0,
         reasoning_tokens: u.completion_tokens_details?.reasoning_tokens,
-        cache_read_input_tokens: u.cache_read_input_tokens,
+        cache_read_input_tokens: u.cache_read_input_tokens ?? u.prompt_tokens_details?.cached_tokens,
         raw: u as unknown as Record<string, unknown>,
       },
     });

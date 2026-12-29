@@ -25,6 +25,8 @@ pub struct MiniMaxUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_read_input_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_tokens: Option<u64>,
@@ -145,6 +147,10 @@ fn usage_from_value(value: &Value) -> MiniMaxUsage {
             .get("output_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0),
+        reasoning_tokens: value
+            .pointer("/completion_tokens_details/reasoning_tokens")
+            .or_else(|| value.get("reasoning_tokens"))
+            .and_then(Value::as_u64),
         cache_read_input_tokens: value.get("cache_read_input_tokens").and_then(Value::as_u64),
         cache_creation_input_tokens: value
             .get("cache_creation_input_tokens")
@@ -503,6 +509,7 @@ mod tests {
                     usage: MiniMaxUsage {
                         input_tokens: 3,
                         output_tokens: 4,
+                        reasoning_tokens: None,
                         cache_read_input_tokens: None,
                         cache_creation_input_tokens: None,
                     }

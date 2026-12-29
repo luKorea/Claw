@@ -1,42 +1,60 @@
 /**
- * useChat hook (v1.3 重构)
+ * useChat hook (Claw 2.0)
  *
- * 业务层只负责"事件订阅 + 副作用分发":
- * - `send(opts)` 准备 ctx,启动 `runChatTurn(ctx)` generator
- * - `for await` 消费 event,根据 type 调 store action / 落库 / 收集 tool_result
- * - 跨 await 用 `useChatStore.getState()` 拿最新,绕闭包
- * - 暴露 { send, cancel, isStreaming, error },messages 由组件自己 selector
+ * 业务层负责"上下文装配 + 事件订阅 + 副作用分发 + 分支管理"：
+ * - 自动注入激活工作区规则（AGENTS.md）、长期记忆、已选 SKILL.md 与 `@` 引用上下文
+ * - 完整支持图片/文档多模态附件、审批门禁、子代理进度、Artifacts 自动抽取与 Token 统计落库
+ * - 原生支持 `/compact` 上下文压缩、`editAndFork` 编辑分叉与 `regenerate` 重新生成
  */
 
 import { useCallback } from 'react';
 
+import { useAgentsStore, getAgentProfileById } from '@/stores/agents';
+import { useApprovalsStore } from '@/stores/approvals';
+import { useArtifactsStore } from '@/stores/artifacts';
 import { useChatStore } from '@/stores/chat';
+import { useCheckpointsStore } from '@/stores/checkpoints';
 import { useConversationsStore } from '@/stores/conversations';
-import { useSettingsStore } from '@/stores/settings';
 import {
   getFirstEnabledCustomModel,
   resolveCustomModelSelection,
 } from '@/stores/customProviders';
+import { useKnowledgeStore } from '@/stores/knowledge';
+import { getActiveMemories, useMemoriesStore } from '@/stores/memories';
+import { useSettingsStore } from '@/stores/settings';
+import { useSkillsStore } from '@/stores/skills';
 import { useToolsStore } from '@/stores/tools';
-import { now, uuid } from '@/lib/utils';
-import { getApiKey, listConfiguredProviders } from '@/lib/keyring';
-import { filterEnabled } from '@/lib/tools/builtin';
-import { mergeToolDefinitions } from '@/lib/tools/executor';
-import { listMcpTools } from '@/lib/mcp';
-import { conversationApi, messageApi } from '@/lib/db';
-import {
-  getModelInfo,
-  getProviderOfModel,
-  resolveConfiguredModel,
-} from '@/types/providers';
-import type { ChatMessage, ContentBlock, Usage } from '@/types/claude';
-import type { ToolDefinition } from '@/types/tool';
+import { useWorkspacesStore } from '@/stores/workspaces';
+import { detectArtifactsFromMarkdown } from '@/lib/artifacts';
 import {
   runChatTurn,
   resolveMaxTokens,
   serializeAssistantContent,
   type EngineEvent,
 } from '@/lib/chat-engine';
+import {
+  buildCompactionPrompt,
+  createCompactedHistoryMessage,
+} from '@/lib/compaction';
+import { conversationApi, messageApi } from '@/lib/db';
+import { getApiKey, listConfiguredProviders } from '@/lib/keyring';
+import { listMcpTools } from '@/lib/mcp';
+import { filterEnabled } from '@/lib/tools/builtin';
+import { mergeToolDefinitions } from '@/lib/tools/executor';
+import { now, uuid } from '@/lib/utils';
+import {
+  getModelInfo,
+  getProviderOfModel,
+  resolveConfiguredModel,
+  type ProviderId,
+} from '@/types/providers';
+import type { ChatMessage, ContentBlock, Usage } from '@/types/claude';
+import type { ToolDefinition } from '@/types/tool';
+import type {
+  ApprovalMode,
+  Attachment,
+  ContextMention,
+} from '@/types/workstation';
 
 export interface SendOptions {
   text: string;
@@ -44,6 +62,19 @@ export interface SendOptions {
   system?: string | null;
   thinkingEnabled?: boolean;
   thinkingBudget?: number;
+  attachments?: Attachment[];
+  mentions?: ContextMention[];
+  workspaceId?: string | null;
+  agentProfileId?: string | null;
+  approvalMode?: ApprovalMode;
+  maxRounds?: number;
+  /** 指定新用户消息的父消息 id（用于分支对话与 editAndFork） */
+  parentId?: string | null;
+}
+
+export interface ResolveChatToolsOptions {
+  allowedBuiltins?: readonly string[];
+  allowedMcpServerIds?: readonly string[];
 }
 
 interface ToolResult {
@@ -55,13 +86,139 @@ interface ToolResult {
 let activeAbortController: AbortController | null = null;
 let activeSending = false;
 
-/** 计算本轮聊天可暴露给模型的工具列表。 */
+/** 计算本轮聊天可暴露给模型的工具列表（支持按 AgentProfile 收窄工具和 MCP server）。 */
 export async function resolveChatTools(
   disabledBuiltins: readonly string[],
+  options?: ResolveChatToolsOptions,
 ): Promise<ToolDefinition[]> {
-  const builtinTools = filterEnabled(disabledBuiltins);
-  const mcpTools = await listMcpTools();
+  let builtinTools = filterEnabled(disabledBuiltins);
+  if (options?.allowedBuiltins && options.allowedBuiltins.length > 0) {
+    const allowed = new Set(options.allowedBuiltins);
+    builtinTools = builtinTools.filter((tool) => allowed.has(tool.name));
+  }
+  let mcpTools = await listMcpTools();
+  if (options?.allowedMcpServerIds && options.allowedMcpServerIds.length > 0) {
+    const allowedServers = new Set(options.allowedMcpServerIds);
+    mcpTools = mcpTools.filter((tool) => allowedServers.has(tool.serverId));
+  }
   return mergeToolDefinitions(builtinTools, mcpTools);
+}
+
+/** 将文本、多模态图片附件与文本抽取附件拼装成用户消息 `ContentBlock[]`。 */
+export function buildUserContentBlocks(
+  text: string,
+  attachments?: readonly Attachment[],
+  mentions?: readonly ContextMention[],
+): ContentBlock[] {
+  const blocks: ContentBlock[] = [];
+  const contextParts: string[] = [];
+
+  if (mentions && mentions.length > 0) {
+    for (const mention of mentions) {
+      if (mention.content?.trim()) {
+        contextParts.push(
+          `<context type="${mention.type}" label="${mention.label}" source="${mention.value}">\n${mention.content.trim()}\n</context>`,
+        );
+      } else {
+        contextParts.push(
+          `<context type="${mention.type}" label="${mention.label}" source="${mention.value}" />`,
+        );
+      }
+    }
+  }
+
+  if (attachments && attachments.length > 0) {
+    for (const att of attachments) {
+      if (att.kind === 'image' && att.dataUrl) {
+        blocks.push({
+          type: 'image',
+          mime_type: att.mimeType || 'image/png',
+          data_url: att.dataUrl,
+          name: att.name,
+        });
+      } else if (att.extractedText?.trim()) {
+        contextParts.push(
+          `<attachment name="${att.name}" mime="${att.mimeType}">\n${att.extractedText.trim()}\n</attachment>`,
+        );
+      }
+    }
+  }
+
+  const combinedText =
+    contextParts.length > 0
+      ? `${contextParts.join('\n\n')}\n\n${text}`
+      : text;
+
+  blocks.push({ type: 'text', text: combinedText });
+  return blocks;
+}
+
+/** 组装包含基础提示词、工作区规则、长期记忆与选中 SKILL.md 的完整 system prompt。 */
+export async function composeWorkstationSystemPrompt(params: {
+  baseSystem?: string | null;
+  workspaceId?: string | null;
+  agentProfileId?: string | null;
+}): Promise<string | undefined> {
+  const sections: string[] = [];
+  const profile = getAgentProfileById(params.agentProfileId);
+  const base = params.baseSystem?.trim() || profile?.systemPrompt?.trim();
+  if (base) sections.push(base);
+
+  // 1. 激活工作区规则（AGENTS.md / CLAUDE.md / .cursorrules）
+  const wsState = useWorkspacesStore.getState();
+  const activeContext =
+    wsState.activeContext &&
+    (!params.workspaceId || wsState.activeContext.workspace.id === params.workspaceId)
+      ? wsState.activeContext
+      : null;
+
+  if (activeContext) {
+    const ws = activeContext.workspace;
+    const branchInfo = activeContext.gitStatus.isRepo
+      ? `Git branch: ${activeContext.gitStatus.branch ?? 'HEAD'} (${activeContext.gitStatus.dirtyCount} dirty)`
+      : 'Non-git directory';
+    sections.push(
+      `## Active Workspace\nName: ${ws.name}\nRoot: ${ws.rootPath}\n${branchInfo}`,
+    );
+    for (const rule of activeContext.rulesFiles) {
+      if (rule.content.trim()) {
+        sections.push(`## Workspace Rules (${rule.name})\n${rule.content.trim()}`);
+      }
+    }
+  }
+
+  // 2. 已启用的长期记忆（全局 + 当前工作区）
+  const memories = getActiveMemories(params.workspaceId);
+  if (memories.length > 0) {
+    const lines = memories.map((m) => `- [${m.category}/${m.scope}] ${m.content}`);
+    sections.push(`## Long-Term Memory\n${lines.join('\n')}`);
+  }
+
+  // 3. 选中的原生 SKILL.md（合并全局选择与 AgentProfile 绑定）
+  const skillsState = useSkillsStore.getState();
+  const wantedSkillNames = new Set<string>([
+    ...skillsState.selectedSkillNames,
+    ...(profile?.skillNames ?? []),
+  ]);
+  if (wantedSkillNames.size > 0 && skillsState.skills.length > 0) {
+    const skillBlocks: string[] = [];
+    for (const skill of skillsState.skills) {
+      if (!wantedSkillNames.has(skill.name)) continue;
+      try {
+        const body = await skillsState.readSkill(skill.path);
+        if (body.trim()) {
+          skillBlocks.push(`### Skill: ${skill.name}\n${body.trim()}`);
+        }
+      } catch {
+        // 单个 skill 读取失败不阻断发送
+      }
+    }
+    if (skillBlocks.length > 0) {
+      sections.push(`## Active Skills\n${skillBlocks.join('\n\n')}`);
+    }
+  }
+
+  return sections.length > 0 ? sections.join('\n\n') : undefined;
 }
 
 /** 中断当前正在进行的聊天流。可从输入区、侧边栏等任意 UI 入口调用。 */
@@ -69,7 +226,64 @@ export function cancelActiveChatStream(): void {
   activeAbortController?.abort();
   activeAbortController = null;
   activeSending = false;
+  useApprovalsStore.getState().denyAllPending();
   useChatStore.getState().setStreaming(false);
+}
+
+interface ResolvedRuntimeModel {
+  conversationModel: string;
+  requestModel: string;
+  provider: ProviderId;
+  apiKey: string;
+  supportsThinking: boolean;
+}
+
+async function resolveRuntimeModel(preferredModel: string): Promise<ResolvedRuntimeModel> {
+  const configuredProviders = new Set(await listConfiguredProviders());
+  const firstCustomModel = getFirstEnabledCustomModel();
+  if (configuredProviders.size === 0 && !firstCustomModel) {
+    throw new Error('请先配置至少一个 Provider API Key');
+  }
+
+  const preferredCustomModel = resolveCustomModelSelection(preferredModel);
+  const staticModel = preferredCustomModel
+    ? null
+    : resolveConfiguredModel(preferredModel, configuredProviders);
+  const selectedCustomModel =
+    preferredCustomModel ?? (staticModel ? null : firstCustomModel);
+  const conversationModel = selectedCustomModel?.modelId ?? staticModel;
+  if (!conversationModel) {
+    throw new Error('请先配置至少一个 Provider API Key');
+  }
+
+  const requestModel = selectedCustomModel?.rawModelId ?? conversationModel;
+  const modelInfo = selectedCustomModel ? null : getModelInfo(conversationModel);
+  const customProvider = selectedCustomModel?.provider ?? null;
+  const provider =
+    selectedCustomModel?.providerId ??
+    (modelInfo ? modelInfo.provider : getProviderOfModel(conversationModel));
+  if (!provider) {
+    throw new Error(`未知模型: ${conversationModel}`);
+  }
+
+  const apiKey = await getApiKey(provider);
+  const supportsThinking =
+    customProvider?.supportsThinking ?? modelInfo?.supportsThinking ?? false;
+
+  return {
+    conversationModel,
+    requestModel,
+    provider,
+    apiKey,
+    supportsThinking,
+  };
+}
+
+function extractTextFromBlocks(blocks: readonly ContentBlock[]): string {
+  return blocks
+    .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+    .map((b) => b.text)
+    .join('\n');
 }
 
 export function useChat() {
@@ -79,228 +293,607 @@ export function useChat() {
 
   const cancel = useCallback(() => cancelActiveChatStream(), []);
 
-  const send = useCallback(async (opts: SendOptions) => {
-    const text = opts.text.trim();
-    if (!text) return;
+  /** 执行 `/compact` 对话压缩：总结当前分支历史并开启干净接续点 */
+  const compactConversation = useCallback(async (focusInstruction?: string) => {
+    const chatState = useChatStore.getState();
+    const convId = chatState.conversationId;
+    const currentMessages = chatState.messages;
+    if (!convId || currentMessages.length === 0) return;
     if (activeSending) {
       throw new Error('正在处理上一条消息，请稍候');
     }
 
-    // 1. 解析 model / provider / key
-    const chatState = useChatStore.getState();
-    let conversationId = useChatStore.getState().conversationId;
-    let conv = useConversationsStore
-      .getState()
-      .list.find((c) => c.id === conversationId) ?? null;
-
+    const conv =
+      useConversationsStore.getState().list.find((c) => c.id === convId) ?? null;
     const settings = useSettingsStore.getState();
-    const configuredProviders = new Set(await listConfiguredProviders());
-    const firstCustomModel = getFirstEnabledCustomModel();
-    if (configuredProviders.size === 0 && !firstCustomModel) {
-      const msg = '请先配置至少一个 Provider API Key';
-      chatState.setError(msg);
-      throw new Error(msg);
-    }
-
-    const preferredModel = opts.model ?? conv?.model ?? settings.defaultModel;
-    const preferredCustomModel = resolveCustomModelSelection(preferredModel);
-    const staticModel = preferredCustomModel
-      ? null
-      : resolveConfiguredModel(preferredModel, configuredProviders);
-    const selectedCustomModel = preferredCustomModel ?? (staticModel ? null : firstCustomModel);
-    const conversationModel = selectedCustomModel?.modelId ?? staticModel;
-    if (!conversationModel) {
-      const msg = '请先配置至少一个 Provider API Key';
-      chatState.setError(msg);
-      throw new Error(msg);
-    }
-    if (conversationModel !== settings.defaultModel && !opts.model && !conv) {
-      settings.setDefaultModel(conversationModel);
-    }
-
-    const requestModel = selectedCustomModel?.rawModelId ?? conversationModel;
-    const modelInfo = selectedCustomModel ? null : getModelInfo(conversationModel);
-    const customProvider = selectedCustomModel?.provider ?? null;
-    const provider =
-      selectedCustomModel?.providerId ??
-      (modelInfo ? modelInfo.provider : getProviderOfModel(conversationModel));
-    if (!provider) {
-      chatState.setError(`未知模型: ${conversationModel}`);
-      throw new Error(`未知模型: ${conversationModel}`);
-    }
-
-    let apiKey: string;
-    try {
-      apiKey = await getApiKey(provider);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '未配置 API Key';
-      useChatStore.getState().setError(msg);
-      throw err;
-    }
-
-    // 2. 确保有当前会话
-    if (!conv) {
-      const created = await conversationApi.create({
-        title: text.slice(0, 20),
-        model: conversationModel,
-        system_prompt: opts.system ?? null,
-        thinking_enabled: opts.thinkingEnabled ?? settings.defaultThinkingEnabled,
-        thinking_budget: opts.thinkingBudget ?? settings.defaultThinkingBudget,
-      });
-      useConversationsStore.getState().upsert(created);
-      useConversationsStore.getState().setCurrent(created.id);
-      useChatStore.getState().setConversation(created.id, []);
-      conversationId = created.id;
-      conv = created;
-    } else if (
-      opts.model ||
-      conversationModel !== conv.model ||
-      opts.system !== undefined ||
-      opts.thinkingEnabled !== undefined ||
-      opts.thinkingBudget !== undefined
-    ) {
-      const patch: Parameters<typeof conversationApi.update>[0] = { id: conv.id };
-      if (opts.model || conversationModel !== conv.model) patch.model = conversationModel;
-      if (opts.system !== undefined) patch.system_prompt = opts.system;
-      if (opts.thinkingEnabled !== undefined) patch.thinking_enabled = opts.thinkingEnabled;
-      if (opts.thinkingBudget !== undefined) patch.thinking_budget = opts.thinkingBudget;
-      await conversationApi.update(patch);
-      const refreshed = await conversationApi.get(conv.id);
-      useConversationsStore.getState().upsert(refreshed);
-      conv = refreshed;
-    }
+    const runtime = await resolveRuntimeModel(conv?.model ?? settings.defaultModel);
 
     activeSending = true;
-    useChatStore.getState().setStreaming(true);
-    useChatStore.getState().setError(null);
-
-    // 3. user message
-    const userMsg: ChatMessage = {
-      id: uuid(),
-      role: 'user',
-      content: [{ type: 'text', text }],
-      createdAt: now(),
-    };
-    useChatStore.getState().appendMessage(userMsg);
-    if (conversationId) {
-      await messageApi
-        .save({
-          id: userMsg.id,
-          conversation_id: conversationId,
-          role: 'user',
-          content: JSON.stringify(userMsg.content),
-          thinking: null,
-          tool_calls: null,
-          tool_results: null,
-          model: null,
-          usage: null,
-        })
-        .catch((e) => console.warn('save user message failed', e));
-    }
-
-    const thinkingEnabled = opts.thinkingEnabled ?? Boolean(conv.thinking_enabled);
-    const thinkingBudget =
-      opts.thinkingBudget ?? conv.thinking_budget ?? useSettingsStore.getState().defaultThinkingBudget;
-    const system = opts.system ?? conv.system_prompt ?? undefined;
-    const supportsThinking = customProvider?.supportsThinking ?? modelInfo?.supportsThinking ?? false;
-    const thinking =
-      thinkingEnabled && supportsThinking ? { budget_tokens: thinkingBudget } : null;
-
-    const enabledTools = await resolveChatTools(useToolsStore.getState().disabled);
+    chatState.setStreaming(true);
+    chatState.setError(null);
     const controller = new AbortController();
     activeAbortController = controller;
 
-    // 4. 订阅 event 流
-    let lastAssistantId: string | null = null;
-    let lastUsage: Usage | null = null;
     try {
+      const prompt = buildCompactionPrompt(currentMessages, focusInstruction);
+      const summaryHistory: ChatMessage[] = [
+        {
+          id: uuid(),
+          role: 'user',
+          content: [{ type: 'text', text: prompt }],
+          createdAt: now(),
+        },
+      ];
+      let summaryText = '';
       const gen = runChatTurn({
-        provider,
-        apiKey,
-        model: requestModel,
-        system,
-        thinking,
-        maxTokens: resolveMaxTokens(provider, thinking),
-        tools: enabledTools,
-        history: () => useChatStore.getState().messages,
+        provider: runtime.provider,
+        apiKey: runtime.apiKey,
+        model: runtime.requestModel,
+        system: '你是一个精确的技术上下文压缩器，只提炼事实与工程状态，不发散。',
+        thinking: null,
+        maxTokens: 4096,
+        tools: [],
+        maxRounds: 1,
+        history: () => summaryHistory,
         nextAssistantId: () => uuid(),
         signal: controller.signal,
       });
 
       for await (const ev of gen) {
-        await handleEngineEvent(ev, {
-          onToolResult: (tr) => {
-            // 写进当前 assistant message content,用于 UI 展示和下一轮协议转换:
-            // providers/messages 会把它拆成独立 role=tool,而不是作为 assistant content 发送。
-            if (lastAssistantId) {
-              useChatStore.getState().appendContentBlock(lastAssistantId, {
-                type: 'tool_result',
-                tool_use_id: tr.tool_use_id,
-                content: tr.content,
-                is_error: tr.is_error,
-              });
-            }
-          },
-          onPersist: (blocks) => {
-            const assistantId = lastAssistantId;
-            const convId = conversationId;
-            if (assistantId && convId) {
-              const { content, thinking: t, toolCalls } = serializeAssistantContent(blocks);
-              void messageApi
-                .remove(assistantId)
-                .catch(() => {})
-                .then(() =>
-                  messageApi.save({
-                    id: assistantId,
-                    conversation_id: convId,
-                    role: 'assistant',
-                    content,
-                    thinking: t,
-                    tool_calls: toolCalls,
-                    tool_results: null,
-                    model: conversationModel,
-                    usage: lastUsage ? JSON.stringify(lastUsage) : null,
-                  }),
-                )
-                .catch((e) => console.warn('save assistant message failed', e));
-            }
-          },
-        });
-        if (ev.type === 'turn_start') {
-          lastAssistantId = ev.messageId;
-        } else if (ev.type === 'turn_done') {
-          lastUsage = ev.usage;
-        }
+        if (ev.type === 'text_delta') summaryText += ev.text;
+        if (ev.type === 'error') throw new Error(ev.message);
       }
+
+      if (!summaryText.trim()) return;
+      const compactedMsg = createCompactedHistoryMessage(
+        summaryText,
+        currentMessages.length,
+      );
+      compactedMsg.model = runtime.conversationModel;
+
+      await messageApi.save({
+        id: compactedMsg.id,
+        conversation_id: convId,
+        parent_id: null,
+        role: 'assistant',
+        content: JSON.stringify(compactedMsg.content),
+        thinking: null,
+        tool_calls: null,
+        tool_results: null,
+        model: runtime.conversationModel,
+        usage: null,
+      });
+
+      // 将新压缩消息作为新的根分支激活，保留历史分支可随时切换
+      useChatStore.getState().appendMessage(compactedMsg);
+      useChatStore.getState().switchBranch(compactedMsg.id);
     } catch (err) {
       if (!controller.signal.aborted) {
         const msg = err instanceof Error ? err.message : String(err);
         useChatStore.getState().setError(msg);
       }
-      if (lastAssistantId) {
-        useChatStore
-          .getState()
-          .updateMessage(lastAssistantId, (m) => ({ ...m, streaming: false }));
-      }
+      throw err;
     } finally {
       activeSending = false;
-      if (activeAbortController === controller) {
-        activeAbortController = null;
-      }
+      if (activeAbortController === controller) activeAbortController = null;
       useChatStore.getState().setStreaming(false);
-      // 触发 session 列表 updated_at 刷新
-      if (conversationId) {
+    }
+  }, []);
+
+  /** 核心执行助手轮次（供 send / editAndFork / regenerate 复用） */
+  const runAssistantCycle = useCallback(
+    async (params: {
+      conversationId: string;
+      conversationModel: string;
+      requestModel: string;
+      provider: ProviderId;
+      apiKey: string;
+      system?: string;
+      thinking: { budget_tokens: number } | null;
+      workspaceId?: string | null;
+      workspaceRoot?: string;
+      agentProfileId?: string | null;
+      approvalMode: ApprovalMode;
+      maxRounds?: number;
+      parentMessageId: string | null;
+    }) => {
+      const profile = getAgentProfileById(params.agentProfileId);
+      const kbIds = Array.from(
+        new Set([
+          ...useKnowledgeStore.getState().selectedKbIds,
+          ...(profile?.kbIds ?? []),
+        ]),
+      );
+
+      const enabledTools = await resolveChatTools(useToolsStore.getState().disabled, {
+        allowedBuiltins: profile?.enabledTools,
+        allowedMcpServerIds: profile?.mcpServerIds,
+      });
+
+      const controller = new AbortController();
+      activeAbortController = controller;
+
+      let lastAssistantId: string | null = null;
+      let currentParentId: string | null = params.parentMessageId;
+
+      try {
+        const gen = runChatTurn({
+          provider: params.provider,
+          apiKey: params.apiKey,
+          model: params.requestModel,
+          system: params.system,
+          thinking: params.thinking,
+          maxTokens: resolveMaxTokens(params.provider, params.thinking),
+          tools: enabledTools,
+          maxRounds: params.maxRounds,
+          approvalMode: params.approvalMode,
+          sessionAllowedTools: new Set(useApprovalsStore.getState().sessionAllowedTools),
+          onSessionAllowTool: (toolName) =>
+            useApprovalsStore.getState().allowToolForSession(toolName),
+          requestApproval: (req) => useApprovalsStore.getState().requestApproval(req),
+          workspaceRoot: params.workspaceRoot,
+          workspaceId: params.workspaceId ?? undefined,
+          conversationId: params.conversationId,
+          kbIds,
+          existingArtifacts: () =>
+            useArtifactsStore.getState().getConversationArtifacts(params.conversationId),
+          onArtifactCreated: (artifact) => {
+            useArtifactsStore.getState().upsertLocal(artifact);
+          },
+          onCheckpointCreated: (checkpointId, filePath, diffText) => {
+            useCheckpointsStore.getState().addLocalCheckpoint({
+              id: checkpointId,
+              conversationId: params.conversationId,
+              messageId: lastAssistantId,
+              toolUseId: null,
+              filePath,
+              diffText,
+              existedBefore: true,
+              reverted: false,
+              createdAt: now(),
+            });
+          },
+          onMemorySaved: (entry) => {
+            useMemoriesStore.getState().upsertLocal(entry);
+          },
+          onShellStarted: (runId, command, cwd) => {
+            useApprovalsStore.getState().startShellRun(runId, command, cwd);
+          },
+          onShellFinished: (result) => {
+            useApprovalsStore.getState().finishShellRun(result);
+          },
+          history: () => useChatStore.getState().messages,
+          nextAssistantId: () => uuid(),
+          signal: controller.signal,
+        });
+
+        for await (const ev of gen) {
+          if (ev.type === 'turn_start') {
+            lastAssistantId = ev.messageId;
+          }
+
+          await handleEngineEvent(ev, {
+            parentId: currentParentId,
+            model: params.conversationModel,
+            onToolResult: (tr) => {
+              if (lastAssistantId) {
+                useChatStore.getState().appendContentBlock(lastAssistantId, {
+                  type: 'tool_result',
+                  tool_use_id: tr.tool_use_id,
+                  content: tr.content,
+                  is_error: tr.is_error,
+                });
+              }
+            },
+            onPersist: (blocks, usage) => {
+              const assistantId = lastAssistantId;
+              const convId = params.conversationId;
+              const parentForSave = currentParentId;
+              if (assistantId && convId) {
+                const { content, thinking: t, toolCalls } =
+                  serializeAssistantContent(blocks);
+                void messageApi
+                  .remove(assistantId)
+                  .catch(() => {})
+                  .then(() =>
+                    messageApi.save({
+                      id: assistantId,
+                      conversation_id: convId,
+                      parent_id: parentForSave,
+                      role: 'assistant',
+                      content,
+                      thinking: t,
+                      tool_calls: toolCalls,
+                      tool_results: null,
+                      model: params.conversationModel,
+                      usage: usage ? JSON.stringify(usage) : null,
+                    }),
+                  )
+                  .catch((e) => console.warn('save assistant message failed', e));
+
+                // 自动从文本中的代码块抽取可渲染 Artifacts
+                const markdown = extractTextFromBlocks(blocks);
+                const existing = useArtifactsStore
+                  .getState()
+                  .getConversationArtifacts(convId);
+                const detected = detectArtifactsFromMarkdown(markdown, {
+                  conversationId: convId,
+                  messageId: assistantId,
+                  existingArtifacts: existing,
+                });
+                for (const item of detected) {
+                  void useArtifactsStore
+                    .getState()
+                    .saveArtifact(item)
+                    .catch(() => {});
+                }
+              }
+              if (assistantId) {
+                currentParentId = assistantId;
+              }
+            },
+          });
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          const msg = err instanceof Error ? err.message : String(err);
+          useChatStore.getState().setError(msg);
+        }
+        if (lastAssistantId) {
+          useChatStore
+            .getState()
+            .updateMessage(lastAssistantId, (m) => ({ ...m, streaming: false }));
+        }
+      } finally {
+        activeSending = false;
+        if (activeAbortController === controller) {
+          activeAbortController = null;
+        }
+        useChatStore.getState().setStreaming(false);
         try {
-          const refreshed = await conversationApi.get(conversationId);
+          const refreshed = await conversationApi.get(params.conversationId);
           useConversationsStore.getState().upsert(refreshed);
         } catch {
           // ignore
         }
       }
-    }
+    },
+    [],
+  );
+
+  const send = useCallback(
+    async (opts: SendOptions) => {
+      const text = opts.text.trim();
+      const hasAttachments = Boolean(opts.attachments && opts.attachments.length > 0);
+      if (!text && !hasAttachments) return;
+
+      // 支持 `/compact` 压缩命令
+      if (text === '/compact' || text.startsWith('/compact ')) {
+        const focus = text.slice('/compact'.length).trim() || undefined;
+        await compactConversation(focus);
+        return;
+      }
+
+      if (activeSending) {
+        throw new Error('正在处理上一条消息，请稍候');
+      }
+
+      const chatState = useChatStore.getState();
+      let conversationId = chatState.conversationId;
+      let conv =
+        useConversationsStore
+          .getState()
+          .list.find((c) => c.id === conversationId) ?? null;
+
+      const settings = useSettingsStore.getState();
+      const wsState = useWorkspacesStore.getState();
+      const activeWorkspaceId =
+        opts.workspaceId !== undefined
+          ? opts.workspaceId
+          : (conv?.workspace_id ?? wsState.activeWorkspaceId);
+      const activeWorkspace =
+        wsState.workspaces.find((w) => w.id === activeWorkspaceId) ?? null;
+
+      const activeProfileId =
+        opts.agentProfileId !== undefined
+          ? opts.agentProfileId
+          : (conv?.agent_profile_id ?? useAgentsStore.getState().activeProfileId);
+      const activeProfile = getAgentProfileById(activeProfileId);
+
+      const preferredModel =
+        opts.model ??
+        conv?.model ??
+        activeProfile?.model ??
+        activeWorkspace?.defaultModel ??
+        settings.defaultModel;
+
+      let runtime: ResolvedRuntimeModel;
+      try {
+        runtime = await resolveRuntimeModel(preferredModel);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '未配置 API Key';
+        chatState.setError(msg);
+        throw err;
+      }
+
+      if (
+        runtime.conversationModel !== settings.defaultModel &&
+        !opts.model &&
+        !conv
+      ) {
+        settings.setDefaultModel(runtime.conversationModel);
+      }
+
+      const effectiveApprovalMode: ApprovalMode =
+        opts.approvalMode ??
+        conv?.approval_mode ??
+        activeWorkspace?.approvalMode ??
+        'ask';
+
+      // 2. 确保有当前会话
+      if (!conv) {
+        const created = await conversationApi.create({
+          title: (text || opts.attachments?.[0]?.name || '新会话').slice(0, 20),
+          model: runtime.conversationModel,
+          system_prompt: opts.system ?? null,
+          thinking_enabled: opts.thinkingEnabled ?? settings.defaultThinkingEnabled,
+          thinking_budget:
+            opts.thinkingBudget ??
+            activeProfile?.thinkingBudget ??
+            settings.defaultThinkingBudget,
+          workspace_id: activeWorkspaceId ?? null,
+          agent_profile_id: activeProfileId ?? null,
+          approval_mode: effectiveApprovalMode,
+        });
+        useConversationsStore.getState().upsert(created);
+        useConversationsStore.getState().setCurrent(created.id);
+        useChatStore.getState().setConversation(created.id, []);
+        conversationId = created.id;
+        conv = created;
+      } else if (
+        opts.model ||
+        runtime.conversationModel !== conv.model ||
+        opts.system !== undefined ||
+        opts.thinkingEnabled !== undefined ||
+        opts.thinkingBudget !== undefined ||
+        opts.workspaceId !== undefined ||
+        opts.agentProfileId !== undefined ||
+        opts.approvalMode !== undefined
+      ) {
+        const patch: Parameters<typeof conversationApi.update>[0] = { id: conv.id };
+        if (opts.model || runtime.conversationModel !== conv.model) {
+          patch.model = runtime.conversationModel;
+        }
+        if (opts.system !== undefined) patch.system_prompt = opts.system;
+        if (opts.thinkingEnabled !== undefined) {
+          patch.thinking_enabled = opts.thinkingEnabled;
+        }
+        if (opts.thinkingBudget !== undefined) {
+          patch.thinking_budget = opts.thinkingBudget;
+        }
+        if (opts.workspaceId !== undefined) patch.workspace_id = opts.workspaceId;
+        if (opts.agentProfileId !== undefined) {
+          patch.agent_profile_id = opts.agentProfileId;
+        }
+        if (opts.approvalMode !== undefined) {
+          patch.approval_mode = opts.approvalMode;
+        }
+        await conversationApi.update(patch);
+        const refreshed = await conversationApi.get(conv.id);
+        useConversationsStore.getState().upsert(refreshed);
+        conv = refreshed;
+      }
+
+      activeSending = true;
+      useChatStore.getState().setStreaming(true);
+      useChatStore.getState().setError(null);
+      useChatStore.getState().clearSubagents();
+
+      // 3. 构造并落库 user message（带 parentId 与 attachments）
+      const activeBranchMessages = useChatStore.getState().messages;
+      const parentId =
+        opts.parentId !== undefined
+          ? opts.parentId
+          : (activeBranchMessages[activeBranchMessages.length - 1]?.id ?? null);
+
+      const userBlocks = buildUserContentBlocks(
+        text,
+        opts.attachments,
+        opts.mentions,
+      );
+      const userMsg: ChatMessage = {
+        id: uuid(),
+        parentId,
+        role: 'user',
+        content: userBlocks,
+        attachments: opts.attachments,
+        createdAt: now(),
+      };
+      useChatStore.getState().appendMessage(userMsg);
+      if (conversationId) {
+        await messageApi
+          .save({
+            id: userMsg.id,
+            conversation_id: conversationId,
+            parent_id: parentId,
+            role: 'user',
+            content: JSON.stringify(userMsg.content),
+            thinking: null,
+            tool_calls: null,
+            tool_results: null,
+            attachments: opts.attachments?.length
+              ? JSON.stringify(opts.attachments)
+              : null,
+            model: null,
+            usage: null,
+          })
+          .catch((e) => console.warn('save user message failed', e));
+      }
+
+      const thinkingEnabled = opts.thinkingEnabled ?? Boolean(conv.thinking_enabled);
+      const thinkingBudget =
+        opts.thinkingBudget ??
+        conv.thinking_budget ??
+        activeProfile?.thinkingBudget ??
+        useSettingsStore.getState().defaultThinkingBudget;
+      const thinking =
+        thinkingEnabled && runtime.supportsThinking
+          ? { budget_tokens: thinkingBudget }
+          : null;
+
+      const system = await composeWorkstationSystemPrompt({
+        baseSystem: opts.system ?? conv.system_prompt,
+        workspaceId: activeWorkspaceId,
+        agentProfileId: activeProfileId,
+      });
+
+      await runAssistantCycle({
+        conversationId: conversationId!,
+        conversationModel: runtime.conversationModel,
+        requestModel: runtime.requestModel,
+        provider: runtime.provider,
+        apiKey: runtime.apiKey,
+        system,
+        thinking,
+        workspaceId: activeWorkspaceId,
+        workspaceRoot: activeWorkspace?.rootPath,
+        agentProfileId: activeProfileId,
+        approvalMode: effectiveApprovalMode,
+        maxRounds: opts.maxRounds,
+        parentMessageId: userMsg.id,
+      });
+    },
+    [compactConversation, runAssistantCycle],
+  );
+
+  /** 编辑某条历史用户消息并创建新的对话分支（保留旧分支可切换） */
+  const editAndFork = useCallback(
+    async (messageId: string, newText: string, extraOpts?: Partial<SendOptions>) => {
+      const store = useChatStore.getState();
+      const pool = store.allMessages.length > 0 ? store.allMessages : store.messages;
+      const target = pool.find((m) => m.id === messageId);
+      if (!target || target.role !== 'user') return;
+
+      const idx = store.messages.findIndex((m) => m.id === messageId);
+      const fallbackParent = idx > 0 ? (store.messages[idx - 1]?.id ?? null) : null;
+      const parentId =
+        target.parentId !== undefined ? target.parentId : fallbackParent;
+
+      await send({
+        ...extraOpts,
+        text: newText,
+        attachments: extraOpts?.attachments ?? target.attachments,
+        parentId,
+      });
+    },
+    [send],
+  );
+
+  /** 对指定助手消息重新生成一条兄弟分支回答（可选切换不同模型） */
+  const regenerate = useCallback(
+    async (assistantMessageId: string, overrideModel?: string) => {
+      if (activeSending) {
+        throw new Error('正在处理上一条消息，请稍候');
+      }
+      const chatState = useChatStore.getState();
+      const conversationId = chatState.conversationId;
+      if (!conversationId) return;
+
+      const pool =
+        chatState.allMessages.length > 0 ? chatState.allMessages : chatState.messages;
+      const target = pool.find((m) => m.id === assistantMessageId);
+      if (!target || target.role !== 'assistant') return;
+
+      const activeIdx = chatState.messages.findIndex((m) => m.id === assistantMessageId);
+      const parentUserId =
+        target.parentId !== undefined
+          ? target.parentId
+          : activeIdx > 0
+            ? (chatState.messages[activeIdx - 1]?.id ?? null)
+            : null;
+
+      if (parentUserId) {
+        useChatStore.getState().switchBranch(parentUserId);
+      }
+
+      const conv =
+        useConversationsStore
+          .getState()
+          .list.find((c) => c.id === conversationId) ?? null;
+      const settings = useSettingsStore.getState();
+      const wsState = useWorkspacesStore.getState();
+      const activeWorkspaceId = conv?.workspace_id ?? wsState.activeWorkspaceId;
+      const activeWorkspace =
+        wsState.workspaces.find((w) => w.id === activeWorkspaceId) ?? null;
+      const activeProfileId =
+        conv?.agent_profile_id ?? useAgentsStore.getState().activeProfileId;
+
+      const runtime = await resolveRuntimeModel(
+        overrideModel ?? conv?.model ?? settings.defaultModel,
+      );
+
+      activeSending = true;
+      useChatStore.getState().setStreaming(true);
+      useChatStore.getState().setError(null);
+      useChatStore.getState().clearSubagents();
+
+      const thinkingEnabled = Boolean(conv?.thinking_enabled);
+      const thinkingBudget =
+        conv?.thinking_budget ?? settings.defaultThinkingBudget;
+      const thinking =
+        thinkingEnabled && runtime.supportsThinking
+          ? { budget_tokens: thinkingBudget }
+          : null;
+
+      const system = await composeWorkstationSystemPrompt({
+        baseSystem: conv?.system_prompt,
+        workspaceId: activeWorkspaceId,
+        agentProfileId: activeProfileId,
+      });
+
+      // 确保 history 不把旧 assistant 兄弟带进本轮请求
+      const baseHistory = useChatStore
+        .getState()
+        .messages.filter((m) => m.id !== assistantMessageId);
+      if (parentUserId) {
+        const cutIdx = baseHistory.findIndex((m) => m.id === parentUserId);
+        if (cutIdx >= 0) {
+          useChatStore.setState({ messages: baseHistory.slice(0, cutIdx + 1) });
+        }
+      }
+
+      await runAssistantCycle({
+        conversationId,
+        conversationModel: runtime.conversationModel,
+        requestModel: runtime.requestModel,
+        provider: runtime.provider,
+        apiKey: runtime.apiKey,
+        system,
+        thinking,
+        workspaceId: activeWorkspaceId,
+        workspaceRoot: activeWorkspace?.rootPath,
+        agentProfileId: activeProfileId,
+        approvalMode: conv?.approval_mode ?? activeWorkspace?.approvalMode ?? 'ask',
+        parentMessageId: parentUserId,
+      });
+    },
+    [runAssistantCycle],
+  );
+
+  const switchBranch = useCallback((messageId: string) => {
+    useChatStore.getState().switchBranch(messageId);
   }, []);
 
-  return { send, cancel, isStreaming, error };
+  return {
+    send,
+    cancel,
+    compactConversation,
+    editAndFork,
+    regenerate,
+    switchBranch,
+    isStreaming,
+    error,
+  };
 }
 
 /**
@@ -310,8 +903,10 @@ export function useChat() {
 export async function handleEngineEvent(
   ev: EngineEvent,
   hooks: {
+    parentId?: string | null;
+    model?: string;
     onToolResult: (tr: ToolResult) => void;
-    onPersist: (blocks: ContentBlock[]) => void;
+    onPersist: (blocks: ContentBlock[], usage?: Usage | null) => void;
   },
 ): Promise<void> {
   const store = useChatStore.getState();
@@ -320,6 +915,8 @@ export async function handleEngineEvent(
       // 在 store 里建 assistant 占位
       store.appendMessage({
         id: ev.messageId,
+        ...(hooks.parentId !== undefined ? { parentId: hooks.parentId } : {}),
+        ...(hooks.model ? { model: hooks.model } : {}),
         role: 'assistant',
         content: [],
         streaming: true,
@@ -340,7 +937,7 @@ export async function handleEngineEvent(
           const idx = next.findIndex((b) => b.type === 'text');
           if (idx >= 0) {
             const cur = next[idx];
-            if (cur.type === 'text') {
+            if (cur && cur.type === 'text') {
               next[idx] = { type: 'text', text: cur.text + ev.text };
             }
           }
@@ -361,7 +958,7 @@ export async function handleEngineEvent(
           const idx = next.findIndex((b) => b.type === 'thinking');
           if (idx >= 0) {
             const cur = next[idx];
-            if (cur.type === 'thinking') {
+            if (cur && cur.type === 'thinking') {
               next[idx] = { type: 'thinking', thinking: cur.thinking + ev.thinking };
             }
           }
@@ -371,7 +968,12 @@ export async function handleEngineEvent(
       return;
     }
     case 'tool_use_start': {
-      store.appendContentBlock(ev.messageId, { type: 'tool_use', id: ev.id, name: ev.name, input: {} });
+      store.appendContentBlock(ev.messageId, {
+        type: 'tool_use',
+        id: ev.id,
+        name: ev.name,
+        input: {},
+      });
       return;
     }
     case 'tool_use_end': {
@@ -383,10 +985,30 @@ export async function handleEngineEvent(
       });
       return;
     }
+    case 'subagent_start': {
+      store.setSubagentStart({
+        toolUseId: ev.toolUseId,
+        subagentId: ev.subagentId,
+        task: ev.task,
+        role: ev.role,
+        model: ev.model,
+      });
+      return;
+    }
+    case 'subagent_done': {
+      store.setSubagentDone(ev.toolUseId, {
+        ok: ev.ok,
+        summary: ev.summary,
+        turns: ev.turns,
+      });
+      return;
+    }
     case 'turn_done': {
       store.finalizeMessage(ev.messageId, ev.usage);
-      const msg = store.messages.find((m) => m.id === ev.messageId);
-      if (msg) hooks.onPersist(msg.content);
+      const msg = useChatStore
+        .getState()
+        .messages.find((m) => m.id === ev.messageId);
+      if (msg) hooks.onPersist(msg.content, ev.usage);
       return;
     }
     case 'tool_result': {
@@ -410,11 +1032,12 @@ export async function handleEngineEvent(
       store.setError(ev.message);
       return;
     }
+    case 'tool_approval_required':
+    case 'tool_approval_resolved':
     case 'aborted':
     case 'final_done':
     case 'tool_executing':
     case 'tool_use_delta':
-      // 引擎内部细节,useChat 暂不消费
       return;
   }
 }

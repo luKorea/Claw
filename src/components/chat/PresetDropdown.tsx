@@ -20,10 +20,7 @@ interface Props {
 }
 
 /**
- * v1.3:从 MessageInput 抽出的 [预设] 下拉。
- *
- * 只负责"展示 + 选择",不负责"拿到 prompts / 写 system_prompt";
- * 由 MessageInput 通过 props 注入,保持组件纯净。
+ * 提示词预设选择器（集成于 2-Tier Composer 底栏右侧）
  */
 export function PresetDropdown({ presets, disabled, onApply }: Props) {
   return (
@@ -34,22 +31,22 @@ export function PresetDropdown({ presets, disabled, onApply }: Props) {
             <Button
               size="icon-sm"
               variant="ghost"
-              className="size-8 shrink-0"
+              className="size-7 shrink-0 rounded-lg text-muted-foreground hover:text-foreground"
               aria-label="应用提示词预设"
               disabled={disabled}
             >
-              <SparklesIcon className="size-4" />
+              <SparklesIcon className="size-3.5" />
             </Button>
           </DropdownMenuTrigger>
         </TooltipTrigger>
         <TooltipContent>应用提示词预设</TooltipContent>
       </Tooltip>
-      <DropdownMenuContent align="start" className="w-64 max-h-80">
+      <DropdownMenuContent align="end" className="max-h-80 w-64">
         <DropdownMenuLabel>提示词预设</DropdownMenuLabel>
         <DropdownMenuSeparator />
         {presets.length === 0 && (
           <div className="px-2 py-3 text-xs text-muted-foreground">
-            暂无预设,在「设置 → 提示词」中新建
+            暂无预设，在「设置 → 提示词」中新建
           </div>
         )}
         {presets.map((p) => (

@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { tauriInvoke } from '@/lib/tauri-bridge';
 
 import { isStaticProviderId, type ProviderId, type StaticProviderId } from '@/types/providers';
 import type { CustomProviderProtocol } from '@/stores/customProviders';
@@ -14,12 +14,12 @@ export interface ApiKeyStatus {
  * 旧版本 Keychain 状态需用户显式调用 syncApiKeyStatus 导入。
  */
 export async function getApiKeyStatus(provider: ProviderId): Promise<ApiKeyStatus> {
-  return invoke<ApiKeyStatus>('get_api_key_status', { provider });
+  return tauriInvoke<ApiKeyStatus>('get_api_key_status', { provider });
 }
 
 /** 一次性读取所有内置 Provider 的 Key 配置状态。 */
 export async function listApiKeyStatuses(): Promise<Partial<Record<StaticProviderId, ApiKeyStatus>>> {
-  const statuses = await invoke<Record<string, ApiKeyStatus>>('list_api_key_statuses');
+  const statuses = await tauriInvoke<Record<string, ApiKeyStatus>>('list_api_key_statuses');
   return Object.fromEntries(
     Object.entries(statuses).filter(([provider]) => isStaticProviderId(provider)),
   ) as Partial<Record<StaticProviderId, ApiKeyStatus>>;
@@ -30,19 +30,19 @@ export async function listApiKeyStatuses(): Promise<Partial<Record<StaticProvide
  * 会读取一次系统 Keychain,仅用于用户手动迁移旧版本已保存的 Key。
  */
 export async function syncApiKeyStatus(provider: ProviderId): Promise<ApiKeyStatus> {
-  return invoke<ApiKeyStatus>('sync_api_key_status', { provider });
+  return tauriInvoke<ApiKeyStatus>('sync_api_key_status', { provider });
 }
 
 /**
  * 设置某 provider 的 API Key(写入本机 SQLite 配置文件)。
  */
 export async function setApiKey(provider: ProviderId, apiKey: string): Promise<void> {
-  return invoke('set_api_key', { provider, apiKey });
+  return tauriInvoke('set_api_key', { provider, apiKey });
 }
 
 /** 删除某 provider 的 API Key */
 export async function deleteApiKey(provider: ProviderId): Promise<void> {
-  return invoke('delete_api_key', { provider });
+  return tauriInvoke('delete_api_key', { provider });
 }
 
 /**
@@ -50,12 +50,12 @@ export async function deleteApiKey(provider: ProviderId): Promise<void> {
  * 警告:返回的明文 Key 仅用于当前请求,不应在前端持久化。
  */
 export async function getApiKey(provider: ProviderId): Promise<string> {
-  return invoke<string>('get_api_key', { provider });
+  return tauriInvoke<string>('get_api_key', { provider });
 }
 
 /** 启动时调用,从本机配置列出所有已配置 key 的静态 provider id(供设置面板显示) */
 export async function listConfiguredProviders(): Promise<StaticProviderId[]> {
-  const list = await invoke<string[]>('list_configured_providers');
+  const list = await tauriInvoke<string[]>('list_configured_providers');
   // 防御性过滤:后端只返回已知 provider,但前端不能完全信任
   return list.filter((p): p is StaticProviderId => isStaticProviderId(p));
 }
@@ -69,7 +69,7 @@ export async function listProviderModels(
   provider: StaticProviderId,
   apiKey: string,
 ): Promise<string[]> {
-  return invoke<string[]>('list_provider_models', { provider, apiKey });
+  return tauriInvoke<string[]>('list_provider_models', { provider, apiKey });
 }
 
 export interface ListCustomProviderModelsInput {
@@ -82,5 +82,5 @@ export interface ListCustomProviderModelsInput {
 export async function listCustomProviderModels(
   input: ListCustomProviderModelsInput,
 ): Promise<string[]> {
-  return invoke<string[]>('list_custom_provider_models', { input });
+  return tauriInvoke<string[]>('list_custom_provider_models', { input });
 }

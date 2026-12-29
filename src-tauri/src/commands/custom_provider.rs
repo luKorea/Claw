@@ -43,9 +43,10 @@ pub struct CustomProviderModelsInput {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
 pub enum CustomProviderProtocol {
+    #[serde(rename = "openai-compatible", alias = "open-ai-compatible")]
     OpenAiCompatible,
+    #[serde(rename = "anthropic-compatible")]
     AnthropicCompatible,
 }
 
@@ -734,6 +735,7 @@ fn data_payload(block: &str) -> Option<String> {
 #[derive(Default)]
 struct OaiParseState {
     tool_acc: HashMap<i64, OaiToolAcc>,
+    pending_stop_reason: Option<String>,
 }
 
 #[derive(Default)]
@@ -795,6 +797,28 @@ fn text_from_content(value: &Value) -> String {
         .unwrap_or_default()
 }
 
+fn oai_usage_from_value(usage: &Value) -> MiniMaxUsage {
+    MiniMaxUsage {
+        input_tokens: usage
+            .get("prompt_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        output_tokens: usage
+            .get("completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        reasoning_tokens: usage
+            .pointer("/completion_tokens_details/reasoning_tokens")
+            .or_else(|| usage.get("reasoning_tokens"))
+            .and_then(Value::as_u64),
+        cache_read_input_tokens: usage
+            .get("cache_read_input_tokens")
+            .or_else(|| usage.pointer("/prompt_tokens_details/cached_tokens"))
+            .and_then(Value::as_u64),
+        cache_creation_input_tokens: None,
+    }
+}
+
 fn parse_openai_non_stream(value: &Value) -> Vec<MiniMaxStreamEvent> {
     let mut events = Vec::new();
     let message = value.pointer("/choices/0/message").unwrap_or(&Value::Null);
@@ -849,22 +873,9 @@ fn parse_openai_non_stream(value: &Value) -> Vec<MiniMaxStreamEvent> {
         }
     }
 
-    if let Some(usage) = value.get("usage") {
+    if let Some(usage) = value.get("usage").filter(|u| u.is_object()) {
         events.push(MiniMaxStreamEvent::Usage {
-            usage: MiniMaxUsage {
-                input_tokens: usage
-                    .get("prompt_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                output_tokens: usage
-                    .get("completion_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                cache_read_input_tokens: usage
-                    .get("cache_read_input_tokens")
-                    .and_then(Value::as_u64),
-                cache_creation_input_tokens: None,
-            },
+            usage: oai_usage_from_value(usage),
         });
     }
 
@@ -923,7 +934,7 @@ fn parse_anthropic_non_stream(value: &Value) -> Vec<MiniMaxStreamEvent> {
         }
     }
 
-    if let Some(usage) = value.get("usage") {
+    if let Some(usage) = value.get("usage").filter(|u| u.is_object()) {
         events.push(MiniMaxStreamEvent::Usage {
             usage: MiniMaxUsage {
                 input_tokens: usage
@@ -934,6 +945,7 @@ fn parse_anthropic_non_stream(value: &Value) -> Vec<MiniMaxStreamEvent> {
                     .get("output_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
+                reasoning_tokens: usage.get("reasoning_tokens").and_then(Value::as_u64),
                 cache_read_input_tokens: usage
                     .get("cache_read_input_tokens")
                     .and_then(Value::as_u64),
@@ -973,7 +985,9 @@ fn parse_oai_sse_block(state: &mut OaiParseState, block: &str) -> Vec<MiniMaxStr
     let Some(data) = data_payload(block) else {
         if block.lines().any(|line| line.trim() == "data: [DONE]") {
             let mut events = flush_oai_tools(state);
-            events.push(MiniMaxStreamEvent::Done { stop_reason: None });
+            events.push(MiniMaxStreamEvent::Done {
+                stop_reason: state.pending_stop_reason.take(),
+            });
             return events;
         }
         return Vec::new();
@@ -983,22 +997,10 @@ fn parse_oai_sse_block(state: &mut OaiParseState, block: &str) -> Vec<MiniMaxStr
     };
     let mut events = Vec::new();
 
-    if let Some(usage) = value.get("usage") {
+    // OpenAI / NewAPI 中间 chunk 常返回 `"usage": null`，仅在对象存在时产出 Usage。
+    if let Some(usage) = value.get("usage").filter(|u| u.is_object()) {
         events.push(MiniMaxStreamEvent::Usage {
-            usage: MiniMaxUsage {
-                input_tokens: usage
-                    .get("prompt_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                output_tokens: usage
-                    .get("completion_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                cache_read_input_tokens: usage
-                    .get("cache_read_input_tokens")
-                    .and_then(Value::as_u64),
-                cache_creation_input_tokens: None,
-            },
+            usage: oai_usage_from_value(usage),
         });
     }
 
@@ -1014,11 +1016,14 @@ fn parse_oai_sse_block(state: &mut OaiParseState, block: &str) -> Vec<MiniMaxStr
                 });
             }
         }
-        if let Some(thinking) = delta.get("reasoning_content").and_then(Value::as_str) {
-            if !thinking.is_empty() {
-                events.push(MiniMaxStreamEvent::ThinkingDelta {
-                    thinking: thinking.to_string(),
-                });
+        for field in ["reasoning_content", "reasoning", "thinking"] {
+            if let Some(thinking) = delta.get(field).and_then(Value::as_str) {
+                if !thinking.is_empty() {
+                    events.push(MiniMaxStreamEvent::ThinkingDelta {
+                        thinking: thinking.to_string(),
+                    });
+                    break;
+                }
             }
         }
         if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
@@ -1057,10 +1062,10 @@ fn parse_oai_sse_block(state: &mut OaiParseState, block: &str) -> Vec<MiniMaxStr
             }
         }
         if let Some(stop_reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            // 先 flush 工具调用并暂存 stop_reason，不提前发 Done，
+            // 以便继续接收 stream_options.include_usage 尾部独立 usage chunk，再于 [DONE] / EOF 发出 Done。
             events.extend(flush_oai_tools(state));
-            events.push(MiniMaxStreamEvent::Done {
-                stop_reason: Some(stop_reason.to_string()),
-            });
+            state.pending_stop_reason = Some(stop_reason.to_string());
         }
     }
 
@@ -1257,8 +1262,24 @@ async fn stream_custom_request(
         }
     }
 
+    let remaining_tools = flush_oai_tools(&mut oai_state);
+    if !remaining_tools.is_empty() {
+        observe_and_send_events(on_event, remaining_tools, outcome, emit_done, false)?;
+    }
+
+    let final_stop_reason = oai_state
+        .pending_stop_reason
+        .take()
+        .or_else(|| outcome.stop_reason.clone());
+    outcome.stop_reason = final_stop_reason.clone();
+
     if emit_done {
-        send_event(on_event, MiniMaxStreamEvent::Done { stop_reason: None })?;
+        send_event(
+            on_event,
+            MiniMaxStreamEvent::Done {
+                stop_reason: final_stop_reason,
+            },
+        )?;
     }
     Ok(())
 }
@@ -1413,20 +1434,21 @@ async fn stream_custom_inner(
         }
         CustomProviderStreamMode::Auto => {
             let primary_result = auto_custom_request(input, on_event, &client, &base_url).await;
-            if primary_result.is_err() && !is_custom_stream_cancelled(&input.request_id)? {
-                if let Some(fallback_input) = protocol_fallback_input(input) {
-                    let primary_error = primary_result.unwrap_err();
-                    auto_custom_request(&fallback_input, on_event, &client, &base_url)
-                        .await
-                        .map_err(|fallback_error| {
-                            AppError::Other(format!(
-                                "Custom provider protocol fallback failed. Primary {}: {primary_error}; fallback {}: {fallback_error}",
-                                protocol_to_db(input.protocol),
-                                protocol_to_db(fallback_input.protocol),
-                            ))
-                        })?;
-                } else {
-                    primary_result?;
+            if let Err(primary_error) = primary_result {
+                if !is_custom_stream_cancelled(&input.request_id)? {
+                    if let Some(fallback_input) = protocol_fallback_input(input) {
+                        auto_custom_request(&fallback_input, on_event, &client, &base_url)
+                            .await
+                            .map_err(|fallback_error| {
+                                AppError::Other(format!(
+                                    "Custom provider protocol fallback failed. Primary {}: {primary_error}; fallback {}: {fallback_error}",
+                                    protocol_to_db(input.protocol),
+                                    protocol_to_db(fallback_input.protocol),
+                                ))
+                            })?;
+                    } else {
+                        return Err(primary_error);
+                    }
                 }
             }
         }
@@ -1986,23 +2008,29 @@ mod tests {
     #[test]
     fn parses_openai_text_usage_and_done() {
         let mut state = OaiParseState::default();
-        let events = parse_oai_sse_block(
+        let mut events = parse_oai_sse_block(
             &mut state,
-            r#"data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#,
+            r#"data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}],"usage":null}"#,
         );
+        events.extend(parse_oai_sse_block(
+            &mut state,
+            r#"data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":1},"completion_tokens_details":{"reasoning_tokens":4}}}"#,
+        ));
+        events.extend(parse_oai_sse_block(&mut state, "data: [DONE]"));
         assert_eq!(
             events,
             vec![
+                MiniMaxStreamEvent::TextDelta {
+                    text: "OK".to_string(),
+                },
                 MiniMaxStreamEvent::Usage {
                     usage: MiniMaxUsage {
                         input_tokens: 3,
-                        output_tokens: 1,
-                        cache_read_input_tokens: None,
+                        output_tokens: 5,
+                        reasoning_tokens: Some(4),
+                        cache_read_input_tokens: Some(1),
                         cache_creation_input_tokens: None,
                     }
-                },
-                MiniMaxStreamEvent::TextDelta {
-                    text: "OK".to_string(),
                 },
                 MiniMaxStreamEvent::Done {
                     stop_reason: Some("stop".to_string()),
@@ -2108,10 +2136,11 @@ data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","
     #[test]
     fn parses_openai_tool_calls() {
         let mut state = OaiParseState::default();
-        let events = parse_oai_sse_block(
+        let mut events = parse_oai_sse_block(
             &mut state,
-            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read_file","arguments":"{\"path\":\"/tmp/a\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read_file","arguments":"{\"path\":\"/tmp/a\"}"}}]},"finish_reason":"tool_calls"}],"usage":null}"#,
         );
+        events.extend(parse_oai_sse_block(&mut state, "data: [DONE]"));
         assert_eq!(
             events,
             vec![
@@ -2262,6 +2291,20 @@ data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","
                 .await
                 .unwrap();
         assert!(key.is_none());
+    }
+
+    #[test]
+    fn custom_provider_protocol_serde_uses_openai_compatible_wire_name() {
+        let parsed: CustomProviderProtocol =
+            serde_json::from_str("\"openai-compatible\"").unwrap();
+        assert_eq!(parsed, CustomProviderProtocol::OpenAiCompatible);
+        assert_eq!(
+            serde_json::to_string(&CustomProviderProtocol::OpenAiCompatible).unwrap(),
+            "\"openai-compatible\""
+        );
+        let legacy: CustomProviderProtocol =
+            serde_json::from_str("\"open-ai-compatible\"").unwrap();
+        assert_eq!(legacy, CustomProviderProtocol::OpenAiCompatible);
     }
 
     #[test]

@@ -1,26 +1,41 @@
 import { useCallback, useEffect, useMemo } from 'react';
 
+import { useArtifactsStore } from '@/stores/artifacts';
+import { useCheckpointsStore } from '@/stores/checkpoints';
 import { useConversationsStore } from '@/stores/conversations';
 import { useChatStore } from '@/stores/chat';
 import { useSettingsStore } from '@/stores/settings';
 
 import { conversationApi, messageApi } from '@/lib/db';
 
-import type { ContentBlock } from '@/types/claude';
-import type { ChatMessage } from '@/types/claude';
-import type { Conversation, Message } from '@/types/conversation';
-import type { UpdateConversationInput } from '@/types/conversation';
+import type { ChatMessage, ContentBlock, Usage } from '@/types/claude';
+import type { Conversation, Message, UpdateConversationInput } from '@/types/conversation';
+import type { ApprovalMode, Attachment } from '@/types/workstation';
+
+function safeParseJson<T>(raw: string | null | undefined): T | undefined {
+  if (!raw) return undefined;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
- * 把后端 Message 还原成 ChatMessage
+ * 把后端 Message 还原成 ChatMessage（保留 parentId / attachments / usage）
  */
 function restoreMessage(m: Message): ChatMessage {
-  const content = JSON.parse(m.content) as ContentBlock[];
+  const content = safeParseJson<ContentBlock[]>(m.content) ?? [];
+  const attachments = safeParseJson<Attachment[]>(m.attachments);
+  const usage = safeParseJson<Usage>(m.usage);
   return {
     id: m.id,
+    parentId: m.parent_id,
     role: m.role as ChatMessage['role'],
     content,
     model: m.model ?? undefined,
+    ...(attachments ? { attachments } : {}),
+    ...(usage ? { usage } : {}),
     createdAt: m.created_at,
   };
 }
@@ -34,6 +49,11 @@ function toLocalConversationPatch(input: UpdateConversationInput): Partial<Conve
     patch.thinking_enabled = input.thinking_enabled ? 1 : 0;
   }
   if (input.thinking_budget !== undefined) patch.thinking_budget = input.thinking_budget;
+  if (input.workspace_id !== undefined) patch.workspace_id = input.workspace_id;
+  if (input.agent_profile_id !== undefined) patch.agent_profile_id = input.agent_profile_id;
+  if (input.approval_mode !== undefined) patch.approval_mode = input.approval_mode;
+  if (input.pinned !== undefined) patch.pinned = input.pinned ? 1 : 0;
+  if (input.tags !== undefined) patch.tags = input.tags;
   return patch;
 }
 
@@ -92,12 +112,21 @@ export function useConversations() {
       setCurrentStore(id);
       const messages = await messageApi.list(id);
       setChatConversation(id, messages.map(restoreMessage));
+      // 懒加载该会话的 Artifacts 与 FileCheckpoints（忽略失败以免影响切换）
+      void useArtifactsStore.getState().loadForConversation(id).catch(() => {});
+      void useCheckpointsStore.getState().loadForConversation(id).catch(() => {});
     },
     [list, setCurrentStore, setChatConversation],
   );
 
   const createNew = useCallback(
-    async (params?: { model?: string; systemPrompt?: string | null }) => {
+    async (params?: {
+      model?: string;
+      systemPrompt?: string | null;
+      workspaceId?: string | null;
+      agentProfileId?: string | null;
+      approvalMode?: ApprovalMode;
+    }) => {
       const model = params?.model ?? defaultModel;
       const title = '新会话';
       const conv = await conversationApi.create({
@@ -106,6 +135,13 @@ export function useConversations() {
         system_prompt: params?.systemPrompt ?? null,
         thinking_enabled: false,
         thinking_budget: null,
+        ...(params?.workspaceId !== undefined ? { workspace_id: params.workspaceId } : {}),
+        ...(params?.agentProfileId !== undefined
+          ? { agent_profile_id: params.agentProfileId }
+          : {}),
+        ...(params?.approvalMode !== undefined
+          ? { approval_mode: params.approvalMode }
+          : {}),
       });
       upsertStore(conv);
       setCurrentStore(conv.id);

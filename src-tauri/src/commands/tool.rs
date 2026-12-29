@@ -1,10 +1,25 @@
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use ignore::overrides::OverrideBuilder;
+use ignore::WalkBuilder;
+use quick_xml::events::Event as XmlEvent;
+use quick_xml::Reader as XmlReader;
+use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
+use similar::TextDiff;
+use sqlx::SqlitePool;
 use tauri::AppHandle;
 use tauri_plugin_dialog::DialogExt;
 
+use crate::db;
 use crate::error::{AppError, AppResult};
+
+const MAX_ATTACHMENT_EXTRACT_CHARS: usize = 120_000;
+const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_TREE_NODES: usize = 2_000;
+const MAX_GIT_DIFF_BYTES: usize = 200 * 1024;
 
 /// 把 path canonicalize 后,断言它落在 allowed_roots 任一根目录下。
 /// **公开**给单元测试,生产 `safe_resolve` 用默认 5 个系统目录;测试可注入 tempfile 路径。
@@ -34,7 +49,11 @@ fn safe_resolve_with_context(
     ensure_allowed(canonical, allowed_roots)
 }
 
-fn expand_path_alias_with(path: &str, home_dir: Option<&Path>, username: Option<&str>) -> PathBuf {
+pub(crate) fn expand_path_alias_with(
+    path: &str,
+    home_dir: Option<&Path>,
+    username: Option<&str>,
+) -> PathBuf {
     let trimmed = path.trim();
     let Some(home_dir) = home_dir else {
         return PathBuf::from(trimmed);
@@ -131,7 +150,7 @@ pub(crate) fn safe_resolve_for_write_with(
 
 /// 工具执行时允许访问的根目录白名单。
 /// 优先取用户在设置中选定的目录；否则仅允许 $HOME / $DESKTOP / $DOCUMENT / $DOWNLOAD / $TEMP
-fn allowed_roots() -> Vec<PathBuf> {
+pub(crate) fn allowed_roots() -> Vec<PathBuf> {
     [
         dirs::home_dir(),
         dirs::desktop_dir(),
@@ -144,6 +163,21 @@ fn allowed_roots() -> Vec<PathBuf> {
     .collect()
 }
 
+fn allowed_roots_with_workspace(workspace_root: Option<&str>) -> Vec<PathBuf> {
+    let mut roots = allowed_roots();
+    if let Some(ws) = workspace_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded = expand_path_alias_with(
+            ws,
+            dirs::home_dir().as_deref(),
+            current_username().as_deref(),
+        );
+        if expanded.is_dir() {
+            roots.push(expanded);
+        }
+    }
+    roots
+}
+
 fn safe_resolve(path: &str) -> AppResult<PathBuf> {
     safe_resolve_with(path, &allowed_roots())
 }
@@ -151,6 +185,29 @@ fn safe_resolve(path: &str) -> AppResult<PathBuf> {
 fn safe_resolve_for_write(path: &str) -> AppResult<PathBuf> {
     safe_resolve_for_write_with(path, &allowed_roots())
 }
+
+/// 解析读取/遍历用根目录（支持工作区路径与默认白名单）
+fn resolve_existing_dir(root_path: &str) -> AppResult<PathBuf> {
+    let expanded = expand_path_alias_with(
+        root_path,
+        dirs::home_dir().as_deref(),
+        current_username().as_deref(),
+    );
+    let canonical = expanded
+        .canonicalize()
+        .map_err(|e| AppError::InvalidInput(format!("目录路径无效: {e}")))?;
+    if !canonical.is_dir() {
+        return Err(AppError::InvalidInput(format!(
+            "目标不是目录: {}",
+            canonical.display()
+        )));
+    }
+    Ok(canonical)
+}
+
+// =========================================================================
+// 1. Legacy Commands (100% backwards-compatible)
+// =========================================================================
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ReadFileResult {
@@ -270,10 +327,1226 @@ pub async fn pick_directory(app: AppHandle) -> AppResult<Option<String>> {
     }))
 }
 
+// =========================================================================
+// 2. Claw 2.0 File Patch & Checkpoints
+// =========================================================================
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditFilePatchInput {
+    pub path: String,
+    pub target: String,
+    pub replacement: String,
+    #[serde(default)]
+    pub replace_all: bool,
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default)]
+    pub tool_use_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditFilePatchResult {
+    pub path: String,
+    pub checkpoint_id: String,
+    pub diff: String,
+    pub replacements: usize,
+    pub bytes_written: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevertCheckpointResult {
+    pub checkpoint_id: String,
+    pub path: String,
+    pub restored: bool,
+    pub deleted_new_file: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileCheckpoint {
+    pub id: String,
+    pub conversation_id: Option<String>,
+    pub message_id: Option<String>,
+    pub tool_use_id: Option<String>,
+    pub file_path: String,
+    pub diff_text: String,
+    pub existed_before: bool,
+    pub reverted: bool,
+    pub created_at: i64,
+}
+
+async fn atomic_write_file(target: &Path, content: &str) -> AppResult<()> {
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let tmp_name = format!(
+        ".claw_tmp_{}_{}",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("patch"),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = target
+        .parent()
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| PathBuf::from(&tmp_name));
+
+    tokio::fs::write(&tmp_path, content).await?;
+    match tokio::fs::rename(&tmp_path, target).await {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            tokio::fs::write(target, content).await?;
+            Ok(())
+        }
+    }
+}
+
+pub async fn edit_file_patch_in_pool(
+    pool: &SqlitePool,
+    input: EditFilePatchInput,
+    roots: &[PathBuf],
+) -> AppResult<EditFilePatchResult> {
+    // 若传入了相对路径且提供了 workspace_root，则自动基于 workspace_root 拼接
+    let candidate_path = {
+        let p = Path::new(input.path.trim());
+        if !p.is_absolute() {
+            if let Some(ws) = input
+                .workspace_root
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                PathBuf::from(ws).join(p).to_string_lossy().to_string()
+            } else {
+                input.path.clone()
+            }
+        } else {
+            input.path.clone()
+        }
+    };
+
+    let resolved = safe_resolve_for_write_with(&candidate_path, roots)?;
+    let existed_before = resolved.exists();
+
+    let (before_opt, after, replacements) = if existed_before {
+        let before = tokio::fs::read_to_string(&resolved)
+            .await
+            .map_err(|e| AppError::InvalidInput(format!("读取待修改文件失败: {e}")))?;
+
+        if input.target.is_empty() {
+            (Some(before), input.replacement.clone(), 1usize)
+        } else {
+            let count = before.matches(&input.target).count();
+            if count == 0 {
+                return Err(AppError::InvalidInput(
+                    "未在目标文件中找到匹配的 target 片段，请确认上下文是否一致".into(),
+                ));
+            }
+            if !input.replace_all && count > 1 {
+                return Err(AppError::InvalidInput(format!(
+                    "target 片段在文件中匹配了 {count} 处，请增加上下文或启用 replaceAll"
+                )));
+            }
+            let updated = if input.replace_all {
+                before.replace(&input.target, &input.replacement)
+            } else {
+                before.replacen(&input.target, &input.replacement, 1)
+            };
+            let actual_replacements = if input.replace_all { count } else { 1 };
+            (Some(before), updated, actual_replacements)
+        }
+    } else {
+        if !input.target.is_empty() {
+            return Err(AppError::InvalidInput(format!(
+                "目标文件不存在且 target 非空: {}",
+                resolved.display()
+            )));
+        }
+        (None, input.replacement.clone(), 1usize)
+    };
+
+    let filename = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let before_for_diff = before_opt.as_deref().unwrap_or("");
+    let diff = TextDiff::from_lines(before_for_diff, &after)
+        .unified_diff()
+        .context_radius(3)
+        .header(&format!("a/{filename}"), &format!("b/{filename}"))
+        .to_string();
+
+    let checkpoint_id = format!("chk_{}", uuid::Uuid::new_v4().simple());
+    let now = chrono::Utc::now().timestamp_millis();
+    let file_path_str = resolved.to_string_lossy().to_string();
+
+    // 写入磁盘前先落库 checkpoint，确保任何写入异常皆有快照记录
+    sqlx::query(
+        "INSERT INTO file_checkpoints
+         (id, conversation_id, message_id, tool_use_id, file_path, before_content, after_content,
+          diff_text, existed_before, reverted, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10)",
+    )
+    .bind(&checkpoint_id)
+    .bind(&input.conversation_id)
+    .bind(&input.message_id)
+    .bind(&input.tool_use_id)
+    .bind(&file_path_str)
+    .bind(&before_opt)
+    .bind(&after)
+    .bind(&diff)
+    .bind(if existed_before { 1_i64 } else { 0_i64 })
+    .bind(now)
+    .execute(pool)
+    .await?;
+
+    atomic_write_file(&resolved, &after).await?;
+
+    Ok(EditFilePatchResult {
+        path: file_path_str,
+        checkpoint_id,
+        diff,
+        replacements,
+        bytes_written: after.len() as u64,
+    })
+}
+
+pub async fn revert_file_checkpoint_in_pool(
+    pool: &SqlitePool,
+    checkpoint_id: &str,
+) -> AppResult<RevertCheckpointResult> {
+    let row = sqlx::query_as::<_, (String, Option<String>, i64)>(
+        "SELECT file_path, before_content, existed_before
+         FROM file_checkpoints
+         WHERE id = ?1",
+    )
+    .bind(checkpoint_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("file checkpoint {checkpoint_id}")))?;
+
+    let (file_path, before_content, existed_before) = row;
+    let path = PathBuf::from(&file_path);
+    if has_parent_dir(&path) {
+        return Err(AppError::InvalidInput("checkpoint 路径非法".into()));
+    }
+
+    let (restored, deleted_new_file) = if existed_before != 0 {
+        let restore_text = before_content.unwrap_or_default();
+        atomic_write_file(&path, &restore_text).await?;
+        (true, false)
+    } else if path.exists() {
+        tokio::fs::remove_file(&path).await?;
+        (true, true)
+    } else {
+        (true, false)
+    };
+
+    sqlx::query("UPDATE file_checkpoints SET reverted = 1 WHERE id = ?1")
+        .bind(checkpoint_id)
+        .execute(pool)
+        .await?;
+
+    Ok(RevertCheckpointResult {
+        checkpoint_id: checkpoint_id.to_string(),
+        path: file_path,
+        restored,
+        deleted_new_file,
+    })
+}
+
+pub async fn list_file_checkpoints_in_pool(
+    pool: &SqlitePool,
+    conversation_id: &str,
+) -> AppResult<Vec<FileCheckpoint>> {
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+        ),
+    >(
+        "SELECT id, conversation_id, message_id, tool_use_id, file_path, diff_text,
+                existed_before, reverted, created_at
+         FROM file_checkpoints
+         WHERE conversation_id = ?1
+         ORDER BY created_at DESC",
+    )
+    .bind(conversation_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(
+            |(
+                id,
+                conversation_id,
+                message_id,
+                tool_use_id,
+                file_path,
+                diff_text,
+                existed_before,
+                reverted,
+                created_at,
+            )| FileCheckpoint {
+                id,
+                conversation_id,
+                message_id,
+                tool_use_id,
+                file_path,
+                diff_text,
+                existed_before: existed_before != 0,
+                reverted: reverted != 0,
+                created_at,
+            },
+        )
+        .collect())
+}
+
+#[tauri::command]
+pub async fn edit_file_patch(input: EditFilePatchInput) -> AppResult<EditFilePatchResult> {
+    let pool = db::pool()?;
+    let roots = allowed_roots_with_workspace(input.workspace_root.as_deref());
+    edit_file_patch_in_pool(&pool, input, &roots).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn revert_file_checkpoint(checkpoint_id: String) -> AppResult<RevertCheckpointResult> {
+    let pool = db::pool()?;
+    revert_file_checkpoint_in_pool(&pool, &checkpoint_id).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn list_file_checkpoints(conversation_id: String) -> AppResult<Vec<FileCheckpoint>> {
+    let pool = db::pool()?;
+    list_file_checkpoints_in_pool(&pool, &conversation_id).await
+}
+
+// =========================================================================
+// 3. Grep Search, Find Files, File Tree
+// =========================================================================
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrepSearchInput {
+    pub pattern: String,
+    pub root_path: String,
+    #[serde(default)]
+    pub glob: Option<String>,
+    #[serde(default)]
+    pub case_sensitive: Option<bool>,
+    #[serde(default)]
+    pub max_results: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrepMatch {
+    pub path: String,
+    pub line_number: usize,
+    pub line_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrepSearchResult {
+    pub root_path: String,
+    pub matches: Vec<GrepMatch>,
+    pub truncated: bool,
+}
+
+pub fn grep_search_sync(input: GrepSearchInput) -> AppResult<GrepSearchResult> {
+    let pattern = input.pattern.trim();
+    if pattern.is_empty() {
+        return Err(AppError::InvalidInput("搜索 pattern 不能为空".into()));
+    }
+    let root = resolve_existing_dir(&input.root_path)?;
+    let case_sensitive = input.case_sensitive.unwrap_or(false);
+    let max_results = input.max_results.unwrap_or(200).clamp(1, 2000);
+
+    let regex = RegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .build()
+        .map_err(|e| AppError::InvalidInput(format!("正则表达式无效: {e}")))?;
+
+    let mut builder = WalkBuilder::new(&root);
+    builder
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .max_filesize(Some(MAX_GREP_FILE_BYTES));
+
+    let mut overrides = OverrideBuilder::new(&root);
+    let _ = overrides.add("!.git/**");
+    let _ = overrides.add("!node_modules/**");
+    let _ = overrides.add("!target/**");
+    if let Some(glob_str) = input.glob.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        for piece in glob_str.split(',') {
+            let trimmed = piece.trim();
+            if !trimmed.is_empty() {
+                overrides
+                    .add(trimmed)
+                    .map_err(|e| AppError::InvalidInput(format!("glob 规则无效: {e}")))?;
+            }
+        }
+    }
+    if let Ok(built_overrides) = overrides.build() {
+        builder.overrides(built_overrides);
+    }
+
+    let mut matches = Vec::new();
+    let mut truncated = false;
+
+    for entry_res in builder.build() {
+        let Ok(entry) = entry_res else { continue };
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        // 跳过二进制文件
+        if bytes.iter().take(8192).any(|&b| b == 0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .to_string();
+
+        for (idx, line) in text.lines().enumerate() {
+            if regex.is_match(line) {
+                if matches.len() >= max_results {
+                    truncated = true;
+                    break;
+                }
+                let line_text: String = line.chars().take(400).collect();
+                matches.push(GrepMatch {
+                    path: rel.clone(),
+                    line_number: idx + 1,
+                    line_text,
+                });
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+
+    Ok(GrepSearchResult {
+        root_path: root.to_string_lossy().to_string(),
+        matches,
+        truncated,
+    })
+}
+
+#[tauri::command]
+pub async fn grep_search(input: GrepSearchInput) -> AppResult<GrepSearchResult> {
+    tokio::task::spawn_blocking(move || grep_search_sync(input))
+        .await
+        .map_err(|e| AppError::Other(format!("grep_search task failed: {e}")))?
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindFilesInput {
+    pub pattern: String,
+    pub root_path: String,
+    #[serde(default)]
+    pub max_results: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundFile {
+    pub path: String,
+    pub relative_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindFilesResult {
+    pub root_path: String,
+    pub files: Vec<FoundFile>,
+    pub truncated: bool,
+}
+
+fn glob_to_regex(pattern: &str) -> Option<regex::Regex> {
+    let mut re = String::from("(?i)");
+    let has_slash = pattern.contains('/');
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    if !has_slash {
+        re.push_str("(^|/)");
+    } else {
+        re.push('^');
+    }
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    re.push_str(".*");
+                    i += 2;
+                    if i < chars.len() && chars[i] == '/' {
+                        re.push_str("/?");
+                        i += 1;
+                    }
+                } else {
+                    re.push_str("[^/]*");
+                    i += 1;
+                }
+            }
+            '?' => {
+                re.push_str("[^/]");
+                i += 1;
+            }
+            ch => {
+                re.push_str(&regex::escape(&ch.to_string()));
+                i += 1;
+            }
+        }
+    }
+    re.push('$');
+    regex::Regex::new(&re).ok()
+}
+
+pub fn find_files_sync(input: FindFilesInput) -> AppResult<FindFilesResult> {
+    let root = resolve_existing_dir(&input.root_path)?;
+    let pattern = input.pattern.trim();
+    let max_results = input.max_results.unwrap_or(200).clamp(1, 2000);
+    let is_glob = pattern.contains('*') || pattern.contains('?');
+    let glob_re = if is_glob {
+        glob_to_regex(pattern)
+    } else {
+        None
+    };
+    let lower_pat = pattern.to_lowercase();
+
+    let mut builder = WalkBuilder::new(&root);
+    builder
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true);
+    let mut overrides = OverrideBuilder::new(&root);
+    let _ = overrides.add("!.git/**");
+    let _ = overrides.add("!node_modules/**");
+    let _ = overrides.add("!target/**");
+    if let Ok(ov) = overrides.build() {
+        builder.overrides(ov);
+    }
+
+    let mut files = Vec::new();
+    let mut truncated = false;
+
+    for entry_res in builder.build() {
+        let Ok(entry) = entry_res else { continue };
+        let path = entry.path();
+        if path == root {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        let matched = if pattern.is_empty() || pattern == "*" || pattern == "**/*" {
+            true
+        } else if let Some(re) = &glob_re {
+            re.is_match(&rel)
+        } else {
+            rel.to_lowercase().contains(&lower_pat)
+        };
+
+        if matched {
+            if files.len() >= max_results {
+                truncated = true;
+                break;
+            }
+            let meta = entry.metadata().ok();
+            let (is_dir, size) = match meta {
+                Some(m) => (m.is_dir(), m.len()),
+                None => (path.is_dir(), 0),
+            };
+            files.push(FoundFile {
+                path: path.to_string_lossy().to_string(),
+                relative_path: rel,
+                is_dir,
+                size,
+            });
+        }
+    }
+
+    files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+
+    Ok(FindFilesResult {
+        root_path: root.to_string_lossy().to_string(),
+        files,
+        truncated,
+    })
+}
+
+#[tauri::command]
+pub async fn find_files(input: FindFilesInput) -> AppResult<FindFilesResult> {
+    tokio::task::spawn_blocking(move || find_files_sync(input))
+        .await
+        .map_err(|e| AppError::Other(format!("find_files task failed: {e}")))?
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTreeNode {
+    pub name: String,
+    pub path: String,
+    pub relative_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub children: Option<Vec<FileTreeNode>>,
+}
+
+fn should_skip_tree_name(name: &str) -> bool {
+    matches!(
+        name,
+        ".git" | "node_modules" | "target" | "dist" | ".next" | ".DS_Store" | "__pycache__"
+    )
+}
+
+fn build_tree_nodes(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    budget: &mut usize,
+) -> Vec<FileTreeNode> {
+    if depth > max_depth || *budget == 0 {
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for entry_res in rd.flatten() {
+        let name = entry_res.file_name().to_string_lossy().to_string();
+        if should_skip_tree_name(&name) {
+            continue;
+        }
+        let path = entry_res.path();
+        let meta = entry_res.metadata().ok();
+        let (is_dir, size) = match meta {
+            Some(m) => (m.is_dir(), m.len()),
+            None => (path.is_dir(), 0),
+        };
+        items.push((name, path, is_dir, size));
+    }
+
+    items.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+    });
+
+    let mut nodes = Vec::new();
+    for (name, path, is_dir, size) in items {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let children = if is_dir && depth < max_depth {
+            Some(build_tree_nodes(root, &path, depth + 1, max_depth, budget))
+        } else if is_dir {
+            Some(Vec::new())
+        } else {
+            None
+        };
+        nodes.push(FileTreeNode {
+            name,
+            path: path.to_string_lossy().to_string(),
+            relative_path: rel,
+            is_dir,
+            size,
+            children,
+        });
+    }
+    nodes
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn read_file_tree(
+    root_path: String,
+    max_depth: Option<usize>,
+) -> AppResult<Vec<FileTreeNode>> {
+    tokio::task::spawn_blocking(move || {
+        let root = resolve_existing_dir(&root_path)?;
+        let depth = max_depth.unwrap_or(3).clamp(1, 8);
+        let mut budget = MAX_TREE_NODES;
+        Ok(build_tree_nodes(&root, &root, 1, depth, &mut budget))
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("read_file_tree task failed: {e}")))?
+}
+
+// =========================================================================
+// 4. Git Status & Diff
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStatusEntry {
+    pub path: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStatusResult {
+    pub is_repo: bool,
+    pub branch: String,
+    pub dirty_count: usize,
+    pub entries: Vec<GitStatusEntry>,
+}
+
+pub(crate) async fn get_git_status_for_path(root: &Path) -> GitStatusResult {
+    let output_fut = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain=v1", "-b"])
+        .output();
+
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(5), output_fut).await else {
+        return GitStatusResult {
+            is_repo: false,
+            branch: String::new(),
+            dirty_count: 0,
+            entries: Vec::new(),
+        };
+    };
+
+    if !output.status.success() {
+        return GitStatusResult {
+            is_repo: false,
+            branch: String::new(),
+            dirty_count: 0,
+            entries: Vec::new(),
+        };
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut branch = String::new();
+    let mut entries = Vec::new();
+
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("## ") {
+            if let Some(after) = rest.strip_prefix("No commits yet on ") {
+                branch = after.trim().to_string();
+            } else {
+                branch = rest
+                    .split("...")
+                    .next()
+                    .unwrap_or(rest)
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+            }
+            continue;
+        }
+        if line.len() < 4 {
+            continue;
+        }
+        let status = line[..2].trim().to_string();
+        let file_path = line[3..].trim().to_string();
+        if !file_path.is_empty() {
+            entries.push(GitStatusEntry {
+                path: file_path,
+                status: if status.is_empty() {
+                    "M".to_string()
+                } else {
+                    status
+                },
+            });
+        }
+    }
+
+    let dirty_count = entries.len();
+    GitStatusResult {
+        is_repo: true,
+        branch,
+        dirty_count,
+        entries,
+    }
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn get_git_status(root_path: String) -> AppResult<GitStatusResult> {
+    let root = resolve_existing_dir(&root_path)?;
+    Ok(get_git_status_for_path(&root).await)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn get_git_diff(root_path: String, file_path: Option<String>) -> AppResult<String> {
+    let root = resolve_existing_dir(&root_path)?;
+    let mut args = vec!["diff".to_string(), "HEAD".to_string()];
+    if let Some(fp) = file_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--".to_string());
+        args.push(fp.to_string());
+    }
+
+    let mut out = tokio::time::timeout(
+        Duration::from_secs(8),
+        tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(&args)
+            .output(),
+    )
+    .await
+    .map_err(|_| AppError::Other("git diff 超时".into()))?
+    .map_err(|e| AppError::Other(format!("执行 git diff 失败: {e}")))?;
+
+    // 无 HEAD（首次提交前）时回退普通 `git diff`
+    if !out.status.success() {
+        let mut fallback_args = vec!["diff".to_string()];
+        if let Some(fp) = file_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            fallback_args.push("--".to_string());
+            fallback_args.push(fp.to_string());
+        }
+        out = tokio::time::timeout(
+            Duration::from_secs(8),
+            tokio::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(&fallback_args)
+                .output(),
+        )
+        .await
+        .map_err(|_| AppError::Other("git diff 超时".into()))?
+        .map_err(|e| AppError::Other(format!("执行 git diff 失败: {e}")))?;
+    }
+
+    let bytes = if out.stdout.len() > MAX_GIT_DIFF_BYTES {
+        let mut cut = MAX_GIT_DIFF_BYTES;
+        while cut > 0 && std::str::from_utf8(&out.stdout[..cut]).is_err() {
+            cut -= 1;
+        }
+        let mut s = String::from_utf8_lossy(&out.stdout[..cut]).to_string();
+        s.push_str("\n...[diff truncated]");
+        return Ok(s);
+    } else {
+        out.stdout
+    };
+
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+// =========================================================================
+// 5. Attachment Text Extraction (TXT/MD/Code/JSON/CSV/DOCX/XLSX/PDF)
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractedAttachment {
+    pub name: String,
+    pub path: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub extracted_text: String,
+    pub truncated: bool,
+}
+
+fn infer_mime_type(ext: &str) -> &'static str {
+    match ext {
+        "md" | "markdown" => "text/markdown",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pdf" => "application/pdf",
+        "rs" => "text/x-rust",
+        "ts" | "tsx" => "text/typescript",
+        "js" | "jsx" => "text/javascript",
+        "py" => "text/x-python",
+        "yaml" | "yml" => "text/yaml",
+        "toml" => "text/toml",
+        "sql" => "text/sql",
+        _ => "text/plain",
+    }
+}
+
+fn extract_docx_text(bytes: &[u8]) -> AppResult<String> {
+    let cursor = Cursor::new(bytes);
+    let mut archive = zip::ZipArchive::new(cursor)
+        .map_err(|e| AppError::InvalidInput(format!("DOCX 压缩包解析失败: {e}")))?;
+
+    let mut xml_buf = String::new();
+    {
+        let mut doc_file = archive
+            .by_name("word/document.xml")
+            .map_err(|e| AppError::InvalidInput(format!("DOCX 缺少 word/document.xml: {e}")))?;
+        doc_file
+            .read_to_string(&mut xml_buf)
+            .map_err(|e| AppError::InvalidInput(format!("读取 DOCX 正文失败: {e}")))?;
+    }
+
+    let mut reader = XmlReader::from_str(&xml_buf);
+    let mut out = String::new();
+    let mut in_text_node = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(XmlEvent::Start(e)) => {
+                let name = e.local_name();
+                if name.as_ref() == b"t" {
+                    in_text_node = true;
+                } else if name.as_ref() == b"tab" {
+                    out.push('\t');
+                } else if name.as_ref() == b"br" {
+                    out.push('\n');
+                }
+            }
+            Ok(XmlEvent::Empty(e)) => {
+                let name = e.local_name();
+                if name.as_ref() == b"tab" {
+                    out.push('\t');
+                } else if name.as_ref() == b"br" {
+                    out.push('\n');
+                }
+            }
+            Ok(XmlEvent::Text(e)) => {
+                if in_text_node {
+                    if let Ok(decoded) = e.unescape() {
+                        out.push_str(&decoded);
+                    }
+                }
+            }
+            Ok(XmlEvent::End(e)) => {
+                let name = e.local_name();
+                if name.as_ref() == b"t" {
+                    in_text_node = false;
+                } else if name.as_ref() == b"p" || name.as_ref() == b"tr" {
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                } else if name.as_ref() == b"tc" {
+                    out.push('\t');
+                }
+            }
+            Ok(XmlEvent::Eof) => break,
+            Err(e) => {
+                return Err(AppError::InvalidInput(format!("DOCX XML 解析失败: {e}")));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(out.trim().to_string())
+}
+
+fn parse_xlsx_shared_strings(xml: &str) -> Vec<String> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut strings = Vec::new();
+    let mut current = String::new();
+    let mut in_si = false;
+    let mut in_t = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(XmlEvent::Start(e)) => match e.local_name().as_ref() {
+                b"si" => {
+                    in_si = true;
+                    current.clear();
+                }
+                b"t" if in_si => in_t = true,
+                _ => {}
+            },
+            Ok(XmlEvent::Text(e)) if in_t => {
+                if let Ok(decoded) = e.unescape() {
+                    current.push_str(&decoded);
+                }
+            }
+            Ok(XmlEvent::End(e)) => match e.local_name().as_ref() {
+                b"t" => in_t = false,
+                b"si" => {
+                    in_si = false;
+                    strings.push(std::mem::take(&mut current));
+                }
+                _ => {}
+            },
+            Ok(XmlEvent::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    strings
+}
+
+fn extract_xlsx_text(bytes: &[u8]) -> AppResult<String> {
+    let cursor = Cursor::new(bytes);
+    let mut archive = zip::ZipArchive::new(cursor)
+        .map_err(|e| AppError::InvalidInput(format!("XLSX 压缩包解析失败: {e}")))?;
+
+    let shared_strings = if let Ok(mut ss_file) = archive.by_name("xl/sharedStrings.xml") {
+        let mut xml = String::new();
+        let _ = ss_file.read_to_string(&mut xml);
+        parse_xlsx_shared_strings(&xml)
+    } else {
+        Vec::new()
+    };
+
+    let mut sheet_names: Vec<String> = (0..archive.len())
+        .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
+        .filter(|name| name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml"))
+        .collect();
+    sheet_names.sort();
+
+    let mut all_sheets = Vec::new();
+    for sheet_name in sheet_names {
+        let Ok(mut file) = archive.by_name(&sheet_name) else {
+            continue;
+        };
+        let mut xml = String::new();
+        if file.read_to_string(&mut xml).is_err() {
+            continue;
+        }
+
+        let mut reader = XmlReader::from_str(&xml);
+        let mut sheet_lines = Vec::new();
+        let mut row_cells: Vec<String> = Vec::new();
+        let mut cell_type = String::new();
+        let mut cell_value = String::new();
+        let mut in_v = false;
+        let mut in_t = false;
+
+        loop {
+            match reader.read_event() {
+                Ok(XmlEvent::Start(e)) => match e.local_name().as_ref() {
+                    b"row" => row_cells.clear(),
+                    b"c" => {
+                        cell_type.clear();
+                        cell_value.clear();
+                        for attr in e.attributes().flatten() {
+                            if attr.key.local_name().as_ref() == b"t" {
+                                cell_type = String::from_utf8_lossy(&attr.value).to_string();
+                            }
+                        }
+                    }
+                    b"v" => in_v = true,
+                    b"t" => in_t = true,
+                    _ => {}
+                },
+                Ok(XmlEvent::Text(e)) if in_v || in_t => {
+                    if let Ok(decoded) = e.unescape() {
+                        cell_value.push_str(&decoded);
+                    }
+                }
+                Ok(XmlEvent::End(e)) => match e.local_name().as_ref() {
+                    b"v" => in_v = false,
+                    b"t" => in_t = false,
+                    b"c" => {
+                        let resolved = if cell_type == "s" {
+                            cell_value
+                                .trim()
+                                .parse::<usize>()
+                                .ok()
+                                .and_then(|idx| shared_strings.get(idx))
+                                .cloned()
+                                .unwrap_or_else(|| cell_value.clone())
+                        } else {
+                            cell_value.clone()
+                        };
+                        row_cells.push(resolved.trim().to_string());
+                    }
+                    b"row" => {
+                        if row_cells.iter().any(|c| !c.is_empty()) {
+                            sheet_lines.push(row_cells.join("\t"));
+                        }
+                    }
+                    _ => {}
+                },
+                Ok(XmlEvent::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+
+        if !sheet_lines.is_empty() {
+            let label = sheet_name
+                .rsplit('/')
+                .next()
+                .unwrap_or(&sheet_name)
+                .trim_end_matches(".xml");
+            all_sheets.push(format!("# {label}\n{}", sheet_lines.join("\n")));
+        }
+    }
+
+    Ok(all_sheets.join("\n\n"))
+}
+
+fn extract_pdf_text(bytes: &[u8]) -> AppResult<String> {
+    let doc = lopdf::Document::load_mem(bytes)
+        .map_err(|e| AppError::InvalidInput(format!("PDF 解析失败: {e}")))?;
+    let mut pages: Vec<u32> = doc.get_pages().keys().copied().collect();
+    pages.sort_unstable();
+
+    let mut page_texts = Vec::new();
+    for page_num in &pages {
+        if let Ok(text) = doc.extract_text(&[*page_num]) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                page_texts.push(trimmed.to_string());
+            }
+        }
+    }
+
+    if !page_texts.is_empty() {
+        return Ok(page_texts.join("\n\n"));
+    }
+
+    // 兜底：部分精简 PDF 未声明标准 ToUnicode CMap，直接扫描页面内容流字符串字面量
+    let mut fallback = Vec::new();
+    for page_num in &pages {
+        if let Some(&page_id) = doc.get_pages().get(page_num) {
+            if let Ok(content_bytes) = doc.get_page_content(page_id) {
+                if let Ok(content) = lopdf::content::Content::decode(&content_bytes) {
+                    for op in content.operations {
+                        if matches!(op.operator.as_str(), "Tj" | "TJ" | "'" | "\"") {
+                            for operand in op.operands {
+                                collect_pdf_operand_text(&operand, &mut fallback);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(fallback.join(" ").trim().to_string())
+}
+
+fn collect_pdf_operand_text(obj: &lopdf::Object, out: &mut Vec<String>) {
+    match obj {
+        lopdf::Object::String(bytes, _) => {
+            let text = String::from_utf8_lossy(bytes).trim().to_string();
+            if !text.is_empty() {
+                out.push(text);
+            }
+        }
+        lopdf::Object::Array(items) => {
+            for item in items {
+                collect_pdf_operand_text(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn extract_text_from_path(path: &Path) -> AppResult<ExtractedAttachment> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| AppError::InvalidInput(format!("无法访问文件: {e}")))?;
+    if meta.is_dir() {
+        return Err(AppError::InvalidInput("不能提取目录内容，请传入具体文件路径".into()));
+    }
+    let size_bytes = meta.len();
+    if size_bytes > 30 * 1024 * 1024 {
+        return Err(AppError::InvalidInput("附件文件超过 30MB 限制".into()));
+    }
+
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("attachment")
+        .to_string();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let mime_type = infer_mime_type(&ext).to_string();
+
+    let bytes = std::fs::read(path)?;
+    let raw_text = match ext.as_str() {
+        "docx" => extract_docx_text(&bytes)?,
+        "xlsx" => extract_xlsx_text(&bytes)?,
+        "pdf" => extract_pdf_text(&bytes)?,
+        _ => {
+            if bytes.iter().take(4096).any(|&b| b == 0) {
+                return Err(AppError::InvalidInput(format!(
+                    "不支持的二进制文件类型: .{ext}"
+                )));
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+    };
+
+    let mut chars = raw_text.chars();
+    let extracted_text: String = chars.by_ref().take(MAX_ATTACHMENT_EXTRACT_CHARS).collect();
+    let truncated = chars.next().is_some();
+
+    Ok(ExtractedAttachment {
+        name,
+        path: path.to_string_lossy().to_string(),
+        mime_type,
+        size_bytes,
+        extracted_text,
+        truncated,
+    })
+}
+
+#[tauri::command]
+pub async fn extract_attachment_text(path: String) -> AppResult<ExtractedAttachment> {
+    tokio::task::spawn_blocking(move || {
+        let expanded = expand_path_alias_with(
+            &path,
+            dirs::home_dir().as_deref(),
+            current_username().as_deref(),
+        );
+        let canonical = expanded
+            .canonicalize()
+            .map_err(|e| AppError::InvalidInput(format!("附件路径无效: {e}")))?;
+        extract_text_from_path(&canonical)
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("extract_attachment_text task failed: {e}")))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
     use std::fs;
+    use std::io::Write;
     use tempfile::tempdir;
 
     fn roots(dir: &tempfile::TempDir) -> Vec<PathBuf> {
@@ -305,10 +1578,8 @@ mod tests {
     #[test]
     fn safe_resolve_rejects_path_traversal() {
         let allowed = tempdir().unwrap();
-        // 试图用 ../ 逃出 allowed 目录
         let sneaky = format!("{}/../outside.txt", allowed.path().to_str().unwrap());
         let r = safe_resolve_with(&sneaky, &roots(&allowed));
-        // canonicalize 会把 ../ 解析并跳出,结果不在 allowed 内 → 拒绝
         assert!(r.is_err());
     }
 
@@ -349,7 +1620,6 @@ mod tests {
 
     #[test]
     fn safe_resolve_subdir_of_allowed_root_passes() {
-        // 子目录必须允许
         let dir = tempdir().unwrap();
         let sub = dir.path().join("a").join("b").join("c");
         fs::create_dir_all(&sub).unwrap();
@@ -361,24 +1631,16 @@ mod tests {
 
     #[test]
     fn safe_resolve_similar_prefix_does_not_spoof() {
-        // /tmpfoo 不应被 /tmp 接受
         let root = tempdir().unwrap();
         let roots = vec![root.path().to_path_buf()];
-        // 构造与 root path 前缀相似但不包含的路径(tempdir 已用 /tmp/.tmpXXXX)
-        // 改用 "/tmp" 自身作为 allowed root,看是否能被前缀相同路径骗到
-        // 这里用一个不存在的相似前缀路径,期望 canonicalize 失败或不在 root 内
         let parent = root.path().parent().unwrap();
         let sibling = parent.join("definitely-not-allowed.txt");
-        // 不创建文件,只检查解析:
-        // 1) 若 sibling 不存在 → canonicalize 失败 → "路径无效"
-        // 2) 若 sibling 存在但不在 root 内 → "不在允许的范围内"
         let r = safe_resolve_with(sibling.to_str().unwrap(), &roots);
         assert!(r.is_err());
     }
 
     #[test]
     fn safe_resolve_symlink_to_outside_rejected() {
-        // 在 allowed 内创建 symlink 指向 outside → 应被拒(canonicalize 后跳出)
         let allowed = tempdir().unwrap();
         let outside = tempdir().unwrap();
         let real = outside.path().join("real.txt");
@@ -386,15 +1648,12 @@ mod tests {
         let link = allowed.path().join("link.txt");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        // 不创建 symlink(非 unix)时,跳过此 case
         let r = safe_resolve_with(link.to_str().unwrap(), &roots(&allowed));
-        // canonicalize 会跟随 symlink → canonical 落在 outside → 拒绝
         assert!(r.is_err());
     }
 
     #[test]
     fn safe_resolve_root_itself_is_accepted() {
-        // 把 allowed root 自身作为 path 传入(目录)→ 通过
         let dir = tempdir().unwrap();
         let r = safe_resolve_with(dir.path().to_str().unwrap(), &roots(&dir));
         assert!(r.is_ok());
@@ -522,7 +1781,6 @@ mod tests {
 
     #[test]
     fn safe_resolve_relative_path_canonicalize_fails() {
-        // 相对路径无法独立 canonicalize → 报"路径无效"
         let dir = tempdir().unwrap();
         let r = safe_resolve_with("relative/foo.txt", &roots(&dir));
         assert!(r.is_err());
@@ -537,11 +1795,150 @@ mod tests {
 
     #[test]
     fn safe_resolve_malformed_path_rejected() {
-        // 含 NUL 字符的路径在 unix 上仍可能被处理,但行为不可控
-        // 这里只检查 nil/空 case
         let dir = tempdir().unwrap();
         let r = safe_resolve_with("\0", &roots(&dir));
-        // 不强制 ok/err,只要求不 panic;但多数 OS 报 "路径无效"
         let _ = r;
+    }
+
+    // ---------- Claw 2.0 Unit Tests ----------
+
+    #[tokio::test]
+    async fn edit_file_patch_creates_checkpoint_diff_and_reverts_cleanly() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db::apply_migrations(&pool).await.unwrap();
+
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("demo.rs");
+        fs::write(&file, "fn main() {\n    println!(\"v1\");\n}\n").unwrap();
+
+        let patch_res = edit_file_patch_in_pool(
+            &pool,
+            EditFilePatchInput {
+                path: file.to_string_lossy().to_string(),
+                target: "println!(\"v1\");".to_string(),
+                replacement: "println!(\"v2\");".to_string(),
+                replace_all: false,
+                workspace_root: Some(dir.path().to_string_lossy().to_string()),
+                conversation_id: Some("conv_1".to_string()),
+                message_id: Some("msg_1".to_string()),
+                tool_use_id: Some("tu_1".to_string()),
+            },
+            &roots(&dir),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(patch_res.replacements, 1);
+        assert!(patch_res.diff.contains("-    println!(\"v1\");"));
+        assert!(patch_res.diff.contains("+    println!(\"v2\");"));
+        assert!(fs::read_to_string(&file).unwrap().contains("v2"));
+
+        let checkpoints = list_file_checkpoints_in_pool(&pool, "conv_1")
+            .await
+            .unwrap();
+        assert_eq!(checkpoints.len(), 1);
+        assert!(!checkpoints[0].reverted);
+        assert!(checkpoints[0].existed_before);
+
+        let reverted = revert_file_checkpoint_in_pool(&pool, &patch_res.checkpoint_id)
+            .await
+            .unwrap();
+        assert!(reverted.restored);
+        assert!(!reverted.deleted_new_file);
+        assert!(fs::read_to_string(&file).unwrap().contains("v1"));
+
+        let checkpoints_after = list_file_checkpoints_in_pool(&pool, "conv_1")
+            .await
+            .unwrap();
+        assert!(checkpoints_after[0].reverted);
+    }
+
+    #[test]
+    fn grep_search_and_find_files_respect_glob_and_pattern() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("alpha.ts"), "export const CLAW_VERSION = '2.0';\n").unwrap();
+        fs::write(src.join("beta.md"), "claw version note\n").unwrap();
+
+        let grep_res = grep_search_sync(GrepSearchInput {
+            pattern: "claw_version".to_string(),
+            root_path: dir.path().to_string_lossy().to_string(),
+            glob: Some("*.ts".to_string()),
+            case_sensitive: Some(false),
+            max_results: Some(20),
+        })
+        .unwrap();
+        assert_eq!(grep_res.matches.len(), 1);
+        assert!(grep_res.matches[0].path.ends_with("alpha.ts"));
+        assert_eq!(grep_res.matches[0].line_number, 1);
+
+        let found = find_files_sync(FindFilesInput {
+            pattern: "*.md".to_string(),
+            root_path: dir.path().to_string_lossy().to_string(),
+            max_results: Some(20),
+        })
+        .unwrap();
+        assert_eq!(found.files.len(), 1);
+        assert!(found.files[0].relative_path.ends_with("beta.md"));
+    }
+
+    #[test]
+    fn extract_attachment_text_supports_docx_and_xlsx() {
+        let dir = tempdir().unwrap();
+
+        // Build minimal DOCX
+        let docx_path = dir.path().join("brief.docx");
+        {
+            let f = fs::File::create(&docx_path).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("word/document.xml", opts).unwrap();
+            z.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body>
+                    <w:p><w:r><w:t>Claw 2.0 Architecture</w:t></w:r></w:p>
+                    <w:p><w:r><w:t>Local Workstation</w:t></w:r></w:p>
+                  </w:body>
+                </w:document>"#,
+            )
+            .unwrap();
+            z.finish().unwrap();
+        }
+        let docx_ext = extract_text_from_path(&docx_path).unwrap();
+        assert!(docx_ext.extracted_text.contains("Claw 2.0 Architecture"));
+        assert!(docx_ext.extracted_text.contains("Local Workstation"));
+
+        // Build minimal XLSX
+        let xlsx_path = dir.path().join("metrics.xlsx");
+        {
+            let f = fs::File::create(&xlsx_path).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("xl/sharedStrings.xml", opts).unwrap();
+            z.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+                <sst><si><t>Model</t></si><si><t>Tokens</t></si></sst>"#,
+            )
+            .unwrap();
+            z.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            z.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+                <worksheet><sheetData>
+                  <row><c t="s"><v>0</v></c><c t="s"><v>1</v></c></row>
+                  <row><c t="inlineStr"><is><t>Claude</t></is></c><c><v>128000</v></c></row>
+                </sheetData></worksheet>"#,
+            )
+            .unwrap();
+            z.finish().unwrap();
+        }
+        let xlsx_ext = extract_text_from_path(&xlsx_path).unwrap();
+        assert!(xlsx_ext.extracted_text.contains("Model\tTokens"));
+        assert!(xlsx_ext.extracted_text.contains("Claude\t128000"));
     }
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2Icon,
+  CpuIcon,
   KeyRoundIcon,
   PencilIcon,
   PlayIcon,
@@ -14,6 +15,7 @@ import {
   type CustomProviderInput,
   type CustomProviderProtocol,
   type CustomProviderStreamMode,
+  normalizeBaseUrl,
   validateCustomProviderInput,
   useCustomProvidersStore,
 } from '@/stores/customProviders';
@@ -27,8 +29,11 @@ import {
   syncApiKeyStatus,
   type ApiKeyStatus,
 } from '@/lib/keyring';
+import { discoverLocalModels } from '@/lib/workstation';
 import type { CustomProviderId } from '@/types/providers';
+import type { LocalModelDiscovery } from '@/types/workstation';
 
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { Input } from '@/components/ui/input';
@@ -366,6 +371,156 @@ function ModelIdsEditor({
   );
 }
 
+interface LocalModelDiscoveryBannerProps {
+  existingBaseUrls: ReadonlySet<string>;
+  onConnect: (discovery: LocalModelDiscovery) => Promise<void>;
+}
+
+const LOCAL_RUNTIME_LABELS: Record<LocalModelDiscovery['runtime'], string> = {
+  ollama: 'Ollama',
+  lmstudio: 'LM Studio',
+};
+
+function LocalModelDiscoveryBanner({
+  existingBaseUrls,
+  onConnect,
+}: LocalModelDiscoveryBannerProps) {
+  const [discoveries, setDiscoveries] = useState<LocalModelDiscovery[]>([]);
+  const [scanning, setScanning] = useState(false);
+  const [connectingRuntime, setConnectingRuntime] = useState<string | null>(null);
+  const [bannerMessage, setBannerMessage] = useState<string | null>(null);
+  const [bannerError, setBannerError] = useState<string | null>(null);
+
+  const scan = useCallback(async () => {
+    setScanning(true);
+    setBannerError(null);
+    try {
+      const result = await discoverLocalModels();
+      setDiscoveries(Array.isArray(result) ? result : []);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setScanning(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void scan();
+  }, [scan]);
+
+  const availableRuntimes = useMemo(
+    () => discoveries.filter((d) => d.available && d.models.length > 0),
+    [discoveries],
+  );
+
+  const handleConnect = async (item: LocalModelDiscovery) => {
+    setConnectingRuntime(item.runtime);
+    setBannerError(null);
+    setBannerMessage(null);
+    try {
+      await onConnect(item);
+      setBannerMessage(`已将 ${LOCAL_RUNTIME_LABELS[item.runtime]}（${item.models.length} 个模型）接入自定义 Provider`);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setConnectingRuntime(null);
+    }
+  };
+
+  return (
+    <div className="rounded-md border border-primary/20 bg-primary/5 p-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <CpuIcon className="size-4 text-primary" />
+          <div>
+            <h3 className="text-xs font-semibold">本机模型探测 (Ollama / LM Studio)</h3>
+            <p className="text-[11px] text-muted-foreground">
+              自动扫描本机 11434 / 1234 端口，零 API Key 离线调用本地开源模型。
+            </p>
+          </div>
+        </div>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="h-7 px-2.5 text-xs"
+          onClick={() => void scan()}
+          disabled={scanning}
+        >
+          {scanning ? <Spinner size="sm" /> : <RefreshCwIcon className="size-3" />}
+          重新探测
+        </Button>
+      </div>
+
+      {availableRuntimes.length > 0 ? (
+        <div className="mt-3 space-y-2">
+          {availableRuntimes.map((item) => {
+            const alreadyAdded = existingBaseUrls.has(normalizeBaseUrl(item.baseUrl));
+            const isConnecting = connectingRuntime === item.runtime;
+            return (
+              <div
+                key={item.runtime}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-background px-3 py-2"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex size-2 rounded-full bg-emerald-500" />
+                    <span className="text-xs font-semibold">
+                      {LOCAL_RUNTIME_LABELS[item.runtime]}
+                    </span>
+                    <code className="text-[11px] text-muted-foreground">{item.baseUrl}</code>
+                    <Badge variant="secondary" className="px-1.5 py-0 text-[10px] tabular-nums">
+                      {item.models.length} 个本地模型
+                    </Badge>
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap gap-1">
+                    {item.models.slice(0, 6).map((model) => (
+                      <code
+                        key={model}
+                        className="rounded border bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-foreground"
+                      >
+                        {model}
+                      </code>
+                    ))}
+                    {item.models.length > 6 && (
+                      <span className="text-[10px] text-muted-foreground">
+                        +{item.models.length - 6} 更多
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={alreadyAdded ? 'outline' : 'default'}
+                  className="h-7 shrink-0 text-xs"
+                  disabled={alreadyAdded || isConnecting}
+                  onClick={() => void handleConnect(item)}
+                >
+                  {isConnecting ? <Spinner size="sm" /> : null}
+                  {alreadyAdded ? '已接入' : '一键接入为自定义 Provider'}
+                </Button>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <p className="mt-2 text-[11px] text-muted-foreground">
+          {scanning
+            ? '正在扫描本机 Ollama 与 LM Studio 服务...'
+            : '当前未探测到运行中的本机模型服务（启动 Ollama 或 LM Studio 后点击「重新探测」）。'}
+        </p>
+      )}
+
+      {bannerMessage && (
+        <p className="mt-2 text-xs text-emerald-700 dark:text-emerald-400">{bannerMessage}</p>
+      )}
+      {bannerError && <p className="mt-2 text-xs text-destructive">{bannerError}</p>}
+    </div>
+  );
+}
+
 export function CustomProvidersTab() {
   const providers = useCustomProvidersStore((state) => state.providers);
   const hydrated = useCustomProvidersStore((state) => state.hydrated);
@@ -454,8 +609,33 @@ export function CustomProvidersTab() {
     }
   };
 
+  const existingBaseUrls = useMemo(
+    () => new Set(providers.map((provider) => normalizeBaseUrl(provider.baseUrl))),
+    [providers],
+  );
+
+  const handleConnectLocalRuntime = async (discovery: LocalModelDiscovery) => {
+    const models = uniqModelIds(discovery.models);
+    if (models.length === 0) return;
+    await createProvider({
+      name: discovery.runtime === 'ollama' ? 'Ollama 本地模型' : 'LM Studio 本地模型',
+      protocol: 'openai-compatible',
+      baseUrl: discovery.baseUrl,
+      modelIds: models,
+      selectedModelId: models[0]!,
+      supportsThinking: false,
+      supportsTools: true,
+      streamMode: 'auto',
+    });
+  };
+
   return (
     <div className="space-y-5">
+      <LocalModelDiscoveryBanner
+        existingBaseUrls={existingBaseUrls}
+        onConnect={handleConnectLocalRuntime}
+      />
+
       <div className="rounded-md border bg-muted/20 p-4">
         <div className="mb-4 flex items-center gap-2">
           <PlusIcon className="size-4 text-primary" />

@@ -352,4 +352,124 @@ describe('McpServersTab', () => {
 
     expect(await within(dialog).findByText(/MCP JSON 解析失败/)).toBeInTheDocument();
   });
+
+  it('支持通过可视化表单添加 streamable-http 远程 MCP Server', async () => {
+    render(<McpServersTab />);
+
+    fireEvent.click(await screen.findByRole('button', { name: '添加远程 MCP' }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('Server 名称'), {
+      target: { value: 'Context7' },
+    });
+    fireEvent.change(within(dialog).getByLabelText('远程端点 URL'), {
+      target: { value: 'https://mcp.context7.com/mcp' },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/HTTP 请求头/), {
+      target: { value: 'Authorization: Bearer token-123' },
+    });
+    fireEvent.change(within(dialog).getByLabelText('请求超时（秒）'), {
+      target: { value: '45' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存配置' }));
+
+    await waitFor(() => {
+      expect(mockedInvoke).toHaveBeenCalledWith('create_mcp_server', {
+        input: {
+          name: 'Context7',
+          transport: 'streamable-http',
+          command: '',
+          args: [],
+          workingDirectory: undefined,
+          env: {},
+          url: 'https://mcp.context7.com/mcp',
+          headers: { Authorization: 'Bearer token-123' },
+          timeoutSecs: 45,
+          enabled: true,
+        },
+      });
+    });
+  });
+
+  it('ready 状态的 MCP Server 展示 Resources 与 Prompts 计数并支持展开检查', async () => {
+    mockedInvoke.mockImplementation(async (command, args) => {
+      if (command === 'list_mcp_servers') {
+        return [
+          makeServer({
+            status: {
+              serverId: 'mcp_created',
+              phase: 'ready',
+              supportsTools: true,
+              toolCount: 1,
+            },
+          }),
+        ];
+      }
+      if (command === 'list_mcp_resources') {
+        return [
+          {
+            serverId: 'mcp_created',
+            serverName: 'Filesystem',
+            uri: 'file:///docs/spec.md',
+            name: 'Spec Doc',
+          },
+        ];
+      }
+      if (command === 'list_mcp_prompts') {
+        return [
+          {
+            serverId: 'mcp_created',
+            serverName: 'Filesystem',
+            name: 'summarize_repo',
+            description: '总结仓库结构',
+            arguments: [],
+          },
+        ];
+      }
+      return handleDefaultInvoke(command, args);
+    });
+
+    render(<McpServersTab />);
+
+    const inspectorToggle = await screen.findByText(/1 Resources · 1 Prompts/);
+    fireEvent.click(inspectorToggle);
+
+    expect(await screen.findByText('Spec Doc')).toBeInTheDocument();
+    expect(screen.getByText('summarize_repo')).toBeInTheDocument();
+  });
+
+  it('可从精选模板库一键添加 MCP Server', async () => {
+    mockedInvoke.mockImplementation(async (command, args) => {
+      if (command === 'get_mcp_catalog') {
+        return [
+          {
+            id: 'cat_context7',
+            name: 'Context7 Docs',
+            description: '查询最新开源文档',
+            category: '开发文档',
+            transport: 'streamable-http',
+            url: 'https://mcp.context7.com/mcp',
+            envHints: [],
+          },
+        ];
+      }
+      return handleDefaultInvoke(command, args);
+    });
+
+    render(<McpServersTab />);
+
+    fireEvent.click(await screen.findByRole('button', { name: '从精选模板库一键添加' }));
+    const dialog = screen.getByRole('dialog');
+    expect(await within(dialog).findByText('Context7 Docs')).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: '一键添加' }));
+
+    await waitFor(() => {
+      expect(mockedInvoke).toHaveBeenCalledWith('create_mcp_server', {
+        input: expect.objectContaining({
+          name: 'Context7 Docs',
+          transport: 'streamable-http',
+          url: 'https://mcp.context7.com/mcp',
+        }),
+      });
+    });
+  });
 });

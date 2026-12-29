@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { tauriInvoke } from '@/lib/tauri-bridge';
 
 import type {
   Conversation,
@@ -7,21 +7,26 @@ import type {
   NewMessageInput,
   UpdateConversationInput,
 } from '@/types/conversation';
+import type { MessageSearchHit, UsageAnalytics } from '@/types/workstation';
 
 export const conversationApi = {
-  list: () => invoke<Conversation[]>('list_conversations'),
-  get: (id: string) => invoke<Conversation>('get_conversation', { id }),
+  list: () => tauriInvoke<Conversation[]>('list_conversations'),
+  get: (id: string) => tauriInvoke<Conversation>('get_conversation', { id }),
   create: (input: NewConversationInput) =>
-    invoke<Conversation>('create_conversation', { input }),
+    tauriInvoke<Conversation>('create_conversation', { input }),
   update: (input: UpdateConversationInput) =>
-    invoke<void>('update_conversation', { input }),
-  remove: (id: string) => invoke<void>('delete_conversation', { id }),
-  removeMany: (ids: string[]) => invoke<void>('delete_conversations', { ids }),
+    tauriInvoke<void>('update_conversation', { input }),
+  remove: (id: string) => tauriInvoke<void>('delete_conversation', { id }),
+  removeMany: (ids: string[]) => tauriInvoke<void>('delete_conversations', { ids }),
+  searchMessages: (query: string, limit?: number) =>
+    tauriInvoke<MessageSearchHit[]>('search_messages', { query, limit }),
+  getUsageAnalytics: (days?: number) =>
+    tauriInvoke<UsageAnalytics>('get_usage_analytics', days === undefined ? undefined : { days }),
 };
 
 export const messageApi = {
   list: (conversationId: string) =>
-    invoke<Message[]>('list_messages', { conversationId }),
-  save: (input: NewMessageInput) => invoke<Message>('save_message', { input }),
-  remove: (id: string) => invoke<void>('delete_message', { id }),
+    tauriInvoke<Message[]>('list_messages', { conversationId }),
+  save: (input: NewMessageInput) => tauriInvoke<Message>('save_message', { input }),
+  remove: (id: string) => tauriInvoke<void>('delete_message', { id }),
 };

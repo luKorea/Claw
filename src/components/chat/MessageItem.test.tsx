@@ -15,31 +15,33 @@ function makeMessage(overrides: Partial<ChatMessage>): ChatMessage {
 }
 
 describe('MessageItem', () => {
-  it('用户消息右对齐', () => {
+  it('用户消息右对齐柔和胶囊，且不渲染多余的「你」标签噪点', () => {
     const { container } = render(<MessageItem message={makeMessage({ role: 'user' })} />);
     const row = container.querySelector('[data-role="user"]');
     expect(row).not.toBeNull();
-    expect(row).toHaveClass('flex-row-reverse');
-  });
+    expect(row).toHaveClass('items-end');
+    expect(screen.queryByText('你')).not.toBeInTheDocument();
 
-  it('用户昵称不挤在消息气泡里', () => {
-    render(<MessageItem message={makeMessage({ role: 'user' })} />);
-
-    const label = screen.getByText('你');
     const text = screen.getByText('hello');
     const bubble = text.closest('.rounded-2xl');
-
     expect(bubble).not.toBeNull();
-    expect(bubble).toHaveClass('rounded-tr-sm');
-    expect(bubble).not.toContainElement(label);
+    expect(bubble).toHaveClass('rounded-br-sm');
   });
 
-  it('助手消息左对齐', () => {
-    const { container } = render(<MessageItem message={makeMessage({ role: 'assistant' })} />);
+  it('助手消息直接铺陈在统一 bg-background 画布上，无割裂灰底块', () => {
+    const { container } = render(
+      <MessageItem
+        message={makeMessage({
+          role: 'assistant',
+          model: 'claude-sonnet-4-6',
+        })}
+      />,
+    );
     const row = container.querySelector('[data-role="assistant"]');
     expect(row).not.toBeNull();
-    expect(row).not.toHaveClass('flex-row-reverse');
-    expect(row).toHaveClass('bg-muted/30');
+    expect(row).toHaveClass('bg-background');
+    expect(row).not.toHaveClass('bg-muted/30');
+    expect(screen.getByText('claude-sonnet-4-6')).toBeInTheDocument();
   });
 
   it('只有思考过程没有正文时给出明确提示并展开内容', () => {

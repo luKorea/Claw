@@ -390,4 +390,40 @@ describe('CustomProvidersTab', () => {
       provider: provider.id,
     });
   });
+
+  it('自动探测本机 Ollama 模型并支持一键接入为自定义 Provider', async () => {
+    mockedInvoke.mockImplementation(async (command, args) => {
+      if (command === 'discover_local_models') {
+        return [
+          {
+            runtime: 'ollama',
+            baseUrl: 'http://127.0.0.1:11434/v1',
+            available: true,
+            models: ['qwen2.5-coder:14b', 'llama3.3:latest'],
+          },
+        ];
+      }
+      return handleDefaultInvoke(command, args);
+    });
+
+    render(<CustomProvidersTab />);
+
+    expect(await screen.findByText('qwen2.5-coder:14b')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '一键接入为自定义 Provider' }));
+
+    await waitFor(() => {
+      expect(mockedInvoke).toHaveBeenCalledWith('create_custom_provider', {
+        input: {
+          name: 'Ollama 本地模型',
+          protocol: 'openai-compatible',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          modelIds: ['qwen2.5-coder:14b', 'llama3.3:latest'],
+          selectedModelId: 'qwen2.5-coder:14b',
+          supportsThinking: false,
+          supportsTools: true,
+          streamMode: 'auto',
+        },
+      });
+    });
+  });
 });

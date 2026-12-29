@@ -9,6 +9,7 @@
  */
 
 import { ALL_MODELS, DEFAULT_MODEL_ID, getModelInfo, type ModelInfo } from './providers';
+import type { Attachment } from './workstation';
 
 /** @deprecated 请用 `ModelInfo` 替代。仅在 Anthropic 内部代码使用。 */
 export const CLAUDE_MODELS = ALL_MODELS.filter((m) => m.provider === 'anthropic');
@@ -41,7 +42,8 @@ export type ContentBlock =
   | { type: 'text'; text: string }
   | { type: 'thinking'; thinking: string }
   | { type: 'tool_use'; id: string; name: string; input: unknown }
-  | { type: 'tool_result'; tool_use_id: string; content: string; is_error?: boolean };
+  | { type: 'tool_result'; tool_use_id: string; content: string; is_error?: boolean }
+  | { type: 'image'; mime_type: string; data_url: string; name?: string };
 
 /** 消息角色 */
 export type MessageRole = 'user' | 'assistant';
@@ -49,9 +51,15 @@ export type MessageRole = 'user' | 'assistant';
 /** 前端会话消息 */
 export interface ChatMessage {
   id: string;
+  /** 父消息 id（支持分支对话与编辑分叉） */
+  parentId?: string | null;
   role: MessageRole;
   content: ContentBlock[];
   model?: string;
+  /** 随消息附带的附件元数据 */
+  attachments?: Attachment[];
+  /** 当前消息产生的 Token 统计 */
+  usage?: Usage | null;
   /** 流式追加时使用的临时字段 */
   streaming?: boolean;
   createdAt: number;
