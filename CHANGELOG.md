@@ -2,9 +2,9 @@
 
 本文件记录 Claw 桌面客户端的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [2.2.0] - 2026-12-30
 
-### v2.2.0 — GA 1.0 Public Release & Full-Stack Hardening
+### GA 1.0 Public Release & Full-Stack Hardening
 
 #### Added
 
@@ -16,6 +16,7 @@
 - **双引擎语音交互（STT / TTS）**：语音输入支持 Whisper / Transcribe / SenseVoice 等 API 音频转写与浏览器 `SpeechRecognition` 自动降级；消息朗读支持系统语音与 AI 高清 TTS 双引擎及全局单例播放控制。
 - **一键脱敏诊断包与日志直达**：在 `设置 → 关于与更新` 提供 `导出脱敏诊断包`（`claw-diagnostics-v1`）与 `打开日志目录`，导出前双轮自动脱敏 `sk-*`、Bearer Token、AWS Key、URL Basic Auth 及常见敏感键值。
 - **工程化 CI、产物预算门禁与 E2E 冒烟测试（Wave 3）**：新增 GitHub Actions PR CI 工作流（前端类型检查/Lint/单测/构建/预算校验、Rust 单测与 Clippy、Playwright Chromium E2E）、零依赖产物预算脚本 `scripts/check-bundle-budget.mjs`、Playwright 冒烟测试套件 `e2e/smoke.spec.ts`，以及完整开源文档（`README.md`、`CHANGELOG.md`、`LICENSE`、`SECURITY.md` 与 GitHub Issue 表单模板）。
+- **全球化中英双语、长对话窗口化与版本体验升级（Wave 4）**：新增零依赖 219 键强类型中/英双语 i18n（设置与引导向导实时切换并同步 `html[lang]`）；`MessageList` 接入 40 条窗口化渲染与滚动锚点保活；新增 `Claw v2.2.0 更新亮点`（What's New）浮层与 `⌘/`（`Ctrl+/`）快捷键速查面板。
 
 #### Security
 
