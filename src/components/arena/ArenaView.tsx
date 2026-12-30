@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpDownIcon,
   BrainIcon,
@@ -75,6 +75,9 @@ export function ArenaView() {
   const addColumn = useArenaStore((s) => s.addColumn);
   const removeColumn = useArenaStore((s) => s.removeColumn);
   const setColumnModel = useArenaStore((s) => s.setColumnModel);
+  const syncIdleColumnsWithAvailable = useArenaStore(
+    (s) => s.syncIdleColumnsWithAvailable,
+  );
   const runAll = useArenaStore((s) => s.runAll);
   const retryColumn = useArenaStore((s) => s.retryColumn);
   const cancelColumn = useArenaStore((s) => s.cancelColumn);
@@ -89,6 +92,18 @@ export function ArenaView() {
   const refreshLocalModels = useWorkstationStore((s) => s.refreshLocalModels);
 
   const { flat: configuredFlat } = useAvailableModels();
+
+  const configuredChatModelIds = useMemo(
+    () => configuredFlat.map((model) => model.id),
+    [configuredFlat],
+  );
+
+  // 服务商与自定义模型异步水合完成后，自动把仍停留在未配置默认模型上的空闲分栏对齐到真实可用模型
+  useEffect(() => {
+    if (configuredChatModelIds.length > 0) {
+      syncIdleColumnsWithAvailable(configuredChatModelIds);
+    }
+  }, [configuredChatModelIds, syncIdleColumnsWithAvailable]);
 
   const [thinkingEnabled, setThinkingEnabled] = useState(false);
   const [syncScroll, setSyncScroll] = useState(true);

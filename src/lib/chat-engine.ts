@@ -508,6 +508,22 @@ export async function* runChatTurn(
       return;
     }
 
+    if (ctx.signal.aborted) {
+      yield { type: 'aborted' };
+      return;
+    }
+
+    // 防御底层 IPC / 网关空流：既未收到 done 事件、也未产出任何内容或用量时，
+    // 明确按可恢复错误上报，避免静默落库并展示空白的「(空消息)」气泡。
+    if (collected.length === 0 && !streamDone && !usage) {
+      yield {
+        type: 'error',
+        message: '模型流未返回任何有效事件（连接或流式通道提前结束），请重试或检查模型配置。',
+        recoverable: true,
+      };
+      return;
+    }
+
     lastUsage = usage;
     yield { type: 'turn_done', turn: round, messageId, usage };
 

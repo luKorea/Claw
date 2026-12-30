@@ -201,7 +201,9 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
     const el = inputRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+    const nextHeight = Math.min(el.scrollHeight, 120);
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY = el.scrollHeight > 120 ? 'auto' : 'hidden';
   }, []);
 
   useEffect(() => {
@@ -510,9 +512,9 @@ export function SpotlightApp({ onClose }: SpotlightAppProps) {
             }
           }}
           onKeyDown={handleTextareaKeyDown}
-          placeholder="向 Claw 快速提问、粘贴多行代码或翻译… (Shift+Enter 换行)"
+          placeholder="向 Claw 快速提问、粘贴代码或翻译…"
           aria-label="Spotlight 快速提问输入"
-          className="max-h-[120px] min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1.5 text-[13px] leading-5 text-foreground outline-none placeholder:text-muted-foreground sm:text-sm"
+          className="max-h-[120px] min-h-8 min-w-0 flex-1 resize-none overflow-y-hidden bg-transparent py-1.5 text-[13px] leading-5 text-foreground outline-none placeholder:text-muted-foreground sm:text-sm"
         />
 
         <div className="mt-0.5 flex shrink-0 items-center gap-1.5">

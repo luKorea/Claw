@@ -132,6 +132,40 @@ describe('providers/custom', () => {
     ]);
   });
 
+  it('自定义服务商未开全局 supportsThinking 时仍为已识别推理模型透传思考参数', () => {
+    const anthropicRelay = { ...anthropicProvider, supportsThinking: false };
+    const anthropicBody = buildCustomProviderRequestBody(
+      anthropicRelay,
+      makeRequest({
+        model: 'claude-sonnet-4-6',
+        thinking: { budget_tokens: 4096 },
+      }),
+    );
+    expect(anthropicBody.thinking).toEqual({
+      type: 'enabled',
+      budget_tokens: 4096,
+    });
+
+    const openAiRelay = { ...openAiProvider, supportsThinking: false };
+    const gpt5Body = buildCustomProviderRequestBody(
+      openAiRelay,
+      makeRequest({
+        model: 'gpt-5',
+        thinking: { budget_tokens: 10000 },
+      }),
+    );
+    expect(gpt5Body.reasoning_effort).toBe('medium');
+
+    const nonThinkingBody = buildCustomProviderRequestBody(
+      openAiRelay,
+      makeRequest({
+        model: 'llama3',
+        thinking: { budget_tokens: 4096 },
+      }),
+    );
+    expect(nonThinkingBody.reasoning_effort).toBeUndefined();
+  });
+
   it('stream 通过 Tauri Channel 转出 AdapterEvent', async () => {
     mockedInvoke.mockImplementationOnce(async (_command, args) => {
       const payload = args as {

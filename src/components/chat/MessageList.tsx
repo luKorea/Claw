@@ -62,6 +62,7 @@ export function MessageList() {
   const pendingApprovals = useApprovalsStore((s) => s.pending);
 
   const viewportRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const isStickyBottomRef = useRef(true);
   const [showJump, setShowJump] = useState(false);
@@ -102,6 +103,19 @@ export function MessageList() {
     scrollToBottom,
   ]);
 
+  // 监听消息内容异步撑高（如 Mermaid SVG 渲染、图片加载、代码块高亮），处于贴底状态时同步追底避免误弹回底按钮
+  useEffect(() => {
+    const contentEl = contentRef.current;
+    if (!contentEl || typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(() => {
+      if (!isStickyBottomRef.current) return;
+      scrollToBottom(false);
+      setShowJump(false);
+    });
+    observer.observe(contentEl);
+    return () => observer.disconnect();
+  }, [conversationId, scrollToBottom]);
+
   const handleViewportScroll = useCallback(() => {
     const el = viewportRef.current;
     if (!el) return;
@@ -130,6 +144,7 @@ export function MessageList() {
         onViewportScroll={handleViewportScroll}
       >
         <div
+          ref={contentRef}
           key={conversationId ?? 'empty'}
           className={cn(
             'claw-panel-enter mx-auto w-full min-w-0 max-w-3xl space-y-6 px-4 @[520px]:px-6',

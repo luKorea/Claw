@@ -16,7 +16,7 @@ import {
 } from '@/lib/updater';
 
 const BRAND_ICON_SRC = '/brand/final/claw-ui-mark.svg';
-const FALLBACK_APP_VERSION = '2.1.1';
+const FALLBACK_APP_VERSION = '2.1.2';
 
 interface AboutTabProps {
   onUpdateAvailable?: (update: AvailableUpdate) => void;

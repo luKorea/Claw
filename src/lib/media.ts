@@ -6,6 +6,7 @@
  *   高质感按比例实时生图器、分阶段进度推进的异步视频任务模拟器与真实浏览器下载。
  */
 
+import { inferModelModality } from '@/components/settings/providerCatalog';
 import {
   BROWSER_DEMO_API_KEY,
   getBrowserApiKey,
@@ -16,8 +17,10 @@ import { getApiKey, listConfiguredProviders } from '@/lib/keyring';
 import { resolveRuntimeTarget } from '@/lib/model-routing';
 import { shouldUseBrowserFallback, tauriInvoke } from '@/lib/tauri-bridge';
 import { now, uuid } from '@/lib/utils';
+import { listEnabledCustomProviders } from '@/stores/customProviders';
 import { useSettingsStore } from '@/stores/settings';
 import type { ChatMessage } from '@/types/claude';
+import { makeCustomModelId } from '@/types/providers';
 import type {
   GenerateImageInput,
   GenerateVideoInput,
@@ -1277,18 +1280,38 @@ export async function enrichMediaPromptWithLlm(
     const settings = useSettingsStore.getState();
     const preferredModel = settings.quickModel.trim() || settings.defaultModel.trim();
     const configured = await listConfiguredProviders().catch(() => []);
-    const target = resolveRuntimeTarget(preferredModel, configured);
-    if (!target) {
+    const candidates: Array<NonNullable<ReturnType<typeof resolveRuntimeTarget>>> = [];
+    const seenKeys = new Set<string>();
+    const pushCandidate = (
+      candidate: ReturnType<typeof resolveRuntimeTarget>,
+    ) => {
+      if (!candidate) return;
+      const dedupeKey = `${candidate.provider}::${candidate.requestModel}`;
+      if (seenKeys.has(dedupeKey)) return;
+      seenKeys.add(dedupeKey);
+      candidates.push(candidate);
+    };
+
+    pushCandidate(resolveRuntimeTarget(preferredModel, configured));
+    for (const customProvider of listEnabledCustomProviders()) {
+      const chatModelId =
+        [customProvider.selectedModelId, ...customProvider.modelIds].find(
+          (id) => Boolean(id) && inferModelModality(id) === 'chat',
+        ) ?? '';
+      if (chatModelId) {
+        pushCandidate(
+          resolveRuntimeTarget(
+            makeCustomModelId(customProvider.id, chatModelId),
+            [],
+          ),
+        );
+      }
+    }
+
+    if (candidates.length === 0) {
       return { prompt: fallback, usedLlm: false };
     }
 
-    const apiKey = await getApiKey(target.provider);
-    if (!apiKey || (shouldUseBrowserFallback() && apiKey === BROWSER_DEMO_API_KEY)) {
-      return { prompt: fallback, usedLlm: false };
-    }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 30_000);
     const systemPrompt =
       kind === 'image'
         ? '你是资深商业视觉艺术指导与 AI 生图提示词专家。请基于用户输入重写为一段可直接用于高端生图模型的中文精炼提示词：保留核心主体与意图，补充构图、镜头焦段、材质纹理、光影层次与色彩质感。只输出最终提示词正文，不要解释、不加标题或引号，长度控制在 60-180 字。'
@@ -1307,38 +1330,58 @@ export async function enrichMediaPromptWithLlm(
       },
     ];
 
-    let output = '';
-    try {
-      const gen = runChatTurn({
-        provider: target.provider,
-        apiKey,
-        model: target.requestModel,
-        system: systemPrompt,
-        thinking: null,
-        maxTokens: 512,
-        tools: [],
-        maxRounds: 1,
-        history: () => history,
-        nextAssistantId: () => uuid(),
-        signal: controller.signal,
-      });
-
-      for await (const ev of gen) {
-        if (ev.type === 'text_delta') {
-          output += ev.text;
-        } else if (ev.type === 'error' || ev.type === 'aborted') {
-          return { prompt: fallback, usedLlm: false };
-        }
+    for (const target of candidates.slice(0, 3)) {
+      let apiKey: string;
+      try {
+        apiKey = await getApiKey(target.provider);
+      } catch {
+        continue;
       }
-    } finally {
-      clearTimeout(timer);
+      if (!apiKey || (shouldUseBrowserFallback() && apiKey === BROWSER_DEMO_API_KEY)) {
+        continue;
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 25_000);
+      let output = '';
+      let failed = false;
+      try {
+        const gen = runChatTurn({
+          provider: target.provider,
+          apiKey,
+          model: target.requestModel,
+          system: systemPrompt,
+          thinking: null,
+          maxTokens: 512,
+          tools: [],
+          maxRounds: 1,
+          history: () => history,
+          nextAssistantId: () => uuid(),
+          signal: controller.signal,
+        });
+
+        for await (const ev of gen) {
+          if (ev.type === 'text_delta') {
+            output += ev.text;
+          } else if (ev.type === 'error' || ev.type === 'aborted') {
+            failed = true;
+            break;
+          }
+        }
+      } catch {
+        failed = true;
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (failed) continue;
+      const cleaned = cleanLlmEnrichedPrompt(output);
+      if (cleaned) {
+        return { prompt: cleaned, usedLlm: true };
+      }
     }
 
-    const cleaned = cleanLlmEnrichedPrompt(output);
-    if (!cleaned) {
-      return { prompt: fallback, usedLlm: false };
-    }
-    return { prompt: cleaned, usedLlm: true };
+    return { prompt: fallback, usedLlm: false };
   } catch {
     return { prompt: fallback, usedLlm: false };
   }

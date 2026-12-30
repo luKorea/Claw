@@ -1,5 +1,6 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 
+import { inferModelEntry } from '@/components/settings/providerCatalog';
 import {
   resolveAnthropicMaxTokens,
   toAnthropicMessages,
@@ -102,6 +103,10 @@ function buildCustomProviderRequestBodyForProtocol(
   req: AdapterRequest,
 ): Record<string, unknown> {
   const model = req.model || provider.selectedModelId;
+  // 与 model-routing.ts 单一事实源对齐：自定义服务商整体开关或具体模型推理能力任一为真即允许发送思考参数
+  const allowThinking =
+    Boolean(provider.supportsThinking) ||
+    inferModelEntry(model).supportsThinking;
   if (protocol === 'anthropic-compatible') {
     const body: Record<string, unknown> = {
       model,
@@ -110,7 +115,7 @@ function buildCustomProviderRequestBodyForProtocol(
       messages: toAnthropicMessages(req.messages),
     };
     if (req.system) body.system = req.system;
-    if (req.thinking && provider.supportsThinking) {
+    if (req.thinking && allowThinking) {
       body.thinking = { type: 'enabled', budget_tokens: req.thinking.budget_tokens };
     }
     if (req.tools && req.tools.length > 0 && provider.supportsTools) {
@@ -134,7 +139,7 @@ function buildCustomProviderRequestBodyForProtocol(
       : { max_tokens: req.max_tokens }),
     stream: provider.streamMode !== 'non-stream',
   };
-  if (req.thinking && provider.supportsThinking && supportsOpenAIReasoningEffort(model)) {
+  if (req.thinking && allowThinking && supportsOpenAIReasoningEffort(model)) {
     body.reasoning_effort = mapThinkingBudgetToReasoningEffort(req.thinking.budget_tokens);
   }
   if (provider.streamMode !== 'non-stream') {
