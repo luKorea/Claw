@@ -420,6 +420,15 @@ pub async fn resolve_media_provider(
     provider: &str,
     base_url_override: Option<&str>,
 ) -> AppResult<ResolvedMediaProvider> {
+    resolve_media_provider_inner(pool, provider, base_url_override, None).await
+}
+
+async fn resolve_media_provider_inner(
+    pool: &SqlitePool,
+    provider: &str,
+    base_url_override: Option<&str>,
+    master_key_override: Option<&[u8; 32]>,
+) -> AppResult<ResolvedMediaProvider> {
     let trimmed = provider.trim();
     let override_url = base_url_override.map(str::trim).filter(|s| !s.is_empty());
     let base_url = match trimmed {
@@ -450,15 +459,16 @@ pub async fn resolve_media_provider(
         }
     };
 
-    let key_row = sqlx::query_as::<_, (String,)>(
-        "SELECT api_key FROM api_keys WHERE provider = ?1",
-    )
-    .bind(trimmed)
-    .fetch_optional(pool)
-    .await?;
+    let raw_key = match master_key_override {
+        Some(master_key) => {
+            crate::commands::settings::get_api_key_from_pool_with_key(pool, trimmed, master_key)
+                .await?
+        }
+        None => crate::commands::settings::get_api_key_from_pool(pool, trimmed).await?,
+    };
 
-    let api_key = key_row
-        .map(|(k,)| normalize_openai_api_key(&k))
+    let api_key = raw_key
+        .map(|k| normalize_openai_api_key(&k))
         .filter(|k| !k.is_empty())
         .ok_or_else(|| {
             AppError::NotFound(format!(
@@ -2711,6 +2721,30 @@ mod tests {
             loaded.base_url_override.as_deref(),
             Some("https://relay.example.com/v1")
         );
+    }
+
+    #[tokio::test]
+    async fn resolves_encrypted_enc_v1_api_key_for_media_provider() {
+        let pool = setup_test_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let master_key = crate::commands::settings::load_or_create_master_key_at(
+            &dir.path().join("claw.master.key"),
+        )
+        .unwrap();
+
+        crate::commands::settings::write_api_key_to_pool_with_key(
+            &pool,
+            "openai",
+            "Bearer sk-media-enc-4321",
+            &master_key,
+        )
+        .await
+        .unwrap();
+
+        let resolved = resolve_media_provider_inner(&pool, "openai", None, Some(&master_key))
+            .await
+            .unwrap();
+        assert_eq!(resolved.api_key, "sk-media-enc-4321");
     }
 
     #[test]

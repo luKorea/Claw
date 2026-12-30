@@ -4,9 +4,52 @@ pub use pool::pool;
 #[cfg(test)]
 pub use pool::set_test_pool;
 
-use sqlx::SqlitePool;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use crate::error::AppResult;
+use sqlx::SqlitePool;
+use tauri::Manager;
+
+use crate::error::{AppError, AppResult};
+
+pub const MASTER_KEY_FILE_NAME: &str = "claw.master.key";
+
+static APP_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// 返回已初始化的应用数据目录（`app_data_dir`）。
+pub fn app_data_dir() -> AppResult<PathBuf> {
+    APP_DATA_DIR
+        .get()
+        .cloned()
+        .ok_or_else(|| AppError::Other("app_data_dir 尚未初始化".into()))
+}
+
+/// 返回设备主密钥文件路径（`<app_data_dir>/claw.master.key`）。
+pub fn master_key_path() -> AppResult<PathBuf> {
+    Ok(app_data_dir()?.join(MASTER_KEY_FILE_NAME))
+}
+
+/// 基于显式 `AppHandle` 解析设备主密钥路径（`<app_data_dir>/claw.master.key`）。
+pub fn master_key_path_for_app(app: &tauri::AppHandle) -> AppResult<PathBuf> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| AppError::Other(format!("app_data_dir: {e}")))?;
+    Ok(dir.join(MASTER_KEY_FILE_NAME))
+}
+
+/// 将敏感文件权限收紧到 Unix `0600`（非 Unix 平台为安全空操作）。
+#[cfg(unix)]
+pub(crate) fn tighten_file_permissions(path: &Path) -> AppResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn tighten_file_permissions(_path: &Path) -> AppResult<()> {
+    Ok(())
+}
 
 const INIT_SQL: &str = include_str!("migrations/0001_init.sql");
 const WORKSTATION_SQL: &str = include_str!("migrations/0002_agent_workstation.sql");
@@ -316,8 +359,17 @@ pub async fn apply_migrations(pool: &SqlitePool) -> AppResult<()> {
 }
 
 pub async fn init_pool(app: &tauri::AppHandle) -> AppResult<()> {
+    let key_path = master_key_path_for_app(app)?;
+    if let Some(dir) = key_path.parent() {
+        std::fs::create_dir_all(dir)?;
+        let _ = APP_DATA_DIR.set(dir.to_path_buf());
+    }
+
     let pool = pool::init(app).await?;
     apply_migrations(&pool).await?;
+    if let Err(err) = crate::commands::settings::init_runtime_master_key_at(&key_path) {
+        log::error!("failed to initialize local api_key master key: {err}");
+    }
     log::info!("db initialized (v2 workstation schema)");
     Ok(())
 }
@@ -510,6 +562,21 @@ mod tests {
         pool::tighten_db_file_permissions(&db_file);
 
         let mode = std::fs::metadata(&db_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tighten_file_permissions_sets_0600_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join(MASTER_KEY_FILE_NAME);
+        std::fs::write(&key_file, b"secret-key-material").unwrap();
+        std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        tighten_file_permissions(&key_file).unwrap();
+
+        let mode = std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
 }
