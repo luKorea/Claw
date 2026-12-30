@@ -1511,10 +1511,8 @@ fn extract_xlsx_text(bytes: &[u8]) -> AppResult<String> {
                         };
                         row_cells.push(resolved.trim().to_string());
                     }
-                    b"row" => {
-                        if row_cells.iter().any(|c| !c.is_empty()) {
-                            sheet_lines.push(row_cells.join("\t"));
-                        }
+                    b"row" if row_cells.iter().any(|c| !c.is_empty()) => {
+                        sheet_lines.push(row_cells.join("\t"));
                     }
                     _ => {}
                 },

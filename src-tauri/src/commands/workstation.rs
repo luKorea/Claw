@@ -676,7 +676,7 @@ pub(crate) fn scan_skills_in_roots(roots: &[(&str, PathBuf)]) -> Vec<SkillSummar
         }
     }
 
-    skills.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    skills.sort_by_key(|a| a.name.to_lowercase());
     skills
 }
 

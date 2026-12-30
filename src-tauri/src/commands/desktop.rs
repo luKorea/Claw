@@ -355,6 +355,7 @@ pub async fn set_close_to_tray(enabled: bool) -> AppResult<()> {
 }
 
 /// 解析 `scutil --proxy` 输出，优先返回 HTTP/HTTPS 代理（兼容 Clash/Mihomo/Surge），其次 SOCKS5。
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_scutil_proxy_output(output: &str) -> Option<String> {
     let mut http_enabled = false;
     let mut http_host: Option<String> = None;
@@ -433,14 +434,13 @@ pub(crate) fn normalize_proxy_url(raw: &str) -> Option<String> {
         }
         if let Some(v) = https_val.or(http_val) {
             v.to_string()
-        } else if let Some(v) = socks_val {
+        } else {
+            let v = socks_val?;
             if v.contains("://") {
                 v.to_string()
             } else {
                 format!("socks5://{v}")
             }
-        } else {
-            return None;
         }
     } else {
         trimmed.to_string()
