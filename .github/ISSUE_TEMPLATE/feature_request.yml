@@ -1,0 +1,63 @@
+name: 功能建议
+description: 提出新工作台能力、协议兼容或工程体验改进建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出改进建议！请结合真实使用场景描述需求目标与预期收益，帮助我们评估设计方案。
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 相关工作台或模块
+      options:
+        - Chat 对话与导出 / 标签 / 语音
+        - Agent 工具与 MCP 扩展协议
+        - 媒体工坊（AI 生图 / 生视频）
+        - 多模型竞技场（Arena）
+        - 知识库（RAG）与长期记忆
+        - 智能体与技能库（Agents & Skills）
+        - 定时自动化与用量成本统计
+        - Spotlight 快问与桌面系统集成
+        - 模型服务商 / 网络代理 / E2EE 云同步
+        - 安全架构 / 性能与打包发布
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      description: 当前工作流遇到了什么限制或不便？为什么需要这项能力？
+      placeholder: 例如：当我在处理多仓库代码重构时，希望能够...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案
+      description: 你期望的交互流程、接口能力或配置方式是什么？
+      placeholder: 描述具体的行为、边界条件或 UI 交互想法...
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 替代方案与参考实现
+      description: 你目前是否通过其他方式绕过，或有值得参考的开源工具设计？
+      placeholder: 可选填写...
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 补充信息
+      description: 如有草图、协议规范链接或测试数据，可附在下方（请勿包含明文 API Key）。
+      placeholder: 可选填写...
+    validations:
+      required: false

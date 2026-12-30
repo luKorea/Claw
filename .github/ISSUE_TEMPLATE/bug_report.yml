@@ -1,0 +1,93 @@
+name: Bug 报告
+description: 提交程序异常、模型连接失败、流式中断或界面渲染问题
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！请尽量填写完整信息，帮助我们快速定位与复现。
+
+        **排查建议**：请先在应用内进入 **`设置 → 关于与更新`**，点击 **「导出脱敏诊断包」** 生成 JSON 诊断文件并拖拽上传到下方附件区。
+        > 导出前程序会自动脱敏所有 API Key（`sk-*` 等）、`Bearer Token`、代理 Basic Auth 与云同步凭据，且不会包含你的对话正文或本机 `claw.master.key`。
+
+  - type: input
+    id: version
+    attributes:
+      label: Claw 版本
+      description: 可在「设置 → 关于与更新」中查看当前版本号
+      placeholder: 例如 v2.2.0 / v2.1.2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统与架构
+      options:
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x64)
+        - Windows 11 / 10 (x64)
+        - Linux (AppImage / deb / rpm)
+        - 其他（请在补充信息说明）
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 所属模块
+      options:
+        - Chat 主对话 / 思考块 / 流式输出
+        - Agent 工具 / MCP 服务器 / 右侧画布
+        - 媒体工坊（AI 生图 / 生视频）
+        - 多模型竞技场（Arena）
+        - 知识库（RAG）/ 长期记忆 / 智能体与技能
+        - 定时自动化 / 成本统计 / Spotlight 快问
+        - 语音输入（STT）/ 消息朗读（TTS）
+        - 模型服务商 / 无密钥分享码 / 首次引导向导
+        - 全局网络代理 / E2EE 云同步 / 数据备份导出
+        - 安装包 / 自动更新 / 桌面窗口与托盘
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简明说明发生了什么、以及你期望的正常行为。
+      placeholder: 描述实际现象与预期行为...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 请按顺序列出可稳定复现的操作步骤。
+      value: |
+        1. 打开 Claw 并进入 ...
+        2. 配置/点击 ...
+        3. 观察到报错或异常 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 脱敏诊断包与截图（强烈推荐）
+      description: |
+        请前往应用内「设置 → 关于与更新」点击「导出脱敏诊断包」，将生成的 `claw-diagnostics-*.json` 文件或报错截图直接拖拽粘贴到此处（自动脱敏所有 API Key 与凭据）。
+      placeholder: 在此粘贴/拖拽脱敏诊断包 JSON、关键报错信息或截图...
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: security_confirm
+    attributes:
+      label: 隐私与安全确认
+      options:
+        - label: 我确认未在正文或截图中暴露明文 API Key、云同步加密口令或隐私凭据
+          required: true
+        - label: 我已检索现有 Issues，确认无重复报告
+          required: false

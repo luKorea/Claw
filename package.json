@@ -19,6 +19,8 @@
     "format:check": "prettier --check .",
     "test": "vitest",
     "test:run": "vitest run",
+    "check:bundle": "node scripts/check-bundle-budget.mjs",
+    "test:e2e": "playwright test",
     "test:real-providers": "cargo run --manifest-path src-tauri/Cargo.toml --example smoke_real_providers",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
@@ -63,6 +65,7 @@
     "zustand": "^5.0.2"
   },
   "devDependencies": {
+    "@playwright/test": "1.60.0",
     "@tailwindcss/vite": "^4.3.0",
     "@tauri-apps/cli": "~2.12.6",
     "@testing-library/jest-dom": "^6",

@@ -42,8 +42,15 @@ node_modules
 src-tauri/icons/android/
 src-tauri/icons/ios/
 
-# Local browser test artifacts
+# Local browser & E2E test artifacts
 .playwright-mcp/
+playwright-report/
+test-results/
+
+# Local agent staging & Office lock/temp files
+.codex-staging/
+~$*
+.~*
 
 # Test coverage
 coverage/
