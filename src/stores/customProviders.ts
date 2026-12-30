@@ -372,6 +372,7 @@ export function resetCustomProvidersStoreForTest(): void {
   });
 }
 
+// @tenant-exempt: local single-user desktop Zustand store
 export function getCustomProvider(id: string): CustomProvider | null {
   return (
     useCustomProvidersStore

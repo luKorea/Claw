@@ -79,6 +79,7 @@ export const useAgentsStore = create<AgentsState>((set, get) => ({
 }));
 
 /** 读取当前激活或按 ID 指定的 AgentProfile。 */
+// @tenant-exempt: local single-user desktop Zustand store
 export function getAgentProfileById(id: string | null | undefined): AgentProfile | null {
   if (!id) return null;
   return useAgentsStore.getState().profiles.find((p) => p.id === id) ?? null;
