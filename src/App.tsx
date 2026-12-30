@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useHotkeys } from 'react-hotkeys-hook';
 
 import { ActivityRail } from '@/components/sidebar/ActivityRail';
@@ -86,6 +86,20 @@ const SettingsWorkspace = lazy(() =>
     default: m.SettingsWorkspace,
   })),
 );
+const WhatsNewDialog = lazy(() =>
+  import('@/components/updater/WhatsNewDialog').then((m) => ({
+    default: m.WhatsNewDialog,
+  })),
+);
+const ShortcutsOverlay = lazy(() =>
+  import('@/components/command/ShortcutsOverlay').then((m) => ({
+    default: m.ShortcutsOverlay,
+  })),
+);
+
+// 与 WhatsNewDialog.tsx 保持同值，避免静态导入懒加载弹窗进入主入口分包
+const OPEN_WHATS_NEW_EVENT = 'claw:open-whats-new';
+const APP_RELEASE_VERSION = '2.2.0';
 
 function LazyViewFallback({ transparent = false }: { transparent?: boolean }) {
   return (
@@ -162,7 +176,8 @@ export default function App() {
         s.themePreset !== prev.themePreset ||
         s.customCss !== prev.customCss ||
         s.fontSize !== prev.fontSize ||
-        s.messageDensity !== prev.messageDensity
+        s.messageDensity !== prev.messageDensity ||
+        s.locale !== prev.locale
       ) {
         applyDisplayPreferences(s);
       }
@@ -249,6 +264,9 @@ function WorkstationShell() {
       useWorkstationStore.getState().rightCanvasOpen,
   );
   const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [whatsNewOpen, setWhatsNewOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const whatsNewAutoOpenedRef = useRef(false);
 
   const { settings, keys, configuredProviders } = useSettings();
   const conv = useConversations();
@@ -260,6 +278,8 @@ function WorkstationShell() {
   const providerHiddenModels = useSettingsStore((s) => s.providerHiddenModels);
   const onboardingCompleted = useSettingsStore((s) => s.onboardingCompleted);
   const setOnboardingCompleted = useSettingsStore((s) => s.setOnboardingCompleted);
+  const lastSeenVersion = useSettingsStore((s) => s.lastSeenVersion);
+  const setLastSeenVersion = useSettingsStore((s) => s.setLastSeenVersion);
   const cloudSyncEnabled = useSettingsStore((s) => s.cloudSyncEnabled);
   const cloudSyncAutoIntervalMins = useSettingsStore(
     (s) => s.cloudSyncAutoIntervalMins,
@@ -341,14 +361,51 @@ function WorkstationShell() {
     if (!customProvidersHydrated) void hydrateCustomProviders();
   }, [customProvidersHydrated, hydrateCustomProviders]);
 
-  // 允许从设置或其他入口重新唤起首次引导向导
+  // 允许从设置或其他入口重新唤起首次引导向导与更新日志弹窗
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
     const handleOpenOnboarding = () => setOnboardingOpen(true);
+    const handleOpenWhatsNew = () => setWhatsNewOpen(true);
     window.addEventListener('claw:open-onboarding', handleOpenOnboarding);
-    return () =>
+    window.addEventListener(OPEN_WHATS_NEW_EVENT, handleOpenWhatsNew);
+    return () => {
       window.removeEventListener('claw:open-onboarding', handleOpenOnboarding);
+      window.removeEventListener(OPEN_WHATS_NEW_EVENT, handleOpenWhatsNew);
+    };
   }, []);
+
+  // 仅在老版本真实升级到新版本且无首次引导遮挡时自动弹出更新亮点（全新安装或测试默认 lastSeenVersion='' 绝不打扰）
+  const keyStatesReady = ALL_PROVIDER_IDS.every(
+    (provider) => !keys[provider].loading,
+  );
+  const onboardingCheckReady = keyStatesReady && customProvidersHydrated;
+  const hasAnyConfiguredProvider =
+    ALL_PROVIDER_IDS.some((provider) => keys[provider].configured) ||
+    customProviders.length > 0;
+  const willTriggerOnboarding =
+    onboardingCheckReady &&
+    !onboardingCompleted &&
+    !hasAnyConfiguredProvider &&
+    !resolveRuntimeTarget(defaultModel, configuredProviders)?.conversationModel;
+
+  useEffect(() => {
+    if (whatsNewAutoOpenedRef.current) return;
+    if (!onboardingCheckReady || onboardingOpen || willTriggerOnboarding) return;
+    if (Boolean(lastSeenVersion) && lastSeenVersion !== APP_RELEASE_VERSION) {
+      whatsNewAutoOpenedRef.current = true;
+      setWhatsNewOpen(true);
+    }
+  }, [lastSeenVersion, onboardingCheckReady, onboardingOpen, willTriggerOnboarding]);
+
+  const handleWhatsNewOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      setWhatsNewOpen(nextOpen);
+      if (!nextOpen) {
+        setLastSeenVersion(APP_RELEASE_VERSION);
+      }
+    },
+    [setLastSeenVersion],
+  );
 
   // 桌面端启用多设备端到端加密云同步时，启动即温和触发一次同步并按配置周期自动同步
   useEffect(() => {
@@ -482,6 +539,16 @@ function WorkstationShell() {
     [handleToggleSidebar],
   );
 
+  useHotkeys(
+    'mod+/',
+    (e) => {
+      e.preventDefault();
+      setShortcutsOpen((prev) => !prev);
+    },
+    { enableOnFormTags: true },
+    [],
+  );
+
   return (
     <div className="flex h-full w-full max-w-full min-w-0 overflow-hidden bg-background text-foreground">
       <ActivityRail
@@ -580,6 +647,24 @@ function WorkstationShell() {
       {spotlightPreviewOpen && (
         <Suspense fallback={null}>
           <SpotlightApp onClose={() => setSpotlightPreviewOpen(false)} />
+        </Suspense>
+      )}
+
+      {whatsNewOpen && (
+        <Suspense fallback={null}>
+          <WhatsNewDialog
+            open={whatsNewOpen}
+            onOpenChange={handleWhatsNewOpenChange}
+          />
+        </Suspense>
+      )}
+
+      {shortcutsOpen && (
+        <Suspense fallback={null}>
+          <ShortcutsOverlay
+            open={shortcutsOpen}
+            onOpenChange={setShortcutsOpen}
+          />
         </Suspense>
       )}
 

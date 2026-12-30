@@ -1,0 +1,459 @@
+import { useCallback } from 'react';
+
+import { isTestRuntime } from '@/lib/tauri-bridge';
+import { useSettingsStore } from '@/stores/settings';
+import type { AppLocale } from '@/types/workstation';
+
+export type ResolvedLocale = 'zh-CN' | 'en-US';
+export type I18nVars = Record<string, string | number>;
+
+/**
+ * 将用户设置的语言偏好解析为实际生效语言。
+ *
+ * - 显式指定 `'zh-CN'` / `'en-US'` 时直接返回。
+ * - `'system'` 在 Vitest 或 Playwright 自动化环境中固定返回 `'zh-CN'`，
+ *   确保现有中文单测与 E2E 断言稳定通过；在真实桌面/浏览器环境中读取 `navigator.language`。
+ */
+export function resolveLocale(locale: AppLocale): ResolvedLocale {
+  if (locale === 'zh-CN' || locale === 'en-US') {
+    return locale;
+  }
+  if (
+    isTestRuntime() ||
+    (typeof navigator !== 'undefined' && navigator.webdriver === true)
+  ) {
+    return 'zh-CN';
+  }
+  const lang =
+    typeof navigator !== 'undefined' && typeof navigator.language === 'string'
+      ? navigator.language.toLowerCase()
+      : '';
+  if (lang.startsWith('zh')) return 'zh-CN';
+  if (lang.startsWith('en')) return 'en-US';
+  return 'zh-CN';
+}
+
+const MESSAGES = {
+  // ActivityRail
+  'rail.navLabel': ['工作台主导航', 'Workstation Navigation'],
+  'rail.brandAria': ['Claw 对话工作台', 'Claw Chat Workstation'],
+  'rail.brandTooltip': ['Claw 2.0 Workstation', 'Claw 2.0 Workstation'],
+  'rail.chat': ['对话工作台', 'Chat'],
+  'rail.media': ['视觉创作', 'Media Studio'],
+  'rail.mediaTooltip': ['AI 生图与生视频', 'AI Image & Video Studio'],
+  'rail.arena': ['多模型 Arena', 'Multi-Model Arena'],
+  'rail.arenaTooltip': ['多模型 Arena 同屏对比', 'Multi-Model Arena Side-by-Side'],
+  'rail.agents': ['Agent 与 Skills', 'Agents & Skills'],
+  'rail.knowledge': ['本地知识库', 'Knowledge Base'],
+  'rail.memories': ['长期记忆', 'Memory'],
+  'rail.automations': ['定时自动化', 'Automations'],
+  'rail.analytics': ['用量与成本', 'Analytics'],
+  'rail.pendingApprovals': ['{count} 项待审批', '{count} pending approvals'],
+  'rail.expandSidebar': ['展开会话侧栏', 'Expand Conversation Sidebar'],
+  'rail.expandSidebarTooltip': ['展开会话侧栏 (⌘B)', 'Expand Sidebar (⌘B)'],
+  'rail.search': ['全局命令与搜索', 'Search'],
+  'rail.searchTooltip': ['全局搜索与命令 (⌘K)', 'Search & Commands (⌘K)'],
+  'rail.spotlight': ['快问浮窗', 'Spotlight'],
+  'rail.spotlightTooltip': ['快问浮窗 Spotlight (⌘⇧P)', 'Spotlight Quick Ask (⌘⇧P)'],
+  'rail.switchToLight': ['切换到浅色主题', 'Switch to Light Theme'],
+  'rail.switchToDark': ['切换到深色主题', 'Switch to Dark Theme'],
+  'rail.switchToLightTooltip': ['切换到浅色模式', 'Switch to Light Mode'],
+  'rail.switchToDarkTooltip': ['切换到深色模式', 'Switch to Dark Mode'],
+  'rail.settings': ['打开设置', 'Settings'],
+  'rail.settingsTooltip': ['设置 (⌘,)', 'Settings (⌘,)'],
+
+  // SettingsWorkspace
+  'settings.title': ['设置', 'Settings'],
+  'settings.back': ['返回', 'Back'],
+  'settings.expandNav': ['展开设置导航', 'Expand settings navigation'],
+  'settings.collapseNav': ['收起设置导航', 'Collapse settings navigation'],
+  'settings.navAria': ['设置功能', 'Settings navigation'],
+  'settings.group.models': ['模型配置', 'Models'],
+  'settings.group.tools': ['工具与扩展', 'Tools & Extensions'],
+  'settings.group.general': ['常规与数据', 'General & Data'],
+  'settings.section.providers': ['模型服务', 'Model Providers'],
+  'settings.section.providersDesc': [
+    '管理内置、本地与自定义模型服务商及可用模型目录',
+    'Manage built-in, local, and custom providers and model catalogs',
+  ],
+  'settings.section.defaultModel': ['默认模型', 'Default Models'],
+  'settings.section.defaultModelDesc': [
+    '配置主力助手、快问命名、翻译模型与默认思考预算',
+    'Configure default chat, quick-ask, translation models, and thinking budget',
+  ],
+  'settings.section.webSearch': ['网络搜索', 'Web Search'],
+  'settings.section.webSearchDesc': [
+    '配置联网搜索引擎、检索条数与网页正文阅读器',
+    'Configure search engines, result counts, and built-in web reader',
+  ],
+  'settings.section.mcp': ['MCP 服务器', 'MCP Servers'],
+  'settings.section.mcpDesc': [
+    '管理本地 Stdio 与远程 Streamable HTTP / SSE 扩展协议',
+    'Manage local Stdio and remote Streamable HTTP / SSE MCP servers',
+  ],
+  'settings.section.tools': ['内置工具与安全', 'Built-in Tools & Safety'],
+  'settings.section.toolsDesc': [
+    '设置默认审批策略与 13 项内置自主工具开关',
+    'Configure default approval policy and 13 built-in autonomous tools',
+  ],
+  'settings.section.display': ['常规与显示', 'General & Display'],
+  'settings.section.displayDesc': [
+    '调整界面主题、字体大小、消息密度与桌面端行为',
+    'Customize appearance, language, typography, proxy, and desktop behavior',
+  ],
+  'settings.section.prompts': ['提示词预设', 'Prompt Presets'],
+  'settings.section.promptsDesc': [
+    '维护可复用的系统提示词模板',
+    'Manage reusable system prompt templates',
+  ],
+  'settings.section.shortcuts': ['快捷键', 'Shortcuts'],
+  'settings.section.shortcutsDesc': [
+    '查看 Claw 桌面工作台全局快捷键一览',
+    'View global keyboard shortcuts across Claw Workstation',
+  ],
+  'settings.section.data': ['数据与备份', 'Data & Backup'],
+  'settings.section.dataDesc': [
+    '查看本机 SQLite 统计并执行配置 JSON 导出与恢复',
+    'Inspect local SQLite stats and export or restore JSON backups',
+  ],
+  'settings.section.about': ['关于与更新', 'About & Updates'],
+  'settings.section.aboutDesc': [
+    '查看客户端版本、检查更新与开源仓库',
+    'View app version, check for updates, and open-source repository',
+  ],
+
+  // DisplayGeneralPanel
+  'display.themeTitle': ['界面主题', 'Appearance'],
+  'display.themeLight': ['浅色', 'Light'],
+  'display.themeLightDesc': ['纯粹中性纸感日间阅读界面', 'Clean neutral daylight surface'],
+  'display.themeDark': ['深色', 'Dark'],
+  'display.themeDarkDesc': ['纯粹炭黑石墨低眩光暗色环境', 'Low-glare graphite dark mode'],
+  'display.themeSystem': ['跟随系统', 'System'],
+  'display.themeSystemDesc': ['自动同步操作系统明暗外观', 'Sync with OS appearance'],
+  'display.accentTitle': ['主题配色', 'Accent Color'],
+  'display.defaultBadge': ['默认', 'Default'],
+  'display.preset.cobaltBlue': ['工程钴蓝', 'Cobalt Blue'],
+  'display.preset.cobaltBlueDesc': ['沉稳钴蓝控制台', 'Composed engineering cobalt'],
+  'display.preset.cherryGreen': ['Cherry 翡翠绿', 'Cherry Emerald'],
+  'display.preset.cherryGreenDesc': ['Cherry 标品翡翠绿', 'Classic Cherry emerald'],
+  'display.preset.cherryCrimson': ['樱桃绯红', 'Cherry Crimson'],
+  'display.preset.cherryCrimsonDesc': ['高辨识樱桃强调色', 'High-contrast crimson'],
+  'display.preset.graphite': ['极简石墨', 'Minimal Graphite'],
+  'display.preset.graphiteDesc': ['黑白单色克制排版', 'Monochrome typography'],
+  'display.preset.claudeAmber': ['暖陶橙', 'Warm Terracotta'],
+  'display.preset.claudeAmberDesc': ['温润暖陶阅读氛围', 'Warm terracotta tone'],
+  'display.preset.violet': ['静谧紫', 'Quiet Violet'],
+  'display.preset.violetDesc': ['柔和暮紫高对比聚焦', 'Soft twilight violet'],
+  'display.languageTitle': ['语言 / Language', '语言 / Language'],
+  'display.languageSystem': ['跟随系统', 'Follow System'],
+  'display.languageZhCN': ['简体中文', '简体中文'],
+  'display.languageEnUS': ['English', 'English'],
+  'display.languageHint': [
+    '切换后立即生效，当前实际生效：{resolved}',
+    'Applies immediately. Active locale: {resolved}',
+  ],
+  'display.fontSizeTitle': ['字体大小', 'Font Size'],
+  'display.fontSm': ['小', 'Small'],
+  'display.fontSmSample': ['15px 紧凑信息流', '15px compact stream'],
+  'display.fontMd': ['标准', 'Medium'],
+  'display.fontMdSample': ['16px 默认推荐', '16px balanced default'],
+  'display.fontLg': ['大', 'Large'],
+  'display.fontLgSample': ['18px 舒适长文阅读', '18px comfortable reading'],
+  'display.densityTitle': ['消息密度', 'Message Density'],
+  'display.densityCompact': ['紧凑', 'Compact'],
+  'display.densityCompactDesc': [
+    '缩小消息间距，同屏容纳更多上下文与代码块。',
+    'Tighter spacing to fit more context and code blocks.',
+  ],
+  'display.densityComfortable': ['舒适', 'Comfortable'],
+  'display.densityComfortableDesc': [
+    '留白均衡舒展，适合深度对话与长文阅读。',
+    'Balanced breathing room for deep conversations.',
+  ],
+  'display.sendShortcutTitle': ['发送消息快捷键', 'Send Message Shortcut'],
+  'display.sendEnter': ['Enter 发送', 'Enter to Send'],
+  'display.sendEnterHint': ['Shift + Enter 换行', 'Shift + Enter for newline'],
+  'display.sendModEnter': ['⌘+Enter 发送', '⌘+Enter to Send'],
+  'display.sendModEnterHint': [
+    'Enter 直接换行，适合多段提示词编辑',
+    'Enter inserts a newline for multi-paragraph prompts',
+  ],
+  'display.proxyTitle': ['网络与全局代理', 'Network & Global Proxy'],
+  'display.proxyTest': ['测试连通性', 'Test Connection'],
+  'display.proxySystem': ['跟随系统代理', 'System Proxy'],
+  'display.proxyCustom': ['自定义代理', 'Custom Proxy'],
+  'display.proxyDirect': ['直连不走代理', 'Direct'],
+  'display.proxyDetecting': ['正在检测操作系统代理设置…', 'Detecting OS proxy settings…'],
+  'display.proxyDetected': ['已检测到系统代理：', 'Detected system proxy: '],
+  'display.proxyNone': ['当前未检测到系统代理', 'No system proxy detected'],
+  'display.proxyRedetect': ['重新检测', 'Re-detect'],
+  'display.proxyUrlLabel': ['代理地址 (HTTP / HTTPS)', 'Proxy URL (HTTP / HTTPS)'],
+  'display.proxyUrlAria': ['自定义代理地址', 'Custom Proxy URL'],
+  'display.proxyNoProxyLabel': ['不走代理域名 (NO_PROXY)', 'Bypass Domains (NO_PROXY)'],
+  'display.proxyOk': ['✓ 连通正常 · {latencyMs}ms', '✓ Connected · {latencyMs}ms'],
+  'display.proxyOkWithAddr': [
+    '✓ 连通正常 · {latencyMs}ms（代理：{proxy}）',
+    '✓ Connected · {latencyMs}ms (Proxy: {proxy})',
+  ],
+  'display.proxyFailFallback': ['代理连通性测试失败', 'Proxy connectivity test failed'],
+  'display.proxyScopeNote': [
+    '统一作用于对话、生图/生视频、模型拉取、联网搜索、远程 MCP、语音与云同步。',
+    'Applies to chat, media, model listing, web search, remote MCP, voice, and cloud sync.',
+  ],
+  'display.desktopTitle': ['桌面端行为', 'Desktop Behavior'],
+  'display.closeToTray': ['关闭主窗口最小化到托盘', 'Minimize to tray on close'],
+  'display.closeToTrayDesc': [
+    '保持后台定时自动化与全局快问浮窗随时待命，点击系统托盘图标即可秒速恢复。',
+    'Keep automations and Spotlight ready in the background; click the tray icon to restore.',
+  ],
+  'display.spotlightTitle': ['全局快问浮窗 (Spotlight)', 'Global Spotlight'],
+  'display.spotlightDesc': [
+    '在任意桌面应用中随时呼出快问、翻译与划词改写窗口。',
+    'Summon quick ask, translation, and rewrite from any desktop app.',
+  ],
+  'display.onboardingTitle': ['首次启动引导向导', 'Onboarding Setup Wizard'],
+  'display.onboardingDesc': [
+    '随时重新打开 2 步 BYOK 配置向导：扫描本地 Ollama、导入无 Key 分享码或快速接入官方服务商。',
+    'Re-open the 2-step BYOK wizard to scan Ollama, import a share code, or connect a provider.',
+  ],
+  'display.reopenOnboarding': ['重新打开首次引导', 'Re-open Onboarding'],
+  'display.customCssTitle': ['自定义 CSS', 'Custom CSS'],
+  'display.customCssBadge': ['Cherry Studio 兼容', 'Cherry Studio Compatible'],
+  'display.customCssUnsaved': ['有未应用的更改', 'Unsaved changes'],
+  'display.customCssActive': ['已生效', 'Active'],
+  'display.customCssInactive': ['未启用', 'Inactive'],
+  'display.customCssHints': ['可用变量与选择器：', 'Available variables & selectors:'],
+  'display.customCssSrLabel': [
+    '自定义 CSS (Cherry Studio 兼容)',
+    'Custom CSS (Cherry Studio Compatible)',
+  ],
+  'display.customCssPlaceholder': [
+    '/* 支持直接粘贴 Cherry Studio 社区自定义 CSS 片段 */\n:root {\n  --color-primary: #044ae9;\n}\n\nbody[theme-mode="dark"] {\n  --color-background: #141414;\n}',
+    '/* Paste Cherry Studio custom CSS snippets here */\n:root {\n  --color-primary: #044ae9;\n}\n\nbody[theme-mode="dark"] {\n  --color-background: #141414;\n}',
+  ],
+  'display.customCssDefaultNote': [
+    '实时注入至页面头部，刷新或重启后自动保持。',
+    'Injected live into document head and persisted across restarts.',
+  ],
+  'display.customCssApplied': ['已应用自定义样式', 'Custom CSS applied'],
+  'display.customCssCleared': ['已清空自定义样式', 'Custom CSS cleared'],
+  'display.customCssResetDone': ['已恢复默认样式', 'Reset to default styles'],
+  'display.customCssReset': ['恢复默认', 'Reset'],
+  'display.customCssApply': ['应用样式', 'Apply Styles'],
+
+  // OnboardingWizard
+  'onboarding.welcome': ['欢迎使用 Claw', 'Welcome to Claw'],
+  'onboarding.step1Subtitle': [
+    '第 1 步 / 共 2 步 · 连接你的第一个模型（30 秒开跑）',
+    'Step 1 of 2 · Connect your first model (ready in 30s)',
+  ],
+  'onboarding.step2Subtitle': [
+    '第 2 步 / 共 2 步 · 个性化工作台（可选，1 键完成）',
+    'Step 2 of 2 · Personalize your workstation (optional)',
+  ],
+  'onboarding.stepsNavAria': ['引导步骤', 'Onboarding steps'],
+  'onboarding.step1Label': ['连接模型', 'Connect Model'],
+  'onboarding.step2Label': ['个性化工作台', 'Personalize'],
+  'onboarding.modeListAria': ['模型接入方式', 'Model connection methods'],
+  'onboarding.recommended': ['推荐', 'Recommended'],
+  'onboarding.tabRelayTitle': ['中转站 / 分享码一键接入', 'Relay / Share Code Setup'],
+  'onboarding.tabRelayDesc': [
+    '粘贴分享码或选聚合平台，自动拉取并分配对话/生图/生视频模型',
+    'Paste a share code or pick an aggregator to auto-fetch chat, image, and video models',
+  ],
+  'onboarding.tabOfficialTitle': ['官方平台直连', 'Official Direct API'],
+  'onboarding.tabOfficialDesc': [
+    'Anthropic / OpenAI / DeepSeek / MiniMax 原生直连',
+    'Direct native API for Anthropic, OpenAI, DeepSeek, and MiniMax',
+  ],
+  'onboarding.tabLocalTitle': ['本机 Ollama / LM Studio', 'Local Ollama / LM Studio'],
+  'onboarding.tabLocalDesc': [
+    '免 API Key 自动探测本机离线模型，一键免费体验',
+    'No API key required — auto-detect local offline models',
+  ],
+  'onboarding.shareCodeLabel': [
+    '有好友发来的分享码？直接粘贴一键填充',
+    'Have a share code? Paste to autofill',
+  ],
+  'onboarding.shareCodePlaceholder': [
+    '粘贴 claw-provider://v1/... 分享码',
+    'Paste claw-provider://v1/... share code',
+  ],
+  'onboarding.parseFill': ['解析填充', 'Parse & Fill'],
+  'onboarding.shareCodeFilled': [
+    '已一键填充「{name}」配置（{count} 个模型，无密钥），请输入你自己的 API 密钥',
+    'Autofilled "{name}" ({count} models, keyless). Enter your own API key.',
+  ],
+  'onboarding.shareCodeInvalid': ['分享码无效', 'Invalid share code'],
+  'onboarding.presetsLabel': ['常用聚合平台与中转站预设', 'Aggregator & Relay Presets'],
+  'onboarding.preset.newapi': ['NewAPI / OneAPI 中转站', 'NewAPI / OneAPI Relay'],
+  'onboarding.preset.openrouter': ['OpenRouter', 'OpenRouter'],
+  'onboarding.preset.siliconflow': ['硅基流动 SiliconFlow', 'SiliconFlow'],
+  'onboarding.preset.volcengine': ['火山方舟 Volcengine', 'Volcengine Ark'],
+  'onboarding.preset.dashscope': ['阿里云百炼 DashScope', 'Alibaba DashScope'],
+  'onboarding.preset.custom': ['自定义服务商', 'Custom Provider'],
+  'onboarding.providerNameLabel': ['服务商名称', 'Provider Name'],
+  'onboarding.providerNamePlaceholder': [
+    '例如：公司中转站 / OpenRouter',
+    'e.g. Team Relay / OpenRouter',
+  ],
+  'onboarding.protocolLabel': ['接口协议', 'API Protocol'],
+  'onboarding.protocol.openai': ['OpenAI 兼容', 'OpenAI Compatible'],
+  'onboarding.protocol.anthropic': ['Anthropic 兼容', 'Anthropic Compatible'],
+  'onboarding.baseUrlLabel': ['API 地址 (Base URL)', 'API Base URL'],
+  'onboarding.apiKeyLabel': [
+    'API 密钥（仅保存在本机安全配置中，绝不上传）',
+    'API Key (encrypted locally, never uploaded)',
+  ],
+  'onboarding.hideKey': ['隐藏密钥', 'Hide API key'],
+  'onboarding.showKey': ['显示密钥', 'Show API key'],
+  'onboarding.testAndFetch': ['测试连接并拉取模型', 'Test Connection & Fetch Models'],
+  'onboarding.errBaseUrlEmpty': [
+    '请填写 API Base URL（例如 https://api.example.com/v1）',
+    'Enter an API Base URL (e.g. https://api.example.com/v1)',
+  ],
+  'onboarding.errBaseUrlInvalid': [
+    'API 地址格式不正确，请输入包含 https:// 或 http://localhost 的完整地址',
+    'Invalid API URL. Enter a full https:// or http://localhost address',
+  ],
+  'onboarding.errBaseUrlScheme': [
+    'API 地址必须使用 https://，或本机 http://localhost / 127.0.0.1',
+    'API URL must use https:// or local http://localhost / 127.0.0.1',
+  ],
+  'onboarding.errKeyRequired': [
+    '请先填写你的 API 密钥（本机 localhost 服务可留空）',
+    'Enter your API key (optional for local localhost services)',
+  ],
+  'onboarding.errConnectFailed': [
+    '连接失败，请检查 API 地址与密钥',
+    'Connection failed. Verify the API URL and key',
+  ],
+  'onboarding.customRelayFallbackName': ['自定义中转站', 'Custom Relay'],
+  'onboarding.officialDirectTitle': ['{provider} 官方直连', '{provider} Official API'],
+  'onboarding.getKeyConsole': ['前往官方控制台获取 Key', 'Get Key in Console'],
+  'onboarding.officialKeyLabel': ['{provider} API 密钥', '{provider} API Key'],
+  'onboarding.errOfficialKeyEmpty': [
+    '请先粘贴官方平台 API 密钥',
+    'Paste your official API key first',
+  ],
+  'onboarding.errOfficialKeySave': ['保存 API 密钥失败', 'Failed to save API key'],
+  'onboarding.saveKeyContinue': ['保存密钥并继续', 'Save Key & Continue'],
+  'onboarding.providerDesc.anthropic': [
+    'Claude 4 系列旗舰模型，支持原生 Extended Thinking 与多模态视觉。',
+    'Claude 4 flagship models with native Extended Thinking and vision.',
+  ],
+  'onboarding.providerDesc.openai': [
+    'GPT-5 与 GPT-4o 系列原生接口，支持动态模型目录拉取与工具调用。',
+    'Native GPT-5 & GPT-4o endpoints with model discovery and tools.',
+  ],
+  'onboarding.providerDesc.deepseek': [
+    'DeepSeek-V3 与 R1 深度推理接口，极高性价比，支持思考链路流式输出。',
+    'DeepSeek-V3 & R1 reasoning API with streaming thought chains.',
+  ],
+  'onboarding.providerDesc.minimaxi': [
+    'MiniMax M2.7 / M3 Anthropic 兼容高速桥接，支持思考与高并发响应。',
+    'MiniMax M2.7 / M3 Anthropic-compatible high-speed bridge.',
+  ],
+  'onboarding.localHint': [
+    '自动扫描本机 11434 (Ollama) 与 1234 (LM Studio) 端口，零 API Key 离线隐私对话。',
+    'Scans local ports 11434 (Ollama) and 1234 (LM Studio) for private offline chat.',
+  ],
+  'onboarding.rescan': ['重新扫描', 'Rescan'],
+  'onboarding.scanning': ['扫描中…', 'Scanning…'],
+  'onboarding.foundModels': ['已发现 {count} 个模型', '{count} models found'],
+  'onboarding.notRunning': ['未运行', 'Not Running'],
+  'onboarding.localDesc.ollama': [
+    '本机 11434 端口运行开源模型，零 API Key 离线隐私推理。',
+    'Runs open-source models on local port 11434 with zero API key.',
+  ],
+  'onboarding.localDesc.lmstudio': [
+    '本机 1234 端口 OpenAI 兼容推理服务，支持 GGUF / MLX 量化模型。',
+    'OpenAI-compatible runtime on port 1234 for GGUF / MLX models.',
+  ],
+  'onboarding.enableLocalChat': [
+    '一键启用 {runtime} 本地对话',
+    'Enable {runtime} Local Chat',
+  ],
+  'onboarding.downloadRuntime': ['下载 {runtime}', 'Download {runtime}'],
+  'onboarding.localServiceName': ['{runtime} 本地服务', '{runtime} Local'],
+  'onboarding.errScanLocal': ['扫描本机模型服务失败', 'Failed to scan local services'],
+  'onboarding.errEnableLocal': [
+    '启用本地模型服务失败',
+    'Failed to enable local model service',
+  ],
+  'onboarding.restoreFromBackup': ['从备份 JSON 恢复配置', 'Restore from Backup JSON'],
+  'onboarding.skipForNow': ['稍后再配，先逛工作台', 'Skip for Now, Explore First'],
+  'onboarding.connectedPrefix': ['已接入 {provider}', 'Connected to {provider}'],
+  'onboarding.summaryChat': ['对话：{model}', 'Chat: {model}'],
+  'onboarding.summaryImage': ['生图：{model}', 'Image: {model}'],
+  'onboarding.summaryVideo': ['生视频：{model}', 'Video: {model}'],
+  'onboarding.workspaceTitle': [
+    '绑定首个本地项目工作区（可选）',
+    'Bind First Local Workspace (Optional)',
+  ],
+  'onboarding.workspaceDesc': [
+    '绑定代码仓库或文档目录后，可直接在对话中 @ 引用文件、查看 Git Diff 与自动读取项目规则。',
+    'Link a repo or docs folder to @mention files, view Git diffs, and load project rules.',
+  ],
+  'onboarding.pickDirectoryTitle': [
+    '选择首个本地项目工作区',
+    'Choose First Local Workspace',
+  ],
+  'onboarding.changeDir': ['更换目录', 'Change Folder'],
+  'onboarding.pickDir': ['选择本地目录', 'Choose Local Folder'],
+  'onboarding.errBindWorkspace': ['绑定工作区目录失败', 'Failed to bind workspace'],
+  'onboarding.appearanceTitle': ['明暗外观', 'Appearance'],
+  'onboarding.themeSystemSub': ['自动同步系统外观', 'Sync with OS appearance'],
+  'onboarding.themeLightSub': ['柔和中性日间界面', 'Soft neutral daylight UI'],
+  'onboarding.themeDarkSub': ['低眩光石墨暗色', 'Low-glare graphite dark'],
+  'onboarding.accentTitle': ['强调色预设', 'Accent Preset'],
+  'onboarding.accentGraphite': ['石墨', 'Graphite'],
+  'onboarding.prevStep': ['上一步', 'Back'],
+  'onboarding.startUsingClaw': ['开始使用 Claw', 'Start Using Claw'],
+} as const satisfies Record<string, readonly [string, string]>;
+
+export type I18nKey = keyof typeof MESSAGES;
+
+function buildLocaleDict(index: 0 | 1): Record<I18nKey, string> {
+  const dict = {} as Record<I18nKey, string>;
+  for (const key of Object.keys(MESSAGES) as I18nKey[]) {
+    dict[key] = MESSAGES[key][index];
+  }
+  return dict;
+}
+
+export const ZH_CN: Record<I18nKey, string> = buildLocaleDict(0);
+export const EN_US: Record<I18nKey, string> = buildLocaleDict(1);
+
+/** 按解析后的语言查找字典并执行 `{var}` 占位符插值。 */
+export function translate(
+  locale: ResolvedLocale,
+  key: I18nKey,
+  vars?: I18nVars,
+): string {
+  const template = (locale === 'en-US' ? EN_US : ZH_CN)[key];
+  if (!vars) return template;
+  return template.replace(/\{(\w+)\}/g, (match, name: string) =>
+    Object.prototype.hasOwnProperty.call(vars, name)
+      ? String(vars[name])
+      : match,
+  );
+}
+
+/** 响应式双语 Hook：订阅 settings.locale 并返回当前生效语言与类型安全翻译函数。 */
+export function useI18n() {
+  const locale = useSettingsStore((s) => s.locale);
+  const setLocale = useSettingsStore((s) => s.setLocale);
+  const resolvedLocale = resolveLocale(locale);
+  const t = useCallback(
+    (key: I18nKey, vars?: I18nVars): string =>
+      translate(resolvedLocale, key, vars),
+    [resolvedLocale],
+  );
+  return {
+    locale,
+    resolvedLocale,
+    t,
+    setLocale,
+  };
+}

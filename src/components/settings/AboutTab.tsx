@@ -13,6 +13,7 @@ import {
   LifeBuoyIcon,
   RefreshCwIcon,
   ShieldCheckIcon,
+  SparklesIcon,
   XCircleIcon,
 } from 'lucide-react';
 
@@ -24,15 +25,19 @@ import {
   type DiagnosticsExportResult,
 } from '@/lib/diagnostics';
 import { openExternalUrl } from '@/lib/external-links';
+import { resolveLocale } from '@/lib/i18n';
 import {
   type AvailableUpdate,
   CLAW_RELEASES_DOWNLOAD_URL,
   checkForUpdate,
 } from '@/lib/updater';
+import { useSettingsStore } from '@/stores/settings';
 
 const BRAND_ICON_SRC = '/brand/final/claw-ui-mark.svg';
 const FALLBACK_APP_VERSION = '2.1.2';
 const CLAW_ISSUES_NEW_URL = 'https://github.com/luKorea/Claw/issues/new';
+// 与 WhatsNewDialog.tsx 的 OPEN_WHATS_NEW_EVENT 保持同值，避免静态引入懒加载弹窗破坏分包隔离
+const OPEN_WHATS_NEW_EVENT = 'claw:open-whats-new';
 
 interface AboutTabProps {
   onUpdateAvailable?: (update: AvailableUpdate) => void;
@@ -45,6 +50,8 @@ function getFileBasename(filePath: string): string {
 }
 
 export function AboutTab({ onUpdateAvailable }: AboutTabProps) {
+  const locale = useSettingsStore((s) => s.locale);
+  const isEn = resolveLocale(locale) === 'en-US';
   const [version, setVersion] = useState<string>(FALLBACK_APP_VERSION);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateMessage, setUpdateMessage] = useState<string | null>(null);
@@ -125,6 +132,11 @@ export function AboutTab({ onUpdateAvailable }: AboutTabProps) {
     }
   };
 
+  const handleOpenWhatsNew = () => {
+    if (typeof window === 'undefined') return;
+    window.dispatchEvent(new CustomEvent(OPEN_WHATS_NEW_EVENT));
+  };
+
   return (
     <div className="space-y-4 text-sm">
       {/* App Hero Card */}
@@ -152,6 +164,16 @@ export function AboutTab({ onUpdateAvailable }: AboutTabProps) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="about-whats-new-btn"
+            onClick={handleOpenWhatsNew}
+          >
+            <SparklesIcon className="size-3.5" />
+            {isEn ? "What's New" : '更新日志'}
+          </Button>
           <Button
             type="button"
             variant="outline"

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircleIcon,
   ArrowLeftRightIcon,
@@ -7,6 +7,7 @@ import {
   BotIcon,
   CheckCircle2Icon,
   ChevronDownIcon,
+  ChevronUpIcon,
   Columns3Icon,
   FileCode2Icon,
   FilmIcon,
@@ -24,12 +25,14 @@ import {
 
 import { useChat } from '@/hooks/useChat';
 import { useModelSelection } from '@/hooks/useModelSelection';
+import { resolveLocale } from '@/lib/i18n';
 import { formatModelDisplayLabel } from '@/lib/model-routing';
 import { useAgentsStore } from '@/stores/agents';
 import { useApprovalsStore } from '@/stores/approvals';
 import { useChatStore, type ActiveSubagentRun } from '@/stores/chat';
 import { useKnowledgeStore } from '@/stores/knowledge';
 import { useMediaStore } from '@/stores/media';
+import { useSettingsStore } from '@/stores/settings';
 import { useSkillsStore } from '@/stores/skills';
 import { useWorkspacesStore } from '@/stores/workspaces';
 import { useWorkstationStore } from '@/stores/workstation';
@@ -49,6 +52,9 @@ import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Spinner } from '@/components/ui/spinner';
 
+export const DEFAULT_VISIBLE_WINDOW = 40;
+export const WINDOW_EXPAND_STEP = 40;
+
 const STICKY_BOTTOM_THRESHOLD_PX = 48;
 const STRIP_ATTACHMENT_TAG_RE =
   /<attachment\s+name="([^"]+)"[^>]*>[\s\S]*?<\/attachment>\s*/g;
@@ -60,12 +66,89 @@ export function MessageList() {
   const isStreaming = useChatStore((s) => s.isStreaming);
   const error = useChatStore((s) => s.error);
   const pendingApprovals = useApprovalsStore((s) => s.pending);
+  const locale = useSettingsStore((s) => s.locale);
+  const isEn = resolveLocale(locale) === 'en-US';
 
   const viewportRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const isStickyBottomRef = useRef(true);
+  const pendingScrollAnchorRef = useRef<{
+    prevScrollHeight: number;
+    prevScrollTop: number;
+  } | null>(null);
   const [showJump, setShowJump] = useState(false);
+
+  // 切换会话或首条消息 ID 变化时同步重置窗口上限，避免先渲染全量旧消息再收缩
+  const firstMessageId = messages[0]?.id ?? null;
+  const windowScopeKey = `${conversationId ?? ''}::${firstMessageId ?? ''}`;
+  const [windowState, setWindowState] = useState<{
+    scopeKey: string;
+    limit: number;
+  }>(() => ({
+    scopeKey: windowScopeKey,
+    limit: DEFAULT_VISIBLE_WINDOW,
+  }));
+  if (windowState.scopeKey !== windowScopeKey) {
+    setWindowState({
+      scopeKey: windowScopeKey,
+      limit: DEFAULT_VISIBLE_WINDOW,
+    });
+  }
+  const visibleLimit =
+    windowState.scopeKey === windowScopeKey
+      ? windowState.limit
+      : DEFAULT_VISIBLE_WINDOW;
+
+  const hiddenCount = Math.max(0, messages.length - visibleLimit);
+  const expandStep = Math.min(WINDOW_EXPAND_STEP, hiddenCount);
+  const visibleMessages = useMemo(
+    () => (hiddenCount > 0 ? messages.slice(-visibleLimit) : messages),
+    [hiddenCount, messages, visibleLimit],
+  );
+
+  const captureScrollAnchorBeforeExpand = useCallback(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    pendingScrollAnchorRef.current = {
+      prevScrollHeight: viewport.scrollHeight,
+      prevScrollTop: viewport.scrollTop,
+    };
+    isStickyBottomRef.current = false;
+  }, []);
+
+  const handleExpandEarlier = useCallback(() => {
+    captureScrollAnchorBeforeExpand();
+    setWindowState((prev) => {
+      const currentLimit =
+        prev.scopeKey === windowScopeKey ? prev.limit : DEFAULT_VISIBLE_WINDOW;
+      return {
+        scopeKey: windowScopeKey,
+        limit: currentLimit + WINDOW_EXPAND_STEP,
+      };
+    });
+  }, [captureScrollAnchorBeforeExpand, windowScopeKey]);
+
+  const handleShowAll = useCallback(() => {
+    captureScrollAnchorBeforeExpand();
+    setWindowState({
+      scopeKey: windowScopeKey,
+      limit: Number.POSITIVE_INFINITY,
+    });
+  }, [captureScrollAnchorBeforeExpand, windowScopeKey]);
+
+  // 展开更早消息后按新增内容高度回补 scrollTop，保持当前阅读位置不跳动
+  useLayoutEffect(() => {
+    const anchor = pendingScrollAnchorRef.current;
+    if (!anchor) return;
+    pendingScrollAnchorRef.current = null;
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const delta = viewport.scrollHeight - anchor.prevScrollHeight;
+    if (delta > 0) {
+      viewport.scrollTop = anchor.prevScrollTop + delta;
+    }
+  }, [visibleLimit]);
 
   const scrollToBottom = useCallback((smooth: boolean) => {
     const viewport = viewportRef.current;
@@ -83,12 +166,13 @@ export function MessageList() {
     });
   }, []);
 
-  // 切换会话时重新贴底并复位悬浮按钮
+  // 切换会话时重新贴底、清空旧锚点并复位悬浮按钮
   useEffect(() => {
+    pendingScrollAnchorRef.current = null;
     isStickyBottomRef.current = true;
     setShowJump(false);
     scrollToBottom(false);
-  }, [conversationId, scrollToBottom]);
+  }, [conversationId, firstMessageId, scrollToBottom]);
 
   // 智能贴底：仅当用户位于底部阈值（<= 48px）内时自动跟随，流式期用瞬时 scrollTop 杜绝卡顿抖动
   useEffect(() => {
@@ -156,7 +240,46 @@ export function MessageList() {
           {messages.length === 0 ? (
             <EmptyState />
           ) : (
-            messages.map((m) => <MessageItem key={m.id} message={m} />)
+            <>
+              {hiddenCount > 0 && (
+                <div
+                  data-testid="message-list-window-bar"
+                  className="flex flex-wrap items-center justify-center gap-2 pb-1"
+                >
+                  <div className="inline-flex flex-wrap items-center justify-center gap-1 rounded-full border border-border/80 bg-surface-subtle/90 px-2 py-1 text-xs shadow-2xs backdrop-blur-xs">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      data-testid="message-list-expand-earlier"
+                      className="h-6 rounded-full px-2.5 text-xs font-medium text-foreground/90 hover:bg-background"
+                      onClick={handleExpandEarlier}
+                    >
+                      <ChevronUpIcon className="size-3.5 text-muted-foreground" />
+                      <span>
+                        {isEn
+                          ? `Show ${expandStep} earlier messages (${hiddenCount} hidden)`
+                          : `显示更早的 ${expandStep} 条消息（剩余 ${hiddenCount} 条）`}
+                      </span>
+                    </Button>
+                    <span aria-hidden="true" className="h-3 w-px bg-border" />
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      data-testid="message-list-show-all"
+                      className="h-6 rounded-full px-2.5 text-xs text-muted-foreground hover:bg-background hover:text-foreground"
+                      onClick={handleShowAll}
+                    >
+                      {isEn ? 'Show all' : '显示全部'}
+                    </Button>
+                  </div>
+                </div>
+              )}
+              {visibleMessages.map((m) => (
+                <MessageItem key={m.id} message={m} />
+              ))}
+            </>
           )}
 
           {activeSubagents.length > 0 && (

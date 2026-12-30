@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 
 import type { AvailableUpdate } from '@/lib/updater';
+import { useI18n, type I18nKey } from '@/lib/i18n';
 import type { SettingsSection } from '@/types/workstation';
 import { cn } from '@/lib/utils';
 
@@ -37,92 +38,96 @@ export { normalizeSettingsSection };
 
 interface NavItemDef {
   id: SettingsSection;
-  label: string;
-  description: string;
+  labelKey: I18nKey;
+  descriptionKey: I18nKey;
   icon: typeof LayersIcon;
   fullBleed?: boolean;
 }
 
 interface NavGroupDef {
-  title: string;
+  id: string;
+  titleKey: I18nKey;
   items: readonly NavItemDef[];
 }
 
 const SETTINGS_NAV_GROUPS: readonly NavGroupDef[] = [
   {
-    title: '模型配置',
+    id: 'models',
+    titleKey: 'settings.group.models',
     items: [
       {
         id: 'providers',
-        label: '模型服务',
-        description: '管理内置、本地与自定义模型服务商及可用模型目录',
+        labelKey: 'settings.section.providers',
+        descriptionKey: 'settings.section.providersDesc',
         icon: LayersIcon,
         fullBleed: true,
       },
       {
         id: 'default-model',
-        label: '默认模型',
-        description: '配置主力助手、快问命名、翻译模型与默认思考预算',
+        labelKey: 'settings.section.defaultModel',
+        descriptionKey: 'settings.section.defaultModelDesc',
         icon: SlidersHorizontalIcon,
       },
     ],
   },
   {
-    title: '工具与扩展',
+    id: 'tools',
+    titleKey: 'settings.group.tools',
     items: [
       {
         id: 'web-search',
-        label: '网络搜索',
-        description: '配置联网搜索引擎、检索条数与网页正文阅读器',
+        labelKey: 'settings.section.webSearch',
+        descriptionKey: 'settings.section.webSearchDesc',
         icon: GlobeIcon,
       },
       {
         id: 'mcp',
-        label: 'MCP 服务器',
-        description: '管理本地 Stdio 与远程 Streamable HTTP / SSE 扩展协议',
+        labelKey: 'settings.section.mcp',
+        descriptionKey: 'settings.section.mcpDesc',
         icon: PlugIcon,
         fullBleed: true,
       },
       {
         id: 'tools',
-        label: '内置工具与安全',
-        description: '设置默认审批策略与 13 项内置自主工具开关',
+        labelKey: 'settings.section.tools',
+        descriptionKey: 'settings.section.toolsDesc',
         icon: ShieldCheckIcon,
       },
     ],
   },
   {
-    title: '常规与数据',
+    id: 'general',
+    titleKey: 'settings.group.general',
     items: [
       {
         id: 'display',
-        label: '常规与显示',
-        description: '调整界面主题、字体大小、消息密度与桌面端行为',
+        labelKey: 'settings.section.display',
+        descriptionKey: 'settings.section.displayDesc',
         icon: MonitorIcon,
       },
       {
         id: 'prompts',
-        label: '提示词预设',
-        description: '维护可复用的系统提示词模板',
+        labelKey: 'settings.section.prompts',
+        descriptionKey: 'settings.section.promptsDesc',
         icon: MessageSquareTextIcon,
         fullBleed: true,
       },
       {
         id: 'shortcuts',
-        label: '快捷键',
-        description: '查看 Claw 桌面工作台全局快捷键一览',
+        labelKey: 'settings.section.shortcuts',
+        descriptionKey: 'settings.section.shortcutsDesc',
         icon: KeyboardIcon,
       },
       {
         id: 'data',
-        label: '数据与备份',
-        description: '查看本机 SQLite 统计并执行配置 JSON 导出与恢复',
+        labelKey: 'settings.section.data',
+        descriptionKey: 'settings.section.dataDesc',
         icon: DatabaseIcon,
       },
       {
         id: 'about',
-        label: '关于与更新',
-        description: '查看客户端版本、检查更新与开源仓库',
+        labelKey: 'settings.section.about',
+        descriptionKey: 'settings.section.aboutDesc',
         icon: InfoIcon,
       },
     ],
@@ -149,6 +154,7 @@ export function SettingsWorkspace({
   onUpdateAvailable,
   onBack,
 }: SettingsWorkspaceProps) {
+  const { t } = useI18n();
   const activeItem =
     ALL_NAV_ITEMS.find((item) => item.id === activeSection) ?? ALL_NAV_ITEMS[0]!;
 
@@ -280,7 +286,7 @@ export function SettingsWorkspace({
               isCollapsed && 'sr-only',
             )}
           >
-            设置
+            {t('settings.title')}
           </h2>
           <div className="flex shrink-0 items-center gap-1">
             {onBack && !isCollapsed && (
@@ -289,19 +295,23 @@ export function SettingsWorkspace({
                 variant="ghost"
                 size="sm"
                 onClick={onBack}
-                title="返回"
+                title={t('settings.back')}
                 className="claw-press h-7 shrink-0 gap-1 whitespace-nowrap px-2 text-xs text-muted-foreground hover:text-foreground"
               >
                 <ArrowLeftIcon className="size-3.5" />
-                <span>返回</span>
+                <span>{t('settings.back')}</span>
               </Button>
             )}
             <Button
               type="button"
               variant="ghost"
               size="icon-sm"
-              aria-label={isCollapsed ? '展开设置导航' : '收起设置导航'}
-              title={isCollapsed ? '展开设置导航' : '收起设置导航'}
+              aria-label={t(
+                isCollapsed ? 'settings.expandNav' : 'settings.collapseNav',
+              )}
+              title={t(
+                isCollapsed ? 'settings.expandNav' : 'settings.collapseNav',
+              )}
               onClick={() => setUserCollapsedOverride(!isCollapsed)}
               className="claw-press size-7 shrink-0 text-muted-foreground hover:text-foreground"
             >
@@ -321,18 +331,18 @@ export function SettingsWorkspace({
               variant="ghost"
               size="icon-sm"
               onClick={onBack}
-              title="返回"
+              title={t('settings.back')}
               className="claw-press size-8 text-muted-foreground hover:text-foreground"
             >
               <ArrowLeftIcon className="size-3.5" />
-              <span className="sr-only">返回</span>
+              <span className="sr-only">{t('settings.back')}</span>
             </Button>
           </div>
         )}
 
         <nav
           ref={navRef}
-          aria-label="设置功能"
+          aria-label={t('settings.navAria')}
           className="min-h-0 flex-1 overflow-y-auto"
         >
           <div
@@ -358,18 +368,19 @@ export function SettingsWorkspace({
               </span>
             )}
             {SETTINGS_NAV_GROUPS.map((group) => (
-              <div key={group.title} className="space-y-1">
+              <div key={group.id} className="space-y-1">
                 <div
                   className={cn(
                     'whitespace-nowrap px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground/80',
                     isCollapsed && 'sr-only',
                   )}
                 >
-                  {group.title}
+                  {t(group.titleKey)}
                 </div>
                 {group.items.map((item) => {
                   const Icon = item.icon;
                   const active = item.id === activeItem.id;
+                  const label = t(item.labelKey);
                   return (
                     <button
                       key={item.id}
@@ -377,7 +388,7 @@ export function SettingsWorkspace({
                         itemRefs.current[item.id] = el;
                       }}
                       type="button"
-                      title={item.label}
+                      title={label}
                       aria-current={active ? 'page' : undefined}
                       onClick={() => onSectionChange(item.id)}
                       className={cn(
@@ -410,7 +421,7 @@ export function SettingsWorkspace({
                           isCollapsed && 'sr-only',
                         )}
                       >
-                        {item.label}
+                        {label}
                       </span>
                     </button>
                   );
@@ -431,10 +442,10 @@ export function SettingsWorkspace({
             <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-border/70 px-4 @[740px]:px-5">
               <div className="flex min-w-0 items-baseline gap-2.5">
                 <h3 className="shrink-0 text-sm font-semibold text-foreground">
-                  {activeItem.label}
+                  {t(activeItem.labelKey)}
                 </h3>
                 <p className="min-w-0 truncate text-xs text-muted-foreground">
-                  {activeItem.description}
+                  {t(activeItem.descriptionKey)}
                 </p>
               </div>
             </header>
@@ -450,10 +461,10 @@ export function SettingsWorkspace({
             <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-border/70 px-4 @[740px]:px-5">
               <div className="flex min-w-0 items-baseline gap-2.5">
                 <h3 className="shrink-0 text-sm font-semibold text-foreground">
-                  {activeItem.label}
+                  {t(activeItem.labelKey)}
                 </h3>
                 <p className="min-w-0 truncate text-xs text-muted-foreground">
-                  {activeItem.description}
+                  {t(activeItem.descriptionKey)}
                 </p>
               </div>
             </header>

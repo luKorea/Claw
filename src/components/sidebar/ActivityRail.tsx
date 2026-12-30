@@ -19,6 +19,7 @@ import {
 import { useApprovalsStore } from '@/stores/approvals';
 import { useSettingsStore } from '@/stores/settings';
 import { useWorkstationStore } from '@/stores/workstation';
+import { useI18n, type I18nKey } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import type { SettingsTab, WorkstationNavView } from '@/types/workstation';
 import {
@@ -35,8 +36,8 @@ interface ActivityRailProps {
 
 interface NavItem {
   id: WorkstationNavView;
-  label: string;
-  tooltip?: string;
+  labelKey: I18nKey;
+  tooltipKey?: I18nKey;
   shortcut?: string;
   icon: typeof MessageSquareIcon;
   match?: (view: WorkstationNavView) => boolean;
@@ -45,46 +46,46 @@ interface NavItem {
 const NAV_ITEMS: readonly NavItem[] = [
   {
     id: 'chat',
-    label: '对话工作台',
-    tooltip: '对话工作台',
+    labelKey: 'rail.chat',
+    tooltipKey: 'rail.chat',
     icon: MessageSquareIcon,
   },
   {
     id: 'media',
-    label: '视觉创作',
-    tooltip: 'AI 生图与生视频',
+    labelKey: 'rail.media',
+    tooltipKey: 'rail.mediaTooltip',
     icon: ImagePlayIcon,
   },
   {
     id: 'arena',
-    label: '多模型 Arena',
-    tooltip: '多模型 Arena 同屏对比',
+    labelKey: 'rail.arena',
+    tooltipKey: 'rail.arenaTooltip',
     icon: Columns3Icon,
   },
   {
     id: 'agents',
-    label: 'Agent 与 Skills',
+    labelKey: 'rail.agents',
     icon: BotIcon,
     match: (view) => view === 'agents' || view === 'skills',
   },
   {
     id: 'knowledge',
-    label: '本地知识库',
+    labelKey: 'rail.knowledge',
     icon: BookOpenIcon,
   },
   {
     id: 'memories',
-    label: '长期记忆',
+    labelKey: 'rail.memories',
     icon: BrainCircuitIcon,
   },
   {
     id: 'automations',
-    label: '定时自动化',
+    labelKey: 'rail.automations',
     icon: ClockIcon,
   },
   {
     id: 'analytics',
-    label: '用量与成本',
+    labelKey: 'rail.analytics',
     icon: BarChart3Icon,
   },
 ];
@@ -112,6 +113,7 @@ export function ActivityRail({
   const pendingApprovalCount = useApprovalsStore((s) => s.pending.length);
   const theme = useSettingsStore((s) => s.theme);
   const setTheme = useSettingsStore((s) => s.setTheme);
+  const { t } = useI18n();
   const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() => {
     if (typeof document !== 'undefined' && document.documentElement.classList.contains('dark')) {
       return true;
@@ -231,7 +233,7 @@ export function ActivityRail({
 
   return (
     <nav
-      aria-label="工作台主导航"
+      aria-label={t('rail.navLabel')}
       data-testid="activity-rail"
       className="flex h-full w-14 shrink-0 flex-col items-center border-r border-border/80 bg-rail py-2.5 text-rail-foreground select-none"
     >
@@ -240,7 +242,7 @@ export function ActivityRail({
         <TooltipTrigger asChild>
           <button
             type="button"
-            aria-label="Claw 对话工作台"
+            aria-label={t('rail.brandAria')}
             onClick={() => {
               if (activeNavView !== 'chat') {
                 setActiveNavView('chat');
@@ -261,7 +263,9 @@ export function ActivityRail({
             />
           </button>
         </TooltipTrigger>
-        <TooltipContent side="right" sideOffset={16}>Claw 2.0 Workstation</TooltipContent>
+        <TooltipContent side="right" sideOffset={16}>
+          {t('rail.brandTooltip')}
+        </TooltipContent>
       </Tooltip>
 
       {/* 主视图切换 */}
@@ -294,13 +298,15 @@ export function ActivityRail({
               ? item.match(activeNavView)
               : activeNavView === item.id;
             const showPendingDot = item.id === 'chat' && pendingApprovalCount > 0;
+            const label = t(item.labelKey);
+            const tooltipText = t(item.tooltipKey ?? item.labelKey);
 
             return (
               <Tooltip key={item.id}>
                 <TooltipTrigger asChild>
                   <button
                     type="button"
-                    aria-label={item.label}
+                    aria-label={label}
                     aria-current={active ? 'page' : undefined}
                     data-nav-view={item.id}
                     onClick={() => setActiveNavView(item.id)}
@@ -317,14 +323,16 @@ export function ActivityRail({
                     />
                     {showPendingDot && (
                       <span
-                        aria-label={`${pendingApprovalCount} 项待审批`}
+                        aria-label={t('rail.pendingApprovals', {
+                          count: pendingApprovalCount,
+                        })}
                         className="absolute top-1.5 right-1.5 size-2 rounded-full bg-amber-500 ring-2 ring-rail"
                       />
                     )}
                   </button>
                 </TooltipTrigger>
                 <TooltipContent side="right" sideOffset={16} className="flex items-center gap-2">
-                  <span>{item.tooltip ?? item.label}</span>
+                  <span>{tooltipText}</span>
                   {item.shortcut && <kbd className="kbd-chip">{item.shortcut}</kbd>}
                 </TooltipContent>
               </Tooltip>
@@ -337,14 +345,16 @@ export function ActivityRail({
             <TooltipTrigger asChild>
               <button
                 type="button"
-                aria-label="展开会话侧栏"
+                aria-label={t('rail.expandSidebar')}
                 onClick={onToggleSidebar}
                 className="claw-panel-enter claw-press mt-1 flex size-9 items-center justify-center rounded-lg text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]"
               >
                 <PanelLeftIcon className="size-4" />
               </button>
             </TooltipTrigger>
-            <TooltipContent side="right" sideOffset={16}>展开会话侧栏 (⌘B)</TooltipContent>
+            <TooltipContent side="right" sideOffset={16}>
+              {t('rail.expandSidebarTooltip')}
+            </TooltipContent>
           </Tooltip>
         )}
       </div>
@@ -355,21 +365,23 @@ export function ActivityRail({
           <TooltipTrigger asChild>
             <button
               type="button"
-              aria-label="全局命令与搜索"
+              aria-label={t('rail.search')}
               onClick={() => setCommandPaletteOpen(true)}
               className="claw-press group/tool flex size-9 items-center justify-center rounded-lg text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]"
             >
               <SearchIcon className="size-[18px] transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] group-hover/tool:scale-[1.05]" />
             </button>
           </TooltipTrigger>
-          <TooltipContent side="right" sideOffset={16}>全局搜索与命令 (⌘K)</TooltipContent>
+          <TooltipContent side="right" sideOffset={16}>
+            {t('rail.searchTooltip')}
+          </TooltipContent>
         </Tooltip>
 
         <Tooltip>
           <TooltipTrigger asChild>
             <button
               type="button"
-              aria-label="快问浮窗"
+              aria-label={t('rail.spotlight')}
               onClick={() => setSpotlightPreviewOpen(!spotlightPreviewOpen)}
               className={cn(
                 'claw-press group/tool flex size-9 items-center justify-center rounded-lg',
@@ -381,14 +393,18 @@ export function ActivityRail({
               <ZapIcon className="size-[18px] transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] group-hover/tool:scale-[1.05]" />
             </button>
           </TooltipTrigger>
-          <TooltipContent side="right" sideOffset={16}>快问浮窗 Spotlight (⌘⇧P)</TooltipContent>
+          <TooltipContent side="right" sideOffset={16}>
+            {t('rail.spotlightTooltip')}
+          </TooltipContent>
         </Tooltip>
 
         <Tooltip>
           <TooltipTrigger asChild>
             <button
               type="button"
-              aria-label={isEffectiveDark ? '切换到浅色主题' : '切换到深色主题'}
+              aria-label={t(
+                isEffectiveDark ? 'rail.switchToLight' : 'rail.switchToDark',
+              )}
               onClick={() => setTheme(isEffectiveDark ? 'light' : 'dark')}
               className="claw-press flex size-9 items-center justify-center rounded-lg text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]"
             >
@@ -415,7 +431,11 @@ export function ActivityRail({
             </button>
           </TooltipTrigger>
           <TooltipContent side="right" sideOffset={16}>
-            {isEffectiveDark ? '切换到浅色模式' : '切换到深色模式'}
+            {t(
+              isEffectiveDark
+                ? 'rail.switchToLightTooltip'
+                : 'rail.switchToDarkTooltip',
+            )}
           </TooltipContent>
         </Tooltip>
 
@@ -423,7 +443,7 @@ export function ActivityRail({
           <TooltipTrigger asChild>
             <button
               type="button"
-              aria-label="打开设置"
+              aria-label={t('rail.settings')}
               aria-current={settingsActive ? 'page' : undefined}
               data-nav-view="settings"
               onClick={() => onOpenSettings('providers')}
@@ -446,7 +466,9 @@ export function ActivityRail({
               />
             </button>
           </TooltipTrigger>
-          <TooltipContent side="right" sideOffset={16}>设置 (⌘,)</TooltipContent>
+          <TooltipContent side="right" sideOffset={16}>
+            {t('rail.settingsTooltip')}
+          </TooltipContent>
         </Tooltip>
       </div>
     </nav>

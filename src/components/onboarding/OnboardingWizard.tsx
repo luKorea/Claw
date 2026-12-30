@@ -38,7 +38,6 @@ import {
 import {
   BUILTIN_PROVIDER_META,
   LOCAL_RUNTIME_META,
-  PROTOCOL_LABELS,
   QUICK_PROVIDER_PRESETS,
   inferModelModality,
   type QuickProviderPreset,
@@ -61,6 +60,7 @@ import {
 import { Spinner } from '@/components/ui/spinner';
 import { testCustomProviderChat } from '@/lib/customProviders';
 import { openExternalUrl } from '@/lib/external-links';
+import { useI18n, type I18nKey, type I18nVars } from '@/lib/i18n';
 import { listCustomProviderModels, setApiKey } from '@/lib/keyring';
 import { pickLocalDirectory } from '@/lib/local-picker';
 import {
@@ -127,59 +127,132 @@ const RELAY_PRESET_ORDER = [
   'custom',
 ] as const;
 
+const RELAY_PRESET_LABEL_KEYS: Record<string, I18nKey> = {
+  newapi: 'onboarding.preset.newapi',
+  openrouter: 'onboarding.preset.openrouter',
+  siliconflow: 'onboarding.preset.siliconflow',
+  volcengine: 'onboarding.preset.volcengine',
+  dashscope: 'onboarding.preset.dashscope',
+  custom: 'onboarding.preset.custom',
+};
+
+const PROTOCOL_KEYS: Record<CustomProviderProtocol, I18nKey> = {
+  'openai-compatible': 'onboarding.protocol.openai',
+  'anthropic-compatible': 'onboarding.protocol.anthropic',
+};
+
+const PROVIDER_DESC_KEYS: Record<StaticProviderId, I18nKey> = {
+  anthropic: 'onboarding.providerDesc.anthropic',
+  openai: 'onboarding.providerDesc.openai',
+  deepseek: 'onboarding.providerDesc.deepseek',
+  minimaxi: 'onboarding.providerDesc.minimaxi',
+};
+
+const LOCAL_DESC_KEYS: Record<LocalModelRuntime, I18nKey> = {
+  ollama: 'onboarding.localDesc.ollama',
+  lmstudio: 'onboarding.localDesc.lmstudio',
+};
+
 const THEME_OPTIONS: ReadonlyArray<{
   id: Theme;
-  label: string;
-  subtitle: string;
+  labelKey: I18nKey;
+  subtitleKey: I18nKey;
   icon: typeof SunIcon;
 }> = [
-  { id: 'system', label: '跟随系统', subtitle: '自动同步系统外观', icon: MonitorIcon },
-  { id: 'light', label: '浅色', subtitle: '柔和中性日间界面', icon: SunIcon },
-  { id: 'dark', label: '深色', subtitle: '低眩光石墨暗色', icon: MoonIcon },
+  {
+    id: 'system',
+    labelKey: 'display.themeSystem',
+    subtitleKey: 'onboarding.themeSystemSub',
+    icon: MonitorIcon,
+  },
+  {
+    id: 'light',
+    labelKey: 'display.themeLight',
+    subtitleKey: 'onboarding.themeLightSub',
+    icon: SunIcon,
+  },
+  {
+    id: 'dark',
+    labelKey: 'display.themeDark',
+    subtitleKey: 'onboarding.themeDarkSub',
+    icon: MoonIcon,
+  },
 ];
 
 const ACCENT_PRESETS: ReadonlyArray<{
   id: ThemePreset;
-  label: string;
+  labelKey: I18nKey;
   lightHex: string;
   darkHex: string;
 }> = [
-  { id: 'cobalt-blue', label: '工程钴蓝', lightHex: '#044AE9', darkHex: '#3B82F6' },
-  { id: 'cherry-green', label: 'Cherry 翡翠绿', lightHex: '#00B96B', darkHex: '#00B96B' },
-  { id: 'graphite', label: '石墨', lightHex: '#1F1F1F', darkHex: '#E5E5E5' },
-  { id: 'claude-amber', label: '暖陶橙', lightHex: '#b8502f', darkHex: '#e07b58' },
-  { id: 'violet', label: '静谧紫', lightHex: '#7C3AED', darkHex: '#8B5CF6' },
-  { id: 'cherry-crimson', label: '樱桃绯红', lightHex: '#E11D48', darkHex: '#F43F5E' },
+  {
+    id: 'cobalt-blue',
+    labelKey: 'display.preset.cobaltBlue',
+    lightHex: '#044AE9',
+    darkHex: '#3B82F6',
+  },
+  {
+    id: 'cherry-green',
+    labelKey: 'display.preset.cherryGreen',
+    lightHex: '#00B96B',
+    darkHex: '#00B96B',
+  },
+  {
+    id: 'graphite',
+    labelKey: 'onboarding.accentGraphite',
+    lightHex: '#1F1F1F',
+    darkHex: '#E5E5E5',
+  },
+  {
+    id: 'claude-amber',
+    labelKey: 'display.preset.claudeAmber',
+    lightHex: '#b8502f',
+    darkHex: '#e07b58',
+  },
+  {
+    id: 'violet',
+    labelKey: 'display.preset.violet',
+    lightHex: '#7C3AED',
+    darkHex: '#8B5CF6',
+  },
+  {
+    id: 'cherry-crimson',
+    labelKey: 'display.preset.cherryCrimson',
+    lightHex: '#E11D48',
+    darkHex: '#F43F5E',
+  },
 ];
 
 const LOCAL_RUNTIMES: readonly LocalModelRuntime[] = ['ollama', 'lmstudio'];
 
-function validateSafeBaseUrl(rawUrl: string): string | null {
+type TranslateFn = (key: I18nKey, vars?: I18nVars) => string;
+
+function validateSafeBaseUrl(rawUrl: string, t: TranslateFn): string | null {
   const normalized = normalizeBaseUrl(rawUrl);
   if (!normalized) {
-    return '请填写 API Base URL（例如 https://api.example.com/v1）';
+    return t('onboarding.errBaseUrlEmpty');
   }
   let parsed: URL;
   try {
     parsed = new URL(normalized);
   } catch {
-    return 'API 地址格式不正确，请输入包含 https:// 或 http://localhost 的完整地址';
+    return t('onboarding.errBaseUrlInvalid');
   }
   const isLocalHttp =
     parsed.protocol === 'http:' &&
     ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname.toLowerCase());
   if (parsed.protocol !== 'https:' && !isLocalHttp) {
-    return 'API 地址必须使用 https://，或本机 http://localhost / 127.0.0.1';
+    return t('onboarding.errBaseUrlScheme');
   }
   return null;
 }
 
-function deriveProviderNameFromUrl(rawUrl: string): string {
+function deriveProviderNameFromUrl(rawUrl: string, t: TranslateFn): string {
   try {
     const host = new URL(normalizeBaseUrl(rawUrl)).hostname;
-    return host || '自定义中转站';
+    return host || t('onboarding.customRelayFallbackName');
   } catch {
-    return '自定义中转站';
+    return t('onboarding.customRelayFallbackName');
   }
 }
 
@@ -220,6 +293,7 @@ export function OnboardingWizard({
   onSkip,
   onRestoreFromBackup,
 }: OnboardingWizardProps) {
+  const { resolvedLocale, t, setLocale } = useI18n();
   const createProvider = useCustomProvidersStore((s) => s.createProvider);
   const customProviders = useCustomProvidersStore((s) => s.providers);
   const saveOfficialKey = useProviderKeysStore((s) => s.saveKey);
@@ -253,7 +327,7 @@ export function OnboardingWizard({
     kind: 'idle' | 'ok' | 'error';
     message: string;
   }>({ kind: 'idle', message: '' });
-  const [relayName, setRelayName] = useState('NewAPI / OneAPI 中转站');
+  const [relayName, setRelayName] = useState(() => t('onboarding.preset.newapi'));
   const [relayProtocol, setRelayProtocol] =
     useState<CustomProviderProtocol>('openai-compatible');
   const [relayStreamMode, setRelayStreamMode] =
@@ -299,11 +373,13 @@ export function OnboardingWizard({
       setLocalDiscoveries(Array.isArray(results) ? results : []);
     } catch (err) {
       setLocalDiscoveries([]);
-      setLocalError(err instanceof Error ? err.message : '扫描本机模型服务失败');
+      setLocalError(
+        err instanceof Error ? err.message : t('onboarding.errScanLocal'),
+      );
     } finally {
       setScanningLocal(false);
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     if (connectMode === 'local') {
@@ -311,9 +387,14 @@ export function OnboardingWizard({
     }
   }, [connectMode, scanLocal]);
 
+  const getPresetDisplayName = (preset: QuickProviderPreset): string => {
+    const key = RELAY_PRESET_LABEL_KEYS[preset.id];
+    return key ? t(key) : preset.name;
+  };
+
   const applyRelayPreset = (preset: QuickProviderPreset) => {
     setSelectedPresetId(preset.id);
-    setRelayName(preset.id === 'custom' ? '' : preset.name);
+    setRelayName(preset.id === 'custom' ? '' : getPresetDisplayName(preset));
     setRelayProtocol(preset.protocol);
     setRelayStreamMode('auto');
     // NewAPI / OneAPI 示例占位域名留空让用户输入真实中转站地址，其余官方网关自动预填
@@ -342,20 +423,24 @@ export function OnboardingWizard({
       setRelayError(null);
       setShareFeedback({
         kind: 'ok',
-        message: `已一键填充「${decoded.name}」配置（${decoded.modelIds.length} 个模型，无密钥），请输入你自己的 API 密钥`,
+        message: t('onboarding.shareCodeFilled', {
+          name: decoded.name,
+          count: decoded.modelIds.length,
+        }),
       });
       window.setTimeout(() => relayKeyInputRef.current?.focus(), 0);
     } catch (err) {
       setShareFeedback({
         kind: 'error',
-        message: err instanceof Error ? err.message : '分享码无效',
+        message:
+          err instanceof Error ? err.message : t('onboarding.shareCodeInvalid'),
       });
     }
   };
 
   const handleRelayConnect = async () => {
     setRelayError(null);
-    const urlError = validateSafeBaseUrl(relayBaseUrl);
+    const urlError = validateSafeBaseUrl(relayBaseUrl, t);
     if (urlError) {
       setRelayError(urlError);
       return;
@@ -365,7 +450,7 @@ export function OnboardingWizard({
     const isLocal = LOCAL_LOOPBACK_RE.test(normalizedUrl);
     const effectiveKey = relayApiKey.trim() || (isLocal ? 'local' : '');
     if (!effectiveKey) {
-      setRelayError('请先填写你的 API 密钥（本机 localhost 服务可留空）');
+      setRelayError(t('onboarding.errKeyRequired'));
       relayKeyInputRef.current?.focus();
       return;
     }
@@ -442,7 +527,7 @@ export function OnboardingWizard({
       );
 
       const resolvedName =
-        relayName.trim() || deriveProviderNameFromUrl(normalizedUrl);
+        relayName.trim() || deriveProviderNameFromUrl(normalizedUrl, t);
       const created = await createProvider({
         name: resolvedName,
         protocol: relayProtocol,
@@ -475,7 +560,7 @@ export function OnboardingWizard({
       setStep(2);
     } catch (err) {
       setRelayError(
-        err instanceof Error ? err.message : '连接失败，请检查 API 地址与密钥',
+        err instanceof Error ? err.message : t('onboarding.errConnectFailed'),
       );
     } finally {
       setRelayConnecting(false);
@@ -486,7 +571,7 @@ export function OnboardingWizard({
     setOfficialError(null);
     const trimmed = officialApiKey.trim();
     if (!trimmed) {
-      setOfficialError('请先粘贴官方平台 API 密钥');
+      setOfficialError(t('onboarding.errOfficialKeyEmpty'));
       return;
     }
 
@@ -506,7 +591,9 @@ export function OnboardingWizard({
       });
       setStep(2);
     } catch (err) {
-      setOfficialError(err instanceof Error ? err.message : '保存 API 密钥失败');
+      setOfficialError(
+        err instanceof Error ? err.message : t('onboarding.errOfficialKeySave'),
+      );
     } finally {
       setOfficialSaving(false);
     }
@@ -529,7 +616,7 @@ export function OnboardingWizard({
       const targetProvider =
         existing ??
         (await createProvider({
-          name: `${meta.label} 本地服务`,
+          name: t('onboarding.localServiceName', { runtime: meta.label }),
           protocol: 'openai-compatible',
           baseUrl: discovery.baseUrl,
           modelIds: effectiveModels,
@@ -555,7 +642,9 @@ export function OnboardingWizard({
       });
       setStep(2);
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : '启用本地模型服务失败');
+      setLocalError(
+        err instanceof Error ? err.message : t('onboarding.errEnableLocal'),
+      );
     } finally {
       setActivatingRuntime(null);
     }
@@ -565,7 +654,7 @@ export function OnboardingWizard({
     setWorkspaceError(null);
     setPickingWorkspace(true);
     try {
-      const picked = await pickLocalDirectory('选择首个本地项目工作区');
+      const picked = await pickLocalDirectory(t('onboarding.pickDirectoryTitle'));
       if (!picked) return;
       const created = await createWorkspace({
         name: picked.name,
@@ -573,7 +662,9 @@ export function OnboardingWizard({
       });
       setBoundWorkspace({ name: created.name, rootPath: created.rootPath });
     } catch (err) {
-      setWorkspaceError(err instanceof Error ? err.message : '绑定工作区目录失败');
+      setWorkspaceError(
+        err instanceof Error ? err.message : t('onboarding.errBindWorkspace'),
+      );
     } finally {
       setPickingWorkspace(false);
     }
@@ -618,55 +709,93 @@ export function OnboardingWizard({
             </div>
             <div>
               <h1 className="text-lg font-semibold tracking-tight text-foreground">
-                欢迎使用 Claw
+                {t('onboarding.welcome')}
               </h1>
               <p className="text-xs text-muted-foreground">
                 {step === 1
-                  ? '第 1 步 / 共 2 步 · 连接你的第一个模型（30 秒开跑）'
-                  : '第 2 步 / 共 2 步 · 个性化工作台（可选，1 键完成）'}
+                  ? t('onboarding.step1Subtitle')
+                  : t('onboarding.step2Subtitle')}
               </p>
             </div>
           </div>
 
-          <nav
-            aria-label="引导步骤"
-            className="flex items-center gap-2 rounded-full border bg-card px-3 py-1.5 text-xs shadow-2xs"
-          >
-            <span
-              className={cn(
-                'inline-flex items-center gap-1.5 font-medium',
-                step === 1 ? 'text-primary' : 'text-emerald-600 dark:text-emerald-400',
-              )}
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              role="group"
+              aria-label={t('display.languageTitle')}
+              data-testid="onboarding-locale-toggle"
+              className="inline-flex items-center rounded-full border bg-card p-0.5 text-[11px] font-medium shadow-2xs"
             >
-              {step > 1 ? (
-                <CheckCircle2Icon className="size-3.5" />
-              ) : (
-                <span className="flex size-4 items-center justify-center rounded-full bg-primary text-[10px] font-bold text-primary-foreground">
-                  1
-                </span>
-              )}
-              连接模型
-            </span>
-            <span className="text-muted-foreground/50">/</span>
-            <span
-              className={cn(
-                'inline-flex items-center gap-1.5 font-medium',
-                step === 2 ? 'text-primary' : 'text-muted-foreground',
-              )}
+              <button
+                type="button"
+                aria-pressed={resolvedLocale === 'zh-CN'}
+                onClick={() => setLocale('zh-CN')}
+                className={cn(
+                  'claw-press rounded-full px-2 py-0.5 transition-colors',
+                  resolvedLocale === 'zh-CN'
+                    ? 'bg-primary text-primary-foreground'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                中
+              </button>
+              <button
+                type="button"
+                aria-pressed={resolvedLocale === 'en-US'}
+                onClick={() => setLocale('en-US')}
+                className={cn(
+                  'claw-press rounded-full px-2 py-0.5 transition-colors',
+                  resolvedLocale === 'en-US'
+                    ? 'bg-primary text-primary-foreground'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                EN
+              </button>
+            </div>
+
+            <nav
+              aria-label={t('onboarding.stepsNavAria')}
+              className="flex items-center gap-2 rounded-full border bg-card px-3 py-1.5 text-xs shadow-2xs"
             >
               <span
                 className={cn(
-                  'flex size-4 items-center justify-center rounded-full text-[10px] font-bold',
-                  step === 2
-                    ? 'bg-primary text-primary-foreground'
-                    : 'bg-muted text-muted-foreground',
+                  'inline-flex items-center gap-1.5 font-medium',
+                  step === 1
+                    ? 'text-primary'
+                    : 'text-emerald-600 dark:text-emerald-400',
                 )}
               >
-                2
+                {step > 1 ? (
+                  <CheckCircle2Icon className="size-3.5" />
+                ) : (
+                  <span className="flex size-4 items-center justify-center rounded-full bg-primary text-[10px] font-bold text-primary-foreground">
+                    1
+                  </span>
+                )}
+                {t('onboarding.step1Label')}
               </span>
-              个性化工作台
-            </span>
-          </nav>
+              <span className="text-muted-foreground/50">/</span>
+              <span
+                className={cn(
+                  'inline-flex items-center gap-1.5 font-medium',
+                  step === 2 ? 'text-primary' : 'text-muted-foreground',
+                )}
+              >
+                <span
+                  className={cn(
+                    'flex size-4 items-center justify-center rounded-full text-[10px] font-bold',
+                    step === 2
+                      ? 'bg-primary text-primary-foreground'
+                      : 'bg-muted text-muted-foreground',
+                  )}
+                >
+                  2
+                </span>
+                {t('onboarding.step2Label')}
+              </span>
+            </nav>
+          </div>
         </header>
 
         {/* Main Card */}
@@ -676,7 +805,7 @@ export function OnboardingWizard({
               {/* 3 Connection Mode Cards */}
               <div
                 role="tablist"
-                aria-label="模型接入方式"
+                aria-label={t('onboarding.modeListAria')}
                 className="grid gap-2.5 sm:grid-cols-3"
               >
                 <button
@@ -696,14 +825,14 @@ export function OnboardingWizard({
                       <SparklesIcon className="size-4" />
                     </span>
                     <span className="rounded-full bg-primary/12 px-2 py-0.5 text-[10px] font-semibold text-primary">
-                      推荐
+                      {t('onboarding.recommended')}
                     </span>
                   </div>
                   <div className="text-xs font-semibold text-foreground">
-                    中转站 / 分享码一键接入
+                    {t('onboarding.tabRelayTitle')}
                   </div>
                   <p className="text-[11px] leading-snug text-muted-foreground">
-                    粘贴分享码或选聚合平台，自动拉取并分配对话/生图/生视频模型
+                    {t('onboarding.tabRelayDesc')}
                   </p>
                 </button>
 
@@ -723,10 +852,10 @@ export function OnboardingWizard({
                     <KeyRoundIcon className="size-4" />
                   </span>
                   <div className="text-xs font-semibold text-foreground">
-                    官方平台直连
+                    {t('onboarding.tabOfficialTitle')}
                   </div>
                   <p className="text-[11px] leading-snug text-muted-foreground">
-                    Anthropic / OpenAI / DeepSeek / MiniMax 原生直连
+                    {t('onboarding.tabOfficialDesc')}
                   </p>
                 </button>
 
@@ -746,10 +875,10 @@ export function OnboardingWizard({
                     <CpuIcon className="size-4" />
                   </span>
                   <div className="text-xs font-semibold text-foreground">
-                    本机 Ollama / LM Studio
+                    {t('onboarding.tabLocalTitle')}
                   </div>
                   <p className="text-[11px] leading-snug text-muted-foreground">
-                    免 API Key 自动探测本机离线模型，一键免费体验
+                    {t('onboarding.tabLocalDesc')}
                   </p>
                 </button>
               </div>
@@ -765,7 +894,7 @@ export function OnboardingWizard({
                         className="flex items-center gap-1.5 text-xs font-semibold"
                       >
                         <Share2Icon className="size-3.5 text-primary" />
-                        有好友发来的分享码？直接粘贴一键填充
+                        {t('onboarding.shareCodeLabel')}
                       </Label>
                       <span className="text-[10px] text-muted-foreground">
                         claw-provider://v1/...
@@ -775,7 +904,7 @@ export function OnboardingWizard({
                       <Input
                         id="onboarding-share-code"
                         value={shareCodeInput}
-                        placeholder="粘贴 claw-provider://v1/... 分享码"
+                        placeholder={t('onboarding.shareCodePlaceholder')}
                         autoComplete="off"
                         spellCheck={false}
                         className="h-8 bg-background font-mono text-xs"
@@ -804,7 +933,7 @@ export function OnboardingWizard({
                         disabled={!shareCodeInput.trim()}
                         onClick={() => applyShareCode()}
                       >
-                        解析填充
+                        {t('onboarding.parseFill')}
                       </Button>
                     </div>
                     {shareFeedback.kind !== 'idle' && (
@@ -825,7 +954,7 @@ export function OnboardingWizard({
                   {/* Quick presets */}
                   <div className="space-y-1.5">
                     <span className="text-[11px] font-medium text-muted-foreground">
-                      常用聚合平台与中转站预设
+                      {t('onboarding.presetsLabel')}
                     </span>
                     <div className="flex flex-wrap gap-1.5">
                       {orderedPresets.map((preset) => {
@@ -843,7 +972,7 @@ export function OnboardingWizard({
                                 : 'border-border bg-background text-foreground/85 hover:border-primary/40 hover:bg-muted/40',
                             )}
                           >
-                            {preset.name}
+                            {getPresetDisplayName(preset)}
                           </button>
                         );
                       })}
@@ -854,12 +983,12 @@ export function OnboardingWizard({
                   <div className="grid gap-3 sm:grid-cols-2">
                     <div className="space-y-1.5">
                       <Label htmlFor="onboarding-relay-name" className="text-xs">
-                        服务商名称
+                        {t('onboarding.providerNameLabel')}
                       </Label>
                       <Input
                         id="onboarding-relay-name"
                         value={relayName}
-                        placeholder="例如：公司中转站 / OpenRouter"
+                        placeholder={t('onboarding.providerNamePlaceholder')}
                         autoComplete="off"
                         className="h-9 text-xs"
                         onChange={(e) => setRelayName(e.target.value)}
@@ -867,22 +996,27 @@ export function OnboardingWizard({
                     </div>
 
                     <div className="space-y-1.5">
-                      <Label className="text-xs">接口协议</Label>
+                      <Label className="text-xs">
+                        {t('onboarding.protocolLabel')}
+                      </Label>
                       <Select
                         value={relayProtocol}
                         onValueChange={(v) =>
                           setRelayProtocol(v as CustomProviderProtocol)
                         }
                       >
-                        <SelectTrigger aria-label="接口协议" className="h-9 text-xs">
+                        <SelectTrigger
+                          aria-label={t('onboarding.protocolLabel')}
+                          className="h-9 text-xs"
+                        >
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
                           {(
-                            Object.keys(PROTOCOL_LABELS) as CustomProviderProtocol[]
+                            Object.keys(PROTOCOL_KEYS) as CustomProviderProtocol[]
                           ).map((key) => (
                             <SelectItem key={key} value={key}>
-                              {PROTOCOL_LABELS[key]}
+                              {t(PROTOCOL_KEYS[key])}
                             </SelectItem>
                           ))}
                         </SelectContent>
@@ -891,7 +1025,7 @@ export function OnboardingWizard({
 
                     <div className="space-y-1.5 sm:col-span-2">
                       <Label htmlFor="onboarding-relay-url" className="text-xs">
-                        API 地址 (Base URL)
+                        {t('onboarding.baseUrlLabel')}
                       </Label>
                       <Input
                         id="onboarding-relay-url"
@@ -909,7 +1043,7 @@ export function OnboardingWizard({
 
                     <div className="space-y-1.5 sm:col-span-2">
                       <Label htmlFor="onboarding-relay-key" className="text-xs">
-                        API 密钥（仅保存在本机安全配置中，绝不上传）
+                        {t('onboarding.apiKeyLabel')}
                       </Label>
                       <div className="relative">
                         <Input
@@ -936,7 +1070,11 @@ export function OnboardingWizard({
                           type="button"
                           variant="ghost"
                           size="icon-sm"
-                          aria-label={showRelayKey ? '隐藏密钥' : '显示密钥'}
+                          aria-label={t(
+                            showRelayKey
+                              ? 'onboarding.hideKey'
+                              : 'onboarding.showKey',
+                          )}
                           className="absolute top-1/2 right-1 size-7 -translate-y-1/2"
                           onClick={() => setShowRelayKey((prev) => !prev)}
                         >
@@ -971,7 +1109,7 @@ export function OnboardingWizard({
                       ) : (
                         <PlayIcon className="size-3.5" />
                       )}
-                      测试连接并拉取模型
+                      {t('onboarding.testAndFetch')}
                     </Button>
                   </div>
                 </div>
@@ -1022,10 +1160,12 @@ export function OnboardingWizard({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
                         <p className="text-xs font-semibold text-foreground">
-                          {officialMeta.label} 官方直连
+                          {t('onboarding.officialDirectTitle', {
+                            provider: officialMeta.label,
+                          })}
                         </p>
                         <p className="mt-0.5 text-[11px] text-muted-foreground">
-                          {officialMeta.description}
+                          {t(PROVIDER_DESC_KEYS[officialProvider])}
                         </p>
                       </div>
                       <Button
@@ -1039,14 +1179,16 @@ export function OnboardingWizard({
                           )
                         }
                       >
-                        前往官方控制台获取 Key
+                        {t('onboarding.getKeyConsole')}
                         <ExternalLinkIcon className="size-3" />
                       </Button>
                     </div>
 
                     <div className="space-y-1.5">
                       <Label htmlFor="onboarding-official-key" className="text-xs">
-                        {officialMeta.label} API 密钥
+                        {t('onboarding.officialKeyLabel', {
+                          provider: officialMeta.label,
+                        })}
                       </Label>
                       <div className="relative">
                         <Input
@@ -1072,7 +1214,11 @@ export function OnboardingWizard({
                           type="button"
                           variant="ghost"
                           size="icon-sm"
-                          aria-label={showOfficialKey ? '隐藏密钥' : '显示密钥'}
+                          aria-label={t(
+                            showOfficialKey
+                              ? 'onboarding.hideKey'
+                              : 'onboarding.showKey',
+                          )}
                           className="absolute top-1/2 right-1 size-7 -translate-y-1/2"
                           onClick={() => setShowOfficialKey((prev) => !prev)}
                         >
@@ -1107,7 +1253,7 @@ export function OnboardingWizard({
                       ) : (
                         <ArrowRightIcon className="size-3.5" />
                       )}
-                      保存密钥并继续
+                      {t('onboarding.saveKeyContinue')}
                     </Button>
                   </div>
                 </div>
@@ -1118,7 +1264,7 @@ export function OnboardingWizard({
                 <div className="space-y-3.5">
                   <div className="flex items-center justify-between gap-2">
                     <p className="text-xs text-muted-foreground">
-                      自动扫描本机 11434 (Ollama) 与 1234 (LM Studio) 端口，零 API Key 离线隐私对话。
+                      {t('onboarding.localHint')}
                     </p>
                     <Button
                       type="button"
@@ -1131,7 +1277,7 @@ export function OnboardingWizard({
                       <RefreshCwIcon
                         className={cn('size-3', scanningLocal && 'animate-spin')}
                       />
-                      重新扫描
+                      {t('onboarding.rescan')}
                     </Button>
                   </div>
 
@@ -1167,20 +1313,22 @@ export function OnboardingWizard({
                               </div>
                               {scanningLocal ? (
                                 <span className="text-[11px] text-muted-foreground">
-                                  扫描中…
+                                  {t('onboarding.scanning')}
                                 </span>
                               ) : isAvailable ? (
                                 <span className="rounded-full border border-emerald-500/30 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
-                                  已发现 {discovery?.models.length} 个模型
+                                  {t('onboarding.foundModels', {
+                                    count: discovery?.models.length ?? 0,
+                                  })}
                                 </span>
                               ) : (
                                 <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
-                                  未运行
+                                  {t('onboarding.notRunning')}
                                 </span>
                               )}
                             </div>
                             <p className="text-[11px] text-muted-foreground">
-                              {meta.description}
+                              {t(LOCAL_DESC_KEYS[runtime])}
                             </p>
                             {isAvailable && discovery && (
                               <div className="flex flex-wrap gap-1 pt-1">
@@ -1213,7 +1361,9 @@ export function OnboardingWizard({
                               ) : (
                                 <ServerIcon className="size-3.5" />
                               )}
-                              一键启用 {meta.label} 本地对话
+                              {t('onboarding.enableLocalChat', {
+                                runtime: meta.label,
+                              })}
                             </Button>
                           ) : (
                             <Button
@@ -1222,7 +1372,9 @@ export function OnboardingWizard({
                               size="sm"
                               onClick={() => void openExternalUrl(meta.docsUrl)}
                             >
-                              下载 {meta.label}
+                              {t('onboarding.downloadRuntime', {
+                                runtime: meta.label,
+                              })}
                               <ExternalLinkIcon className="size-3" />
                             </Button>
                           )}
@@ -1256,7 +1408,7 @@ export function OnboardingWizard({
                   }}
                 >
                   <DatabaseIcon className="size-3.5" />
-                  从备份 JSON 恢复配置
+                  {t('onboarding.restoreFromBackup')}
                 </Button>
 
                 <Button
@@ -1266,7 +1418,7 @@ export function OnboardingWizard({
                   className="h-8 text-xs text-muted-foreground hover:text-foreground"
                   onClick={handleSkipNow}
                 >
-                  稍后再配，先逛工作台
+                  {t('onboarding.skipForNow')}
                 </Button>
               </div>
             </div>
@@ -1282,19 +1434,27 @@ export function OnboardingWizard({
                   <div className="flex flex-wrap items-center gap-2">
                     <CheckCircle2Icon className="size-4 shrink-0" />
                     <span className="font-semibold">
-                      已接入 {connectionSummary.providerName}
+                      {t('onboarding.connectedPrefix', {
+                        provider: connectionSummary.providerName,
+                      })}
                     </span>
                     <span className="rounded bg-background/70 px-1.5 py-0.5 font-mono text-[11px] text-foreground">
-                      对话：{connectionSummary.chatModel}
+                      {t('onboarding.summaryChat', {
+                        model: connectionSummary.chatModel,
+                      })}
                     </span>
                     {connectionSummary.imageModel && (
                       <span className="rounded bg-background/70 px-1.5 py-0.5 font-mono text-[11px] text-foreground">
-                        生图：{connectionSummary.imageModel}
+                        {t('onboarding.summaryImage', {
+                          model: connectionSummary.imageModel,
+                        })}
                       </span>
                     )}
                     {connectionSummary.videoModel && (
                       <span className="rounded bg-background/70 px-1.5 py-0.5 font-mono text-[11px] text-foreground">
-                        生视频：{connectionSummary.videoModel}
+                        {t('onboarding.summaryVideo', {
+                          model: connectionSummary.videoModel,
+                        })}
                       </span>
                     )}
                   </div>
@@ -1307,10 +1467,10 @@ export function OnboardingWizard({
                   <div className="min-w-0 flex-1 space-y-0.5">
                     <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
                       <FolderOpenIcon className="size-4 text-primary" />
-                      绑定首个本地项目工作区（可选）
+                      {t('onboarding.workspaceTitle')}
                     </div>
                     <p className="text-[11px] text-muted-foreground">
-                      绑定代码仓库或文档目录后，可直接在对话中 @ 引用文件、查看 Git Diff 与自动读取项目规则。
+                      {t('onboarding.workspaceDesc')}
                     </p>
                   </div>
                   <Button
@@ -1325,7 +1485,9 @@ export function OnboardingWizard({
                     ) : (
                       <FolderOpenIcon className="size-3.5" />
                     )}
-                    {boundWorkspace ? '更换目录' : '选择本地目录'}
+                    {boundWorkspace
+                      ? t('onboarding.changeDir')
+                      : t('onboarding.pickDir')}
                   </Button>
                 </div>
 
@@ -1354,7 +1516,7 @@ export function OnboardingWizard({
               <section className="space-y-2.5">
                 <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
                   <MonitorIcon className="size-4 text-primary" />
-                  明暗外观
+                  {t('onboarding.appearanceTitle')}
                 </div>
                 <div className="grid grid-cols-3 gap-2.5">
                   {THEME_OPTIONS.map((option) => {
@@ -1381,10 +1543,10 @@ export function OnboardingWizard({
                         />
                         <div className="min-w-0">
                           <div className="text-xs font-semibold text-foreground">
-                            {option.label}
+                            {t(option.labelKey)}
                           </div>
                           <div className="truncate text-[10px] text-muted-foreground">
-                            {option.subtitle}
+                            {t(option.subtitleKey)}
                           </div>
                         </div>
                       </button>
@@ -1397,7 +1559,7 @@ export function OnboardingWizard({
               <section className="space-y-2.5">
                 <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
                   <PaletteIcon className="size-4 text-primary" />
-                  强调色预设
+                  {t('onboarding.accentTitle')}
                 </div>
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                   {ACCENT_PRESETS.map((preset) => {
@@ -1426,7 +1588,7 @@ export function OnboardingWizard({
                           }}
                         />
                         <span className="min-w-0 flex-1 truncate text-xs font-medium">
-                          {preset.label}
+                          {t(preset.labelKey)}
                         </span>
                         {selected && (
                           <CheckCircle2Icon className="size-3.5 shrink-0 text-primary" />
@@ -1446,11 +1608,11 @@ export function OnboardingWizard({
                   onClick={() => setStep(1)}
                 >
                   <ArrowLeftIcon className="size-3.5" />
-                  上一步
+                  {t('onboarding.prevStep')}
                 </Button>
 
                 <Button type="button" onClick={handleFinishWizard}>
-                  开始使用 Claw
+                  {t('onboarding.startUsingClaw')}
                   <ArrowRightIcon className="size-3.5" />
                 </Button>
               </div>

@@ -5,6 +5,7 @@ import {
   Code2Icon,
   CornerDownLeftIcon,
   GlobeIcon,
+  LanguagesIcon,
   LaptopIcon,
   MonitorIcon,
   MoonIcon,
@@ -20,6 +21,7 @@ import {
   ZapIcon,
 } from 'lucide-react';
 
+import { useI18n, type I18nKey } from '@/lib/i18n';
 import {
   detectOsSystemProxy,
   syncNetworkProxyConfig,
@@ -29,6 +31,7 @@ import {
 import { useSettingsStore } from '@/stores/settings';
 import { isTauriRuntime, isTestRuntime } from '@/lib/tauri-bridge';
 import type {
+  AppLocale,
   FontSizeScale,
   MessageDensity,
   NetworkProxyMode,
@@ -47,8 +50,8 @@ type ThemeOption = 'light' | 'dark' | 'system';
 
 interface ThemePresetOption {
   id: ThemePreset;
-  label: string;
-  description: string;
+  labelKey: I18nKey;
+  descriptionKey: I18nKey;
   lightHex: string;
   darkHex: string;
   isDefault?: boolean;
@@ -56,26 +59,26 @@ interface ThemePresetOption {
 
 const THEME_CARDS: ReadonlyArray<{
   id: ThemeOption;
-  label: string;
-  description: string;
+  labelKey: I18nKey;
+  descriptionKey: I18nKey;
   icon: typeof SunIcon;
 }> = [
   {
     id: 'light',
-    label: '浅色',
-    description: '纯粹中性纸感日间阅读界面',
+    labelKey: 'display.themeLight',
+    descriptionKey: 'display.themeLightDesc',
     icon: SunIcon,
   },
   {
     id: 'dark',
-    label: '深色',
-    description: '纯粹炭黑石墨低眩光暗色环境',
+    labelKey: 'display.themeDark',
+    descriptionKey: 'display.themeDarkDesc',
     icon: MoonIcon,
   },
   {
     id: 'system',
-    label: '跟随系统',
-    description: '自动同步操作系统明暗外观',
+    labelKey: 'display.themeSystem',
+    descriptionKey: 'display.themeSystemDesc',
     icon: MonitorIcon,
   },
 ];
@@ -83,47 +86,56 @@ const THEME_CARDS: ReadonlyArray<{
 const THEME_PRESET_OPTIONS: ReadonlyArray<ThemePresetOption> = [
   {
     id: 'cobalt-blue',
-    label: '工程钴蓝',
-    description: '沉稳钴蓝控制台',
+    labelKey: 'display.preset.cobaltBlue',
+    descriptionKey: 'display.preset.cobaltBlueDesc',
     lightHex: '#044AE9',
     darkHex: '#3B82F6',
     isDefault: true,
   },
   {
     id: 'cherry-green',
-    label: 'Cherry 翡翠绿',
-    description: 'Cherry 标品翡翠绿',
+    labelKey: 'display.preset.cherryGreen',
+    descriptionKey: 'display.preset.cherryGreenDesc',
     lightHex: '#00B96B',
     darkHex: '#00B96B',
   },
   {
     id: 'cherry-crimson',
-    label: '樱桃绯红',
-    description: '高辨识樱桃强调色',
+    labelKey: 'display.preset.cherryCrimson',
+    descriptionKey: 'display.preset.cherryCrimsonDesc',
     lightHex: '#E11D48',
     darkHex: '#F43F5E',
   },
   {
     id: 'graphite',
-    label: '极简石墨',
-    description: '黑白单色克制排版',
+    labelKey: 'display.preset.graphite',
+    descriptionKey: 'display.preset.graphiteDesc',
     lightHex: '#1F1F1F',
     darkHex: '#E5E5E5',
   },
   {
     id: 'claude-amber',
-    label: '暖陶橙',
-    description: '温润暖陶阅读氛围',
+    labelKey: 'display.preset.claudeAmber',
+    descriptionKey: 'display.preset.claudeAmberDesc',
     lightHex: '#b8502f',
     darkHex: '#e07b58',
   },
   {
     id: 'violet',
-    label: '静谧紫',
-    description: '柔和暮紫高对比聚焦',
+    labelKey: 'display.preset.violet',
+    descriptionKey: 'display.preset.violetDesc',
     lightHex: '#7C3AED',
     darkHex: '#8B5CF6',
   },
+];
+
+const LOCALE_OPTIONS: ReadonlyArray<{
+  id: AppLocale;
+  labelKey: I18nKey;
+}> = [
+  { id: 'system', labelKey: 'display.languageSystem' },
+  { id: 'zh-CN', labelKey: 'display.languageZhCN' },
+  { id: 'en-US', labelKey: 'display.languageEnUS' },
 ];
 
 const CHERRY_CSS_HINTS = [
@@ -132,71 +144,79 @@ const CHERRY_CSS_HINTS = [
   'body[theme-mode="dark"]',
 ] as const;
 
-const CUSTOM_CSS_PLACEHOLDER = `/* 支持直接粘贴 Cherry Studio 社区自定义 CSS 片段 */
-:root {
-  --color-primary: #044ae9;
-}
-
-body[theme-mode="dark"] {
-  --color-background: #141414;
-}`;
-
 const FONT_SIZE_OPTIONS: ReadonlyArray<{
   id: FontSizeScale;
-  label: string;
-  sample: string;
+  labelKey: I18nKey;
+  sampleKey: I18nKey;
   sampleClass: string;
 }> = [
-  { id: 'sm', label: '小', sample: '15px 紧凑信息流', sampleClass: 'text-xs' },
-  { id: 'md', label: '标准', sample: '16px 默认推荐', sampleClass: 'text-sm' },
-  { id: 'lg', label: '大', sample: '18px 舒适长文阅读', sampleClass: 'text-base' },
+  {
+    id: 'sm',
+    labelKey: 'display.fontSm',
+    sampleKey: 'display.fontSmSample',
+    sampleClass: 'text-xs',
+  },
+  {
+    id: 'md',
+    labelKey: 'display.fontMd',
+    sampleKey: 'display.fontMdSample',
+    sampleClass: 'text-sm',
+  },
+  {
+    id: 'lg',
+    labelKey: 'display.fontLg',
+    sampleKey: 'display.fontLgSample',
+    sampleClass: 'text-base',
+  },
 ];
 
 const DENSITY_OPTIONS: ReadonlyArray<{
   id: MessageDensity;
-  label: string;
-  description: string;
+  labelKey: I18nKey;
+  descriptionKey: I18nKey;
 }> = [
   {
     id: 'compact',
-    label: '紧凑',
-    description: '缩小消息间距，同屏容纳更多上下文与代码块。',
+    labelKey: 'display.densityCompact',
+    descriptionKey: 'display.densityCompactDesc',
   },
   {
     id: 'comfortable',
-    label: '舒适',
-    description: '留白均衡舒展，适合深度对话与长文阅读。',
+    labelKey: 'display.densityComfortable',
+    descriptionKey: 'display.densityComfortableDesc',
   },
 ];
 
 const SEND_SHORTCUT_OPTIONS: ReadonlyArray<{
   id: SendShortcutMode;
-  label: string;
+  labelKey: I18nKey;
   keys: string[];
-  newlineHint: string;
+  newlineHintKey: I18nKey;
 }> = [
   {
     id: 'enter',
-    label: 'Enter 发送',
+    labelKey: 'display.sendEnter',
     keys: ['Enter'],
-    newlineHint: 'Shift + Enter 换行',
+    newlineHintKey: 'display.sendEnterHint',
   },
   {
     id: 'mod+enter',
-    label: '⌘+Enter 发送',
+    labelKey: 'display.sendModEnter',
     keys: ['⌘', 'Enter'],
-    newlineHint: 'Enter 直接换行，适合多段提示词编辑',
+    newlineHintKey: 'display.sendModEnterHint',
   },
 ];
 
 const NETWORK_PROXY_MODE_OPTIONS: ReadonlyArray<{
   id: NetworkProxyMode;
-  label: string;
+  labelKey: I18nKey;
 }> = [
-  { id: 'system', label: '跟随系统代理' },
-  { id: 'custom', label: '自定义代理' },
-  { id: 'direct', label: '直连不走代理' },
+  { id: 'system', labelKey: 'display.proxySystem' },
+  { id: 'custom', labelKey: 'display.proxyCustom' },
+  { id: 'direct', labelKey: 'display.proxyDirect' },
 ];
+
+type CssFeedbackKind = 'applied' | 'cleared' | 'reset' | null;
 
 function hexToRgba(hex: string, alpha: number): string {
   const cleaned = hex.replace('#', '');
@@ -371,6 +391,7 @@ function ThemeWireframe({
 }
 
 export function DisplayGeneralPanel() {
+  const { locale, resolvedLocale, t, setLocale } = useI18n();
   const theme = useSettingsStore((s) => s.theme);
   const setTheme = useSettingsStore((s) => s.setTheme);
   const themePreset = useSettingsStore((s) => s.themePreset);
@@ -393,7 +414,7 @@ export function DisplayGeneralPanel() {
   const setNetworkNoProxy = useSettingsStore((s) => s.setNetworkNoProxy);
 
   const [cssDraft, setCssDraft] = useState(customCss);
-  const [cssFeedback, setCssFeedback] = useState<string | null>(null);
+  const [cssFeedback, setCssFeedback] = useState<CssFeedbackKind>(null);
   const [detectedSystemProxy, setDetectedSystemProxy] = useState<string | null>(
     null,
   );
@@ -474,13 +495,17 @@ export function DisplayGeneralPanel() {
         statusCode: null,
         latencyMs: 0,
         effectiveProxy: null,
-        message: err instanceof Error ? err.message : '代理连通性测试失败',
+        message: err instanceof Error ? err.message : t('display.proxyFailFallback'),
       });
     } finally {
       setTestingProxy(false);
     }
   };
 
+  const activeLocaleIndex = Math.max(
+    0,
+    LOCALE_OPTIONS.findIndex((item) => item.id === locale),
+  );
   const activeProxyIndex = Math.max(
     0,
     NETWORK_PROXY_MODE_OPTIONS.findIndex((item) => item.id === networkProxyMode),
@@ -498,14 +523,28 @@ export function DisplayGeneralPanel() {
 
   const handleApplyCustomCss = () => {
     setCustomCss(cssDraft);
-    setCssFeedback(cssDraft.trim() ? '已应用自定义样式' : '已清空自定义样式');
+    setCssFeedback(cssDraft.trim() ? 'applied' : 'cleared');
   };
 
   const handleResetCustomCss = () => {
     setCssDraft('');
     setCustomCss('');
-    setCssFeedback('已恢复默认样式');
+    setCssFeedback('reset');
   };
+
+  const cssFeedbackText =
+    cssFeedback === 'applied'
+      ? t('display.customCssApplied')
+      : cssFeedback === 'cleared'
+        ? t('display.customCssCleared')
+        : cssFeedback === 'reset'
+          ? t('display.customCssResetDone')
+          : t('display.customCssDefaultNote');
+
+  const activeFontOption = FONT_SIZE_OPTIONS.find((item) => item.id === fontSize);
+  const activeDensityOption = DENSITY_OPTIONS.find(
+    (item) => item.id === messageDensity,
+  );
 
   const handleCloseToTrayChange = (enabled: boolean) => {
     setCloseToTray(enabled);
@@ -520,7 +559,7 @@ export function DisplayGeneralPanel() {
       <section className="space-y-3">
         <div className="flex items-center gap-2">
           <MonitorIcon className="size-4 text-primary" />
-          <h4 className="text-sm font-semibold">界面主题</h4>
+          <h4 className="text-sm font-semibold">{t('display.themeTitle')}</h4>
         </div>
 
         <div className="grid gap-3 sm:grid-cols-3">
@@ -552,7 +591,7 @@ export function DisplayGeneralPanel() {
                       )}
                     />
                     <span className="text-xs font-semibold text-foreground">
-                      {card.label}
+                      {t(card.labelKey)}
                     </span>
                   </div>
                   <span
@@ -568,7 +607,7 @@ export function DisplayGeneralPanel() {
                   </span>
                 </div>
                 <p className="text-[11px] text-muted-foreground">
-                  {card.description}
+                  {t(card.descriptionKey)}
                 </p>
               </button>
             );
@@ -581,7 +620,7 @@ export function DisplayGeneralPanel() {
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <PaletteIcon className="size-4 text-primary" />
-            <h4 className="text-sm font-semibold">主题配色</h4>
+            <h4 className="text-sm font-semibold">{t('display.accentTitle')}</h4>
           </div>
           <span className="text-[11px] text-muted-foreground">
             Theme Accent
@@ -621,11 +660,11 @@ export function DisplayGeneralPanel() {
                   <div className="flex items-center justify-between gap-1">
                     <div className="flex min-w-0 items-center gap-1.5">
                       <span className="truncate text-xs font-semibold text-foreground">
-                        {preset.label}
+                        {t(preset.labelKey)}
                       </span>
                       {preset.isDefault && (
                         <span className="shrink-0 rounded bg-accent px-1.5 py-0.5 text-[10px] font-medium leading-none text-accent-foreground">
-                          默认
+                          {t('display.defaultBadge')}
                         </span>
                       )}
                     </div>
@@ -642,7 +681,7 @@ export function DisplayGeneralPanel() {
                     </span>
                   </div>
                   <p className="truncate text-[11px] text-muted-foreground">
-                    {preset.description}
+                    {t(preset.descriptionKey)}
                   </p>
                 </div>
               </button>
@@ -651,12 +690,59 @@ export function DisplayGeneralPanel() {
         </div>
       </section>
 
+      {/* Language Selector */}
+      <section
+        data-testid="language-selector-card"
+        className="space-y-3 rounded-xl border bg-card p-4 shadow-2xs"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <LanguagesIcon className="size-4 text-primary" />
+            <h4 className="text-sm font-semibold">{t('display.languageTitle')}</h4>
+          </div>
+          <span className="rounded bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+            {resolvedLocale}
+          </span>
+        </div>
+
+        <div className="relative grid grid-cols-3 rounded-xl border bg-surface-subtle/80 p-1">
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute top-1 bottom-1 left-1 w-[calc((100%-0.5rem)/3)] rounded-lg border border-primary/25 bg-background shadow-2xs ring-1 ring-primary/15 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]"
+            style={{ transform: `translateX(${activeLocaleIndex * 100}%)` }}
+          />
+          {LOCALE_OPTIONS.map((option) => {
+            const selected = locale === option.id;
+            return (
+              <button
+                key={option.id}
+                type="button"
+                data-testid={`locale-option-${option.id}`}
+                aria-pressed={selected}
+                onClick={() => setLocale(option.id)}
+                className={cn(
+                  'claw-press relative z-10 rounded-lg px-2 py-2 text-center text-xs font-semibold transition-colors duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]',
+                  selected
+                    ? 'text-primary'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                {t(option.labelKey)}
+              </button>
+            );
+          })}
+        </div>
+        <p className="text-[11px] text-muted-foreground">
+          {t('display.languageHint', { resolved: resolvedLocale })}
+        </p>
+      </section>
+
       {/* Typography & Message Density */}
       <div className="grid gap-4 sm:grid-cols-2">
         <section className="space-y-3 rounded-xl border bg-card p-4 shadow-2xs">
           <div className="flex items-center gap-2">
             <TypeIcon className="size-4 text-primary" />
-            <h4 className="text-sm font-semibold">字体大小</h4>
+            <h4 className="text-sm font-semibold">{t('display.fontSizeTitle')}</h4>
           </div>
 
           <div className="relative grid grid-cols-3 rounded-xl border bg-surface-subtle/80 p-1">
@@ -681,21 +767,21 @@ export function DisplayGeneralPanel() {
                   )}
                 >
                   <span className={cn('font-semibold', option.sampleClass)}>
-                    {option.label}
+                    {t(option.labelKey)}
                   </span>
                 </button>
               );
             })}
           </div>
           <p key={fontSize} className="claw-panel-enter text-[11px] text-muted-foreground">
-            {FONT_SIZE_OPTIONS.find((item) => item.id === fontSize)?.sample}
+            {activeFontOption ? t(activeFontOption.sampleKey) : ''}
           </p>
         </section>
 
         <section className="space-y-3 rounded-xl border bg-card p-4 shadow-2xs">
           <div className="flex items-center gap-2">
             <Rows3Icon className="size-4 text-primary" />
-            <h4 className="text-sm font-semibold">消息密度</h4>
+            <h4 className="text-sm font-semibold">{t('display.densityTitle')}</h4>
           </div>
 
           <div className="relative grid grid-cols-2 rounded-xl border bg-surface-subtle/80 p-1">
@@ -719,7 +805,7 @@ export function DisplayGeneralPanel() {
                       : 'text-muted-foreground hover:text-foreground',
                   )}
                 >
-                  <div className="text-xs font-semibold">{option.label}</div>
+                  <div className="text-xs font-semibold">{t(option.labelKey)}</div>
                 </button>
               );
             })}
@@ -728,7 +814,7 @@ export function DisplayGeneralPanel() {
             key={messageDensity}
             className="claw-panel-enter text-[11px] text-muted-foreground"
           >
-            {DENSITY_OPTIONS.find((item) => item.id === messageDensity)?.description}
+            {activeDensityOption ? t(activeDensityOption.descriptionKey) : ''}
           </p>
         </section>
       </div>
@@ -737,7 +823,9 @@ export function DisplayGeneralPanel() {
       <section className="space-y-3 rounded-xl border bg-card p-4 shadow-2xs">
         <div className="flex items-center gap-2">
           <CornerDownLeftIcon className="size-4 text-primary" />
-          <h4 className="text-sm font-semibold">发送消息快捷键</h4>
+          <h4 className="text-sm font-semibold">
+            {t('display.sendShortcutTitle')}
+          </h4>
         </div>
 
         <div className="grid gap-2.5 sm:grid-cols-2">
@@ -758,7 +846,7 @@ export function DisplayGeneralPanel() {
               >
                 <div className="flex w-full items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-foreground">
-                    {option.label}
+                    {t(option.labelKey)}
                   </span>
                   <span className="flex items-center gap-1">
                     {option.keys.map((key) => (
@@ -769,7 +857,7 @@ export function DisplayGeneralPanel() {
                   </span>
                 </div>
                 <span className="text-[11px] text-muted-foreground">
-                  {option.newlineHint}
+                  {t(option.newlineHintKey)}
                 </span>
               </button>
             );
@@ -785,7 +873,7 @@ export function DisplayGeneralPanel() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <GlobeIcon className="size-4 text-primary" />
-            <h4 className="text-sm font-semibold">网络与全局代理</h4>
+            <h4 className="text-sm font-semibold">{t('display.proxyTitle')}</h4>
           </div>
           <Button
             type="button"
@@ -796,7 +884,7 @@ export function DisplayGeneralPanel() {
             onClick={() => void handleTestNetworkProxy()}
           >
             {testingProxy ? <Spinner size="sm" /> : <PlayIcon className="size-3" />}
-            测试连通性
+            {t('display.proxyTest')}
           </Button>
         </div>
 
@@ -821,7 +909,7 @@ export function DisplayGeneralPanel() {
                     : 'text-muted-foreground hover:text-foreground',
                 )}
               >
-                {option.label}
+                {t(option.labelKey)}
               </button>
             );
           })}
@@ -831,16 +919,16 @@ export function DisplayGeneralPanel() {
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-surface-subtle/60 px-3 py-2 text-xs">
             <span className="text-muted-foreground">
               {detectingSystemProxy ? (
-                '正在检测操作系统代理设置…'
+                t('display.proxyDetecting')
               ) : detectedSystemProxy ? (
                 <>
-                  已检测到系统代理：
+                  {t('display.proxyDetected')}
                   <code className="rounded bg-background px-1.5 py-0.5 font-mono text-[11px] text-foreground">
                     {detectedSystemProxy}
                   </code>
                 </>
               ) : (
-                '当前未检测到系统代理'
+                t('display.proxyNone')
               )}
             </span>
             <Button
@@ -854,7 +942,7 @@ export function DisplayGeneralPanel() {
               <RefreshCwIcon
                 className={cn('size-3', detectingSystemProxy && 'animate-spin')}
               />
-              重新检测
+              {t('display.proxyRedetect')}
             </Button>
           </div>
         )}
@@ -863,11 +951,11 @@ export function DisplayGeneralPanel() {
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
               <Label htmlFor="network-proxy-url" className="text-xs">
-                代理地址 (HTTP / HTTPS)
+                {t('display.proxyUrlLabel')}
               </Label>
               <Input
                 id="network-proxy-url"
-                aria-label="自定义代理地址"
+                aria-label={t('display.proxyUrlAria')}
                 value={networkProxyUrl}
                 placeholder="http://127.0.0.1:7897"
                 autoComplete="off"
@@ -891,11 +979,11 @@ export function DisplayGeneralPanel() {
 
             <div className="space-y-1.5">
               <Label htmlFor="network-no-proxy" className="text-xs">
-                不走代理域名 (NO_PROXY)
+                {t('display.proxyNoProxyLabel')}
               </Label>
               <Input
                 id="network-no-proxy"
-                aria-label="不走代理域名 (NO_PROXY)"
+                aria-label={t('display.proxyNoProxyLabel')}
                 value={networkNoProxy}
                 placeholder="localhost,127.0.0.1,korealu.top"
                 autoComplete="off"
@@ -937,18 +1025,21 @@ export function DisplayGeneralPanel() {
             )}
             <span className="break-all">
               {proxyTestResult.ok
-                ? `✓ 连通正常 · ${proxyTestResult.latencyMs}ms${
-                    proxyTestResult.effectiveProxy
-                      ? `（代理：${proxyTestResult.effectiveProxy}）`
-                      : ''
-                  }`
-                : proxyTestResult.message || '代理连通性测试失败'}
+                ? proxyTestResult.effectiveProxy
+                  ? t('display.proxyOkWithAddr', {
+                      latencyMs: proxyTestResult.latencyMs,
+                      proxy: proxyTestResult.effectiveProxy,
+                    })
+                  : t('display.proxyOk', {
+                      latencyMs: proxyTestResult.latencyMs,
+                    })
+                : proxyTestResult.message || t('display.proxyFailFallback')}
             </span>
           </div>
         )}
 
         <p className="text-[11px] text-muted-foreground">
-          统一作用于对话、生图/生视频、模型拉取、联网搜索、远程 MCP、语音与云同步。
+          {t('display.proxyScopeNote')}
         </p>
       </section>
 
@@ -956,21 +1047,21 @@ export function DisplayGeneralPanel() {
       <section className="space-y-3 rounded-xl border bg-card p-4 shadow-2xs">
         <div className="flex items-center gap-2">
           <LaptopIcon className="size-4 text-primary" />
-          <h4 className="text-sm font-semibold">桌面端行为</h4>
+          <h4 className="text-sm font-semibold">{t('display.desktopTitle')}</h4>
         </div>
 
         <div className="flex items-center justify-between gap-4 rounded-lg border bg-surface-subtle/60 px-3.5 py-3">
           <div className="space-y-0.5">
             <Label htmlFor="close-to-tray-switch" className="text-xs font-semibold">
-              关闭主窗口最小化到托盘
+              {t('display.closeToTray')}
             </Label>
             <p className="text-[11px] text-muted-foreground">
-              保持后台定时自动化与全局快问浮窗随时待命，点击系统托盘图标即可秒速恢复。
+              {t('display.closeToTrayDesc')}
             </p>
           </div>
           <Switch
             id="close-to-tray-switch"
-            aria-label="关闭主窗口最小化到托盘"
+            aria-label={t('display.closeToTray')}
             checked={closeToTray}
             onCheckedChange={handleCloseToTrayChange}
           />
@@ -981,10 +1072,10 @@ export function DisplayGeneralPanel() {
             <ZapIcon className="size-4 shrink-0 text-amber-500" />
             <div>
               <p className="text-xs font-medium text-foreground">
-                全局快问浮窗 (Spotlight)
+                {t('display.spotlightTitle')}
               </p>
               <p className="text-[11px] text-muted-foreground">
-                在任意桌面应用中随时呼出快问、翻译与划词改写窗口。
+                {t('display.spotlightDesc')}
               </p>
             </div>
           </div>
@@ -1000,10 +1091,10 @@ export function DisplayGeneralPanel() {
             <SparklesIcon className="size-4 shrink-0 text-primary" />
             <div>
               <p className="text-xs font-medium text-foreground">
-                首次启动引导向导
+                {t('display.onboardingTitle')}
               </p>
               <p className="text-[11px] text-muted-foreground">
-                随时重新打开 2 步 BYOK 配置向导：扫描本地 Ollama、导入无 Key 分享码或快速接入官方服务商。
+                {t('display.onboardingDesc')}
               </p>
             </div>
           </div>
@@ -1019,7 +1110,7 @@ export function DisplayGeneralPanel() {
               }
             }}
           >
-            重新打开首次引导
+            {t('display.reopenOnboarding')}
           </Button>
         </div>
       </section>
@@ -1029,22 +1120,24 @@ export function DisplayGeneralPanel() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Code2Icon className="size-4 text-primary" />
-            <h4 className="text-sm font-semibold">自定义 CSS</h4>
+            <h4 className="text-sm font-semibold">
+              {t('display.customCssTitle')}
+            </h4>
             <span className="rounded bg-accent px-1.5 py-0.5 text-[10px] font-medium text-accent-foreground">
-              Cherry Studio 兼容
+              {t('display.customCssBadge')}
             </span>
           </div>
           <span className="text-[11px] text-muted-foreground">
             {hasUnsavedCss
-              ? '有未应用的更改'
+              ? t('display.customCssUnsaved')
               : customCss.trim()
-                ? '已生效'
-                : '未启用'}
+                ? t('display.customCssActive')
+                : t('display.customCssInactive')}
           </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 rounded-lg border bg-surface-subtle/60 px-3 py-2 text-[11px] text-muted-foreground">
-          <span>可用变量与选择器：</span>
+          <span>{t('display.customCssHints')}</span>
           {CHERRY_CSS_HINTS.map((hint) => (
             <code
               key={hint}
@@ -1057,11 +1150,11 @@ export function DisplayGeneralPanel() {
 
         <div className="space-y-1.5">
           <Label htmlFor="custom-css-editor" className="sr-only">
-            自定义 CSS (Cherry Studio 兼容)
+            {t('display.customCssSrLabel')}
           </Label>
           <textarea
             id="custom-css-editor"
-            aria-label="自定义 CSS"
+            aria-label={t('display.customCssTitle')}
             rows={6}
             spellCheck={false}
             value={cssDraft}
@@ -1069,14 +1162,14 @@ export function DisplayGeneralPanel() {
               setCssDraft(e.target.value);
               if (cssFeedback) setCssFeedback(null);
             }}
-            placeholder={CUSTOM_CSS_PLACEHOLDER}
+            placeholder={t('display.customCssPlaceholder')}
             className="w-full resize-y rounded-lg border border-input bg-surface-subtle/50 px-3 py-2.5 font-mono text-xs leading-relaxed text-foreground placeholder:text-muted-foreground/70 focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
           />
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-[11px] text-muted-foreground" role="status">
-            {cssFeedback ?? '实时注入至页面头部，刷新或重启后自动保持。'}
+            {cssFeedbackText}
           </span>
           <div className="flex items-center gap-2">
             <Button
@@ -1087,14 +1180,14 @@ export function DisplayGeneralPanel() {
               onClick={handleResetCustomCss}
             >
               <RotateCcwIcon className="size-3.5" />
-              恢复默认
+              {t('display.customCssReset')}
             </Button>
             <Button
               type="button"
               size="sm"
               onClick={handleApplyCustomCss}
             >
-              应用样式
+              {t('display.customCssApply')}
             </Button>
           </div>
         </div>

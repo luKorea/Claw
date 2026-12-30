@@ -27,12 +27,15 @@ describe('stores/settings', () => {
     delete document.documentElement.dataset.density;
     delete document.documentElement.dataset.themePreset;
     document.body.removeAttribute('theme-mode');
+    document.documentElement.removeAttribute('lang');
     document.getElementById(CUSTOM_CSS_STYLE_ID)?.remove();
     resetWorkstationStoreForTest();
     useSettingsStore.setState({
       theme: 'light',
       themePreset: 'cobalt-blue',
       customCss: '',
+      locale: 'system',
+      lastSeenVersion: '',
       defaultModel: DEFAULT_MODEL_ID,
       defaultImageModel: 'gpt-image-1',
       defaultVideoModel: 'MiniMax-Hailuo-02',
@@ -80,6 +83,8 @@ describe('stores/settings', () => {
       expect(s.theme).toBe('light');
       expect(s.themePreset).toBe('cobalt-blue');
       expect(s.customCss).toBe('');
+      expect(s.locale).toBe('system');
+      expect(s.lastSeenVersion).toBe('');
       expect(s.defaultImageModel).toBe('gpt-image-1');
       expect(s.defaultVideoModel).toBe('MiniMax-Hailuo-02');
       expect(s.quickModel).toBe('');
@@ -193,6 +198,59 @@ describe('stores/settings', () => {
       expect(useSettingsStore.getState().customCss).toBe(
         ':root { --color-primary: #7c3aed; }',
       );
+    });
+
+    it('v5 → v6 迁移保留已有设置并补齐 locale / lastSeenVersion 默认值，同时校验非法 locale', async () => {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          state: {
+            theme: 'dark',
+            themePreset: 'cobalt-blue',
+            onboardingCompleted: true,
+          },
+          version: 5,
+        }),
+      );
+      await act(async () => {
+        await useSettingsStore.persist.rehydrate();
+      });
+      expect(useSettingsStore.getState().theme).toBe('dark');
+      expect(useSettingsStore.getState().onboardingCompleted).toBe(true);
+      expect(useSettingsStore.getState().locale).toBe('system');
+      expect(useSettingsStore.getState().lastSeenVersion).toBe('');
+
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          state: {
+            locale: 'fr-FR',
+            lastSeenVersion: 42,
+          },
+          version: 6,
+        }),
+      );
+      await act(async () => {
+        await useSettingsStore.persist.rehydrate();
+      });
+      expect(useSettingsStore.getState().locale).toBe('system');
+      expect(useSettingsStore.getState().lastSeenVersion).toBe('');
+
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          state: {
+            locale: 'en-US',
+            lastSeenVersion: '2.2.0',
+          },
+          version: 6,
+        }),
+      );
+      await act(async () => {
+        await useSettingsStore.persist.rehydrate();
+      });
+      expect(useSettingsStore.getState().locale).toBe('en-US');
+      expect(useSettingsStore.getState().lastSeenVersion).toBe('2.2.0');
     });
 
     it('v1 → v3 迁移:rehydrate 时读 v1 key、强制 light 并删 v1', async () => {
@@ -452,6 +510,25 @@ describe('stores/settings', () => {
         'body[theme-mode="dark"] { --chat-background: #101010; }',
       );
     });
+
+    it('setLocale 校验非法值并持久化，setLastSeenVersion 裁剪并持久化', () => {
+      const s = useSettingsStore.getState();
+      s.setLocale('en-US');
+      s.setLastSeenVersion(' 2.2.0 ');
+
+      expect(useSettingsStore.getState().locale).toBe('en-US');
+      expect(useSettingsStore.getState().lastSeenVersion).toBe('2.2.0');
+
+      useSettingsStore.getState().setLocale('invalid-locale' as never);
+      expect(useSettingsStore.getState().locale).toBe('en-US');
+
+      const raw = localStorage.getItem(STORAGE_KEY);
+      expect(raw).not.toBeNull();
+      const persisted = JSON.parse(raw ?? '{}');
+      const inner = persisted.state ?? persisted;
+      expect(inner.locale).toBe('en-US');
+      expect(inner.lastSeenVersion).toBe('2.2.0');
+    });
   });
 
   describe('applyTheme & applyDisplayPreferences', () => {
@@ -504,11 +581,13 @@ describe('stores/settings', () => {
         theme: 'dark',
         themePreset: 'claude-amber',
         customCss: ':root { --color-primary: #c96442; }',
+        locale: 'en-US',
         fontSize: 'lg',
         messageDensity: 'compact',
       });
       expect(document.documentElement.classList.contains('dark')).toBe(true);
       expect(document.body.getAttribute('theme-mode')).toBe('dark');
+      expect(document.documentElement.lang).toBe('en-US');
       expect(document.documentElement.getAttribute('data-theme-preset')).toBe(
         'claude-amber',
       );

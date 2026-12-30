@@ -12,9 +12,11 @@ import {
   type ModelInfo,
 } from '@/types/providers';
 import { DEFAULT_THINKING_BUDGET } from '@/types/claude';
+import { resolveLocale } from '@/lib/i18n';
 import { useModelsStore } from '@/stores/models';
 import { useToolsStore } from '@/stores/tools';
 import type {
+  AppLocale,
   ApprovalMode,
   CloudSyncProvider,
   FontSizeScale,
@@ -39,6 +41,7 @@ export interface DisplayPreferences {
   theme?: Theme;
   themePreset?: ThemePreset;
   customCss?: string;
+  locale?: AppLocale;
   fontSize: FontSizeScale;
   messageDensity: MessageDensity;
 }
@@ -62,6 +65,8 @@ export interface SettingsState {
   theme: Theme;
   themePreset: ThemePreset;
   customCss: string;
+  locale: AppLocale;
+  lastSeenVersion: string;
   defaultModel: string;
   defaultImageModel: string;
   defaultVideoModel: string;
@@ -108,6 +113,8 @@ export interface SettingsState {
   setTheme: (theme: Theme) => void;
   setThemePreset: (preset: ThemePreset) => void;
   setCustomCss: (css: string) => void;
+  setLocale: (locale: AppLocale) => void;
+  setLastSeenVersion: (version: string) => void;
   setDefaultModel: (model: string) => void;
   setDefaultImageModel: (model: string) => void;
   setDefaultVideoModel: (model: string) => void;
@@ -154,6 +161,8 @@ interface Persisted {
   theme: Theme;
   themePreset: ThemePreset;
   customCss: string;
+  locale: AppLocale;
+  lastSeenVersion: string;
   defaultModel: string;
   defaultImageModel: string;
   defaultVideoModel: string;
@@ -219,6 +228,7 @@ const VALID_THEME_PRESETS = new Set<ThemePreset>([
   'claude-amber',
   'violet',
 ]);
+const VALID_LOCALES = new Set<AppLocale>(['system', 'zh-CN', 'en-US']);
 const VALID_DENSITIES = new Set<MessageDensity>(['compact', 'comfortable']);
 const VALID_SEND_SHORTCUTS = new Set<SendShortcutMode>(['enter', 'mod+enter']);
 const VALID_PROXY_MODES = new Set<NetworkProxyMode>(['system', 'custom', 'direct']);
@@ -281,7 +291,7 @@ function modelBelongsToProvider(modelId: string, providerId: string): boolean {
   return false;
 }
 
-/** v1/v2 → v3 → v4 → v5 迁移:v2 及更早版本默认切到浅色,保留已有设置并补齐代理/语音/云同步/引导默认值（永不持久化云同步密码或口令） */
+/** v1/v2 → v3 → v4 → v5 → v6 迁移:v2 及更早版本默认切到浅色,保留已有设置并补齐代理/语音/云同步/引导/语言与版本提示默认值（永不持久化云同步密码或口令） */
 function migrate(persistedState: unknown, version: number): Partial<Persisted> {
   if (!persistedState || typeof persistedState !== 'object') return {};
   const s = persistedState as Partial<Persisted>;
@@ -302,6 +312,12 @@ function migrate(persistedState: unknown, version: number): Partial<Persisted> {
     typeof s.translationModel === 'string'
       ? migrateLegacyModelId(s.translationModel)
       : s.translationModel;
+
+  const v6Defaults: Partial<Persisted> = {
+    locale: s.locale && VALID_LOCALES.has(s.locale) ? s.locale : 'system',
+    lastSeenVersion:
+      typeof s.lastSeenVersion === 'string' ? s.lastSeenVersion : '',
+  };
 
   const v5Defaults: Partial<Persisted> = {
     onboardingCompleted:
@@ -372,6 +388,7 @@ function migrate(persistedState: unknown, version: number): Partial<Persisted> {
     return {
       ...s,
       ...v5Defaults,
+      ...v6Defaults,
       defaultModel,
       quickModel,
       translationModel,
@@ -380,10 +397,11 @@ function migrate(persistedState: unknown, version: number): Partial<Persisted> {
       customCss,
     };
   }
-  if (version < 5) {
+  if (version < 6) {
     return {
       ...s,
       ...v5Defaults,
+      ...v6Defaults,
       defaultModel,
       quickModel,
       translationModel,
@@ -391,7 +409,14 @@ function migrate(persistedState: unknown, version: number): Partial<Persisted> {
       customCss,
     };
   }
-  return { ...s, ...v5Defaults, defaultModel, quickModel, translationModel };
+  return {
+    ...s,
+    ...v5Defaults,
+    ...v6Defaults,
+    defaultModel,
+    quickModel,
+    translationModel,
+  };
 }
 
 /** 选取一个合法的 defaultModel(自动迁移废弃 ID，persisted 值优先,fallback 到 DEFAULT_MODEL_ID) */
@@ -414,6 +439,8 @@ export const useSettingsStore = create<SettingsState>()(
       theme: 'light',
       themePreset: DEFAULT_THEME_PRESET,
       customCss: '',
+      locale: 'system',
+      lastSeenVersion: '',
       defaultModel: DEFAULT_MODEL_ID,
       defaultImageModel: DEFAULT_IMAGE_MODEL_ID,
       defaultVideoModel: DEFAULT_VIDEO_MODEL_ID,
@@ -463,6 +490,11 @@ export const useSettingsStore = create<SettingsState>()(
         set({ themePreset });
       },
       setCustomCss: (customCss) => set({ customCss }),
+      setLocale: (locale) => {
+        if (!VALID_LOCALES.has(locale)) return;
+        set({ locale });
+      },
+      setLastSeenVersion: (version) => set({ lastSeenVersion: version.trim() }),
       setDefaultModel: (defaultModel) => {
         const migrated = migrateLegacyModelId(defaultModel.trim());
         if (!isModelKnown(migrated, get().providerCustomModels)) return;
@@ -718,7 +750,7 @@ export const useSettingsStore = create<SettingsState>()(
     }),
     {
       name: STORAGE_KEY,
-      version: 5,
+      version: 6,
       storage: createJSONStorage(() => localStorage),
       migrate,
       // v1 → v2 兼容:旧 key 读一次后立刻写回 v2 并删 v1
@@ -729,6 +761,8 @@ export const useSettingsStore = create<SettingsState>()(
           state.themePreset = DEFAULT_THEME_PRESET;
         }
         if (typeof state.customCss !== 'string') state.customCss = '';
+        if (!VALID_LOCALES.has(state.locale)) state.locale = 'system';
+        if (typeof state.lastSeenVersion !== 'string') state.lastSeenVersion = '';
         if (!Array.isArray(state.disabledProviders)) state.disabledProviders = [];
         if (!isStringArrayMap(state.providerHiddenModels)) state.providerHiddenModels = {};
         if (!isStringArrayMap(state.providerCustomModels)) state.providerCustomModels = {};
@@ -852,6 +886,8 @@ export const useSettingsStore = create<SettingsState>()(
         theme: s.theme,
         themePreset: s.themePreset,
         customCss: s.customCss,
+        locale: s.locale,
+        lastSeenVersion: s.lastSeenVersion,
         defaultModel: s.defaultModel,
         defaultImageModel: s.defaultImageModel,
         defaultVideoModel: s.defaultVideoModel,
@@ -914,13 +950,14 @@ export function applyTheme(theme: Theme): void {
   document.body?.setAttribute('theme-mode', resolved);
 }
 
-/** 在文档根上同步应用显示偏好（主题 + 配色预设 + 自定义 CSS + 字号缩放 + 消息密度） */
+/** 在文档根上同步应用显示偏好（主题 + 语言 + 配色预设 + 自定义 CSS + 字号缩放 + 消息密度） */
 export function applyDisplayPreferences(prefs: DisplayPreferences): void {
   if (typeof document === 'undefined') return;
   if (prefs.theme !== undefined) {
     applyTheme(prefs.theme);
   }
   const root = document.documentElement;
+  root.lang = resolveLocale(prefs.locale ?? 'system');
   if (prefs.themePreset !== undefined && VALID_THEME_PRESETS.has(prefs.themePreset)) {
     root.dataset.themePreset = prefs.themePreset;
   }

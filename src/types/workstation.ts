@@ -39,6 +39,9 @@ export type SettingsTab = SettingsSection | 'apikey' | 'models';
 /** 内置网络搜索引擎类型 */
 export type WebSearchEngine = 'duckduckgo' | 'tavily' | 'brave' | 'searxng';
 
+/** 界面显示语言 */
+export type AppLocale = 'system' | 'zh-CN' | 'en-US';
+
 /** 界面字号档位 */
 export type FontSizeScale = 'sm' | 'md' | 'lg';
 
