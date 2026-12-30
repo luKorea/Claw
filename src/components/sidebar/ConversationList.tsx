@@ -17,7 +17,7 @@ import {
 
 import { cancelActiveChatStream } from '@/hooks/useChat';
 import { useConversations } from '@/hooks/useConversations';
-import { dispatchOpenExportDialog } from '@/lib/conversation-export';
+import { dispatchOpenExportDialog } from '@/lib/conversation-export-events';
 import {
   PRESET_CONVERSATION_TAGS,
   addConversationTag,

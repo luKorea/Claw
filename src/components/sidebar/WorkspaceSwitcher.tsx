@@ -12,7 +12,6 @@ import {
 } from 'lucide-react';
 
 import { useWorkspacesStore } from '@/stores/workspaces';
-import { registerBrowserWorkspaceFiles } from '@/lib/browser-fallback';
 import { pickLocalDirectory } from '@/lib/local-picker';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -72,6 +71,7 @@ export function WorkspaceSwitcher() {
         return;
       }
       if (picked.files.length > 0) {
+        const { registerBrowserWorkspaceFiles } = await import('@/lib/browser-fallback');
         registerBrowserWorkspaceFiles(picked.rootPath, picked.files);
       }
       setSubmitting(true);

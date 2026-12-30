@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRightIcon,
   BotIcon,
@@ -34,7 +34,7 @@ import {
   OPEN_EXPORT_DIALOG_EVENT,
   type ConversationExportFormat,
   type OpenExportDialogDetail,
-} from '@/lib/conversation-export';
+} from '@/lib/conversation-export-events';
 import {
   MAX_TAGS_PER_CONVERSATION,
   PRESET_CONVERSATION_TAGS,
@@ -49,12 +49,17 @@ import { cn } from '@/lib/utils';
 import { isCustomProviderId, type ModelInfo } from '@/types/providers';
 import type { ApprovalMode } from '@/types/workstation';
 
-import { ExportShareDialog } from '@/components/chat/ExportShareDialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Spinner } from '@/components/ui/spinner';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+
+const ExportShareDialog = lazy(() =>
+  import('@/components/chat/ExportShareDialog').then((m) => ({
+    default: m.ExportShareDialog,
+  })),
+);
 
 interface ChatHeaderProps {
   sidebarCollapsed?: boolean;
@@ -222,6 +227,10 @@ export function ChatHeader({
   const [customTagInput, setCustomTagInput] = useState('');
   const [tagHint, setTagHint] = useState<string | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
+  const [exportMounted, setExportMounted] = useState(false);
+  if (exportOpen && !exportMounted) {
+    setExportMounted(true);
+  }
   const [exportFocusMessageId, setExportFocusMessageId] = useState<string | null>(null);
   const [exportDefaultFormat, setExportDefaultFormat] =
     useState<ConversationExportFormat>('image');
@@ -871,15 +880,19 @@ export function ChatHeader({
       </div>
     </header>
 
-    <ExportShareDialog
-      open={exportOpen}
-      onOpenChange={setExportOpen}
-      title={current?.title || '未命名会话'}
-      model={model}
-      messages={messages}
-      focusMessageId={exportFocusMessageId}
-      defaultFormat={exportDefaultFormat}
-    />
+    {exportMounted && (
+      <Suspense fallback={null}>
+        <ExportShareDialog
+          open={exportOpen}
+          onOpenChange={setExportOpen}
+          title={current?.title || '未命名会话'}
+          model={model}
+          messages={messages}
+          focusMessageId={exportFocusMessageId}
+          defaultFormat={exportDefaultFormat}
+        />
+      </Suspense>
+    )}
     </>
   );
 }

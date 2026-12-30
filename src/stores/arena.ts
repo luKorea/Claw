@@ -1,7 +1,6 @@
 import { create } from 'zustand';
 
 import { inferModelModality } from '@/components/settings/providerCatalog';
-import { BROWSER_DEMO_API_KEY } from '@/lib/browser-fallback';
 import { resolveMaxTokens } from '@/lib/chat-engine';
 import { conversationApi, messageApi } from '@/lib/db';
 import { getApiKey, listConfiguredProviders } from '@/lib/keyring';
@@ -19,7 +18,10 @@ import {
   selectAdapter,
   type AdapterEvent,
 } from '@/lib/providers';
-import { shouldUseBrowserFallback } from '@/lib/tauri-bridge';
+import {
+  BROWSER_DEMO_API_KEY,
+  shouldUseBrowserFallback,
+} from '@/lib/tauri-bridge';
 import { autoTitle, now, uuid } from '@/lib/utils';
 import { useAgentsStore } from '@/stores/agents';
 import { useChatStore } from '@/stores/chat';

@@ -7,15 +7,14 @@
  */
 
 import { inferModelModality } from '@/components/settings/providerCatalog';
-import {
-  BROWSER_DEMO_API_KEY,
-  getBrowserApiKey,
-  getBrowserCustomProvider,
-} from '@/lib/browser-fallback';
 import { runChatTurn } from '@/lib/chat-engine';
 import { getApiKey, listConfiguredProviders } from '@/lib/keyring';
 import { resolveRuntimeTarget } from '@/lib/model-routing';
-import { shouldUseBrowserFallback, tauriInvoke } from '@/lib/tauri-bridge';
+import {
+  BROWSER_DEMO_API_KEY,
+  shouldUseBrowserFallback,
+  tauriInvoke,
+} from '@/lib/tauri-bridge';
 import { now, uuid } from '@/lib/utils';
 import { listEnabledCustomProviders } from '@/stores/customProviders';
 import { useSettingsStore } from '@/stores/settings';
@@ -666,10 +665,13 @@ function isValidHttpOrDataUrl(raw: unknown): raw is string {
   );
 }
 
-function resolveLiveBrowserMediaProvider(
+async function resolveLiveBrowserMediaProvider(
   providerId: string,
-): { baseUrl: string; apiKey: string } | null {
+): Promise<{ baseUrl: string; apiKey: string } | null> {
   if (!providerId.startsWith('custom:') || typeof fetch !== 'function') return null;
+  const { getBrowserApiKey, getBrowserCustomProvider } = await import(
+    '@/lib/browser-fallback'
+  );
   const provider = getBrowserCustomProvider(providerId);
   const apiKey = getBrowserApiKey(providerId);
   if (!provider || !apiKey || apiKey === BROWSER_DEMO_API_KEY) return null;
@@ -793,7 +795,7 @@ export async function listMediaGenerations(
 export async function generateImage(input: GenerateImageInput): Promise<MediaGeneration> {
   if (shouldUseBrowserFallback()) {
     const items = ensureDemoItems();
-    const live = resolveLiveBrowserMediaProvider(input.provider);
+    const live = await resolveLiveBrowserMediaProvider(input.provider);
     if (live) {
       const now = Date.now();
       const id = `live_img_${now}_${demoSequence++}`;
@@ -923,7 +925,7 @@ export async function generateImage(input: GenerateImageInput): Promise<MediaGen
 export async function generateVideo(input: GenerateVideoInput): Promise<MediaGeneration> {
   if (shouldUseBrowserFallback()) {
     const items = ensureDemoItems();
-    const live = resolveLiveBrowserMediaProvider(input.provider);
+    const live = await resolveLiveBrowserMediaProvider(input.provider);
     if (live) {
       const now = Date.now();
       const id = `live_vid_${now}_${demoSequence++}`;
@@ -1098,7 +1100,7 @@ export async function pollVideoGeneration(id: string): Promise<MediaGeneration> 
       return cloneItem(current);
     }
 
-    const live = resolveLiveBrowserMediaProvider(current.provider);
+    const live = await resolveLiveBrowserMediaProvider(current.provider);
     if (live && current.remoteTaskId && !current.remoteTaskId.startsWith('demo_video_task_')) {
       const endpoints = [
         `${live.baseUrl}/videos/${encodeURIComponent(current.remoteTaskId)}`,

@@ -298,7 +298,7 @@ describe('App startup API Key guidance & Claw 2.0 Workstation Shell', () => {
     expect(useSettingsStore.getState().onboardingCompleted).toBe(true);
   });
 
-  it('?mode=spotlight 时直接渲染独立 SpotlightApp 窗口', () => {
+  it('?mode=spotlight 时直接渲染独立 SpotlightApp 窗口', async () => {
     window.history.replaceState({}, '', '/?mode=spotlight');
     mockedUseSettings.mockReturnValue({
       settings: {
@@ -312,14 +312,14 @@ describe('App startup API Key guidance & Claw 2.0 Workstation Shell', () => {
     render(<App />);
 
     expect(screen.getByTestId('spotlight-standalone')).toBeInTheDocument();
-    expect(screen.getByTestId('spotlight-app')).toHaveAttribute(
+    expect(await screen.findByTestId('spotlight-app')).toHaveAttribute(
       'data-has-close',
       'false',
     );
     expect(screen.queryByTestId('activity-rail')).not.toBeInTheDocument();
   });
 
-  it('左侧 Activity Rail 支持切换 8 大工作台视图（含视觉创作）、进入全页设置并返回原视图', () => {
+  it('左侧 Activity Rail 支持切换 8 大工作台视图（含视觉创作）、进入全页设置并返回原视图', async () => {
     mockedUseSettings.mockReturnValue({
       settings: {
         defaultModel: 'claude-opus-4-6',
@@ -331,22 +331,27 @@ describe('App startup API Key guidance & Claw 2.0 Workstation Shell', () => {
 
     render(<App />);
 
-    // 默认在对话工作台，同时挂载 ChatLayout 与 WorkbenchCanvas
+    // 默认在对话工作台，先挂载 ChatLayout，WorkbenchCanvas 在 rightCanvasOpen=true 时按需加载
     expect(screen.getByTestId('chat-layout')).toBeInTheDocument();
-    expect(screen.getByTestId('workbench-canvas')).toBeInTheDocument();
+    expect(screen.queryByTestId('workbench-canvas')).not.toBeInTheDocument();
+
+    act(() => {
+      useWorkstationStore.getState().setRightCanvasOpen(true);
+    });
+    expect(await screen.findByTestId('workbench-canvas')).toBeInTheDocument();
 
     // 切换到视觉创作（AI 生图与生视频）视图
     fireEvent.click(screen.getByRole('button', { name: '视觉创作' }));
-    expect(screen.getByTestId('media-studio-view')).toBeInTheDocument();
+    expect(await screen.findByTestId('media-studio-view')).toBeInTheDocument();
     expect(screen.queryByTestId('sidebar')).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '多模型 Arena' }));
-    expect(screen.getByTestId('arena-view')).toBeInTheDocument();
+    expect(await screen.findByTestId('arena-view')).toBeInTheDocument();
     expect(screen.queryByTestId('sidebar')).not.toBeInTheDocument();
 
     // 从 Arena 进入全页 SettingsWorkspace，切换分区后点击返回回到 Arena
     fireEvent.click(screen.getByRole('button', { name: '打开设置' }));
-    expect(screen.getByTestId('settings-workspace')).toHaveAttribute(
+    expect(await screen.findByTestId('settings-workspace')).toHaveAttribute(
       'data-active-section',
       'providers',
     );
@@ -362,28 +367,28 @@ describe('App startup API Key guidance & Claw 2.0 Workstation Shell', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: '返回工作台' }));
-    expect(screen.getByTestId('arena-view')).toBeInTheDocument();
+    expect(await screen.findByTestId('arena-view')).toBeInTheDocument();
     expect(screen.queryByTestId('settings-workspace')).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Agent 与 Skills' }));
-    expect(screen.getByTestId('agents-skills-view')).toBeInTheDocument();
+    expect(await screen.findByTestId('agents-skills-view')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '本地知识库' }));
-    expect(screen.getByTestId('knowledge-view')).toBeInTheDocument();
+    expect(await screen.findByTestId('knowledge-view')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '长期记忆' }));
-    expect(screen.getByTestId('memory-view')).toBeInTheDocument();
+    expect(await screen.findByTestId('memory-view')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '定时自动化' }));
-    expect(screen.getByTestId('automations-view')).toBeInTheDocument();
+    expect(await screen.findByTestId('automations-view')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '用量与成本' }));
-    expect(screen.getByTestId('analytics-view')).toBeInTheDocument();
+    expect(await screen.findByTestId('analytics-view')).toBeInTheDocument();
 
     // 打开 Spotlight 预览浮层（由 SpotlightApp 自身承载单一 backdrop）
     fireEvent.click(screen.getByRole('button', { name: '快问浮窗' }));
     expect(screen.queryByTestId('spotlight-overlay')).not.toBeInTheDocument();
-    expect(screen.getByTestId('spotlight-app')).toHaveAttribute(
+    expect(await screen.findByTestId('spotlight-app')).toHaveAttribute(
       'data-has-close',
       'true',
     );
@@ -439,7 +444,7 @@ describe('App startup API Key guidance & Claw 2.0 Workstation Shell', () => {
     expect(document.documentElement.getAttribute('data-density')).toBe('compact');
   });
 
-  it('支持通过 store 切换 activeNavView="skills" 路由到 AgentsSkillsView', () => {
+  it('支持通过 store 切换 activeNavView="skills" 路由到 AgentsSkillsView', async () => {
     mockedUseSettings.mockReturnValue({
       settings: {
         defaultModel: 'claude-opus-4-6',
@@ -452,7 +457,7 @@ describe('App startup API Key guidance & Claw 2.0 Workstation Shell', () => {
     useWorkstationStore.setState({ activeNavView: 'skills' });
     render(<App />);
 
-    expect(screen.getByTestId('agents-skills-view')).toBeInTheDocument();
+    expect(await screen.findByTestId('agents-skills-view')).toBeInTheDocument();
   });
 
   it('禁用当前默认静态 Provider 后，自动切换 defaultModel 到可用的自定义 Provider', async () => {

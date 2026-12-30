@@ -8,20 +8,24 @@
  *    原生支持中英文混排自动换行、代码块暗色框、思考徽章与单条精选问答 / 全量会话双模式。
  */
 
+import {
+  OPEN_EXPORT_DIALOG_EVENT,
+  dispatchOpenExportDialog,
+  type ConversationExportFormat,
+  type OpenExportDialogDetail,
+} from '@/lib/conversation-export-events';
 import { saveTextFileWithDialog } from '@/lib/file-export';
 import { formatModelDisplayLabel } from '@/lib/model-routing';
 import { isTauriRuntime, tauriInvoke } from '@/lib/tauri-bridge';
 import type { ChatMessage, ContentBlock } from '@/types/claude';
 
-export type ConversationExportFormat = 'image' | 'markdown' | 'html';
+export {
+  OPEN_EXPORT_DIALOG_EVENT,
+  dispatchOpenExportDialog,
+  type ConversationExportFormat,
+  type OpenExportDialogDetail,
+};
 export type ExportCardTheme = 'light' | 'dark';
-
-export const OPEN_EXPORT_DIALOG_EVENT = 'claw:open-export-dialog' as const;
-
-export interface OpenExportDialogDetail {
-  messageId?: string;
-  defaultFormat?: ConversationExportFormat;
-}
 
 export interface ConversationExportOptions {
   title: string;
@@ -180,16 +184,6 @@ const SANS_FONT_STACK =
   '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif';
 const MONO_FONT_STACK =
   'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace';
-
-/** 广播打开导出/分享弹窗的跨组件事件（供 MessageItem / ConversationList 解耦调用）。 */
-export function dispatchOpenExportDialog(detail: OpenExportDialogDetail = {}): void {
-  if (typeof window === 'undefined') return;
-  window.dispatchEvent(
-    new CustomEvent<OpenExportDialogDetail>(OPEN_EXPORT_DIALOG_EVENT, {
-      detail,
-    }),
-  );
-}
 
 /** 严格 HTML 实体转义，杜绝导出独立网页中的任何 XSS 注入。 */
 export function escapeHtml(input: string): string {

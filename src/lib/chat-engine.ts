@@ -31,8 +31,10 @@ import {
   type AdapterEvent,
   type AdapterRequest,
 } from '@/lib/providers';
-import { BROWSER_DEMO_API_KEY } from '@/lib/browser-fallback';
-import { shouldUseBrowserFallback } from '@/lib/tauri-bridge';
+import {
+  BROWSER_DEMO_API_KEY,
+  shouldUseBrowserFallback,
+} from '@/lib/tauri-bridge';
 import { getToolRisk, isReadOnlyTool } from '@/lib/tools/builtin';
 import { executeTool, type ToolExecOptions } from '@/lib/tools/executor';
 import { now, uuid } from '@/lib/utils';

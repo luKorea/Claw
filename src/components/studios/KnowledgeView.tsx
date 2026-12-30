@@ -10,7 +10,6 @@ import {
   Trash2Icon,
 } from 'lucide-react';
 
-import { registerBrowserWorkspaceFiles } from '@/lib/browser-fallback';
 import { pickLocalDirectory, pickLocalFiles } from '@/lib/local-picker';
 import {
   isTauriRuntime,
@@ -474,6 +473,7 @@ export function KnowledgeView() {
       });
       if (!picked || picked.paths.length === 0) return;
       if (picked.files.length > 0) {
+        const { registerBrowserWorkspaceFiles } = await import('@/lib/browser-fallback');
         registerBrowserWorkspaceFiles('/local/uploads', picked.files);
       }
       await ingestPaths(activeKb.id, picked.paths);
@@ -495,6 +495,7 @@ export function KnowledgeView() {
       const picked = await pickLocalDirectory(`选择导入到「${activeKb.name}」的本地目录`);
       if (!picked) return;
       if (picked.files.length > 0) {
+        const { registerBrowserWorkspaceFiles } = await import('@/lib/browser-fallback');
         registerBrowserWorkspaceFiles(picked.rootPath, picked.files);
         await ingestPaths(
           activeKb.id,
@@ -518,6 +519,7 @@ export function KnowledgeView() {
     const targetPath = `${notesDir}/${fileName}`;
 
     if (shouldUseBrowserFallback()) {
+      const { registerBrowserWorkspaceFiles } = await import('@/lib/browser-fallback');
       registerBrowserWorkspaceFiles(notesDir, [
         {
           relativePath: fileName,

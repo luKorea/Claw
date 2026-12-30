@@ -61,11 +61,12 @@ import type {
   WorkspaceInput,
   WorkspaceUpdateInput,
 } from '@/types/workstation';
+import { BROWSER_DEMO_API_KEY } from '@/lib/tauri-bridge';
 import { now, uuid } from '@/lib/utils';
 
 type EventEmitter = <T>(eventName: string, payload: T) => void;
 
-export const BROWSER_DEMO_API_KEY = 'sk-demo-browser-key';
+export { BROWSER_DEMO_API_KEY };
 
 interface VirtualFile {
   path: string;

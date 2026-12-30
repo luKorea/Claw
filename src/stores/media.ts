@@ -1,13 +1,6 @@
 import { create } from 'zustand';
 
-import {
-  deleteMediaGeneration,
-  generateImage,
-  generateVideo,
-  listMediaGenerations,
-  pollVideoGeneration,
-  saveMediaToDisk,
-} from '@/lib/media';
+import type * as MediaLib from '@/lib/media';
 import type {
   GenerateImageInput,
   GenerateVideoInput,
@@ -15,6 +8,18 @@ import type {
   MediaHandoffFrame,
   MediaKind,
 } from '@/types/media';
+
+let mediaLibPromise: Promise<typeof MediaLib> | null = null;
+
+function loadMediaLib(): Promise<typeof MediaLib> {
+  if (!mediaLibPromise) {
+    mediaLibPromise = import('@/lib/media').catch((err) => {
+      mediaLibPromise = null;
+      throw err;
+    });
+  }
+  return mediaLibPromise;
+}
 
 export interface MediaState {
   items: MediaGeneration[];
@@ -91,6 +96,7 @@ export const useMediaStore = create<MediaState>((set) => ({
   hydrate: async () => {
     set({ loading: true, error: null });
     try {
+      const { listMediaGenerations } = await loadMediaLib();
       const items = await listMediaGenerations();
       set({
         items,
@@ -111,6 +117,7 @@ export const useMediaStore = create<MediaState>((set) => ({
   createImage: async (input) => {
     set({ loading: true, error: null });
     try {
+      const { generateImage } = await loadMediaLib();
       const created = await generateImage(input);
       set((state) => ({
         items: upsertPrepended(state.items, created),
@@ -132,6 +139,7 @@ export const useMediaStore = create<MediaState>((set) => ({
   createVideo: async (input) => {
     set({ loading: true, error: null });
     try {
+      const { generateVideo } = await loadMediaLib();
       const created = await generateVideo(input);
       set((state) => ({
         items: upsertPrepended(state.items, created),
@@ -152,6 +160,7 @@ export const useMediaStore = create<MediaState>((set) => ({
 
   pollVideo: async (id) => {
     try {
+      const { pollVideoGeneration } = await loadMediaLib();
       const updated = await pollVideoGeneration(id);
       set((state) => ({
         items: replaceOrPrepend(state.items, updated),
@@ -169,6 +178,7 @@ export const useMediaStore = create<MediaState>((set) => ({
 
   removeItem: async (id) => {
     try {
+      const { deleteMediaGeneration } = await loadMediaLib();
       await deleteMediaGeneration(id);
       set((state) => ({
         items: state.items.filter((item) => item.id !== id),
@@ -182,6 +192,7 @@ export const useMediaStore = create<MediaState>((set) => ({
 
   saveToDisk: async (url, name) => {
     try {
+      const { saveMediaToDisk } = await loadMediaLib();
       return await saveMediaToDisk(url, name);
     } catch (err) {
       set({ error: errorMessageOf(err) });

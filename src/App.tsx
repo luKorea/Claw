@@ -1,29 +1,16 @@
-import { useCallback, useEffect, useLayoutEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useState } from 'react';
 import { useHotkeys } from 'react-hotkeys-hook';
 
 import { ActivityRail } from '@/components/sidebar/ActivityRail';
 import { Sidebar } from '@/components/sidebar/Sidebar';
 import { ChatLayout } from '@/components/chat/ChatLayout';
-import { WorkbenchCanvas } from '@/components/canvas/WorkbenchCanvas';
-import { MediaStudioView } from '@/components/media/MediaStudioView';
-import { ArenaView } from '@/components/arena/ArenaView';
-import { AgentsSkillsView } from '@/components/studios/AgentsSkillsView';
-import { KnowledgeView } from '@/components/studios/KnowledgeView';
-import { MemoryView } from '@/components/studios/MemoryView';
-import { AutomationsView } from '@/components/studios/AutomationsView';
-import { AnalyticsView } from '@/components/studios/AnalyticsView';
-import { SpotlightApp } from '@/components/spotlight/SpotlightApp';
-import { CommandPalette } from '@/components/command/CommandPalette';
-import { OnboardingWizard } from '@/components/onboarding/OnboardingWizard';
-import { SettingsWorkspace } from '@/components/settings/SettingsWorkspace';
 import { UpdatePrompt } from '@/components/updater/UpdatePrompt';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
+import { Spinner } from '@/components/ui/spinner';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { useSettings } from '@/hooks/useSettings';
 import { useConversations } from '@/hooks/useConversations';
 import { useWorkstationBootstrap } from '@/hooks/useWorkstationBootstrap';
-import { executeAutomationTask } from '@/lib/automation-runner';
-import { runCloudSyncIfEnabled } from '@/lib/cloud-sync';
 import { resolveRuntimeTarget } from '@/lib/model-routing';
 import { syncNetworkProxyConfig } from '@/lib/network-proxy';
 import { isTauriRuntime } from '@/lib/tauri-bridge';
@@ -36,7 +23,85 @@ import {
 } from '@/stores/settings';
 import { useWorkstationStore } from '@/stores/workstation';
 import { ALL_PROVIDER_IDS } from '@/types/providers';
+import type { AutomationTask } from '@/types/workstation';
 import type { AvailableUpdate } from '@/lib/updater';
+
+const WorkbenchCanvas = lazy(() =>
+  import('@/components/canvas/WorkbenchCanvas').then((m) => ({
+    default: m.WorkbenchCanvas,
+  })),
+);
+const MediaStudioView = lazy(() =>
+  import('@/components/media/MediaStudioView').then((m) => ({
+    default: m.MediaStudioView,
+  })),
+);
+const ArenaView = lazy(() =>
+  import('@/components/arena/ArenaView').then((m) => ({
+    default: m.ArenaView,
+  })),
+);
+const AgentsSkillsView = lazy(() =>
+  import('@/components/studios/AgentsSkillsView').then((m) => ({
+    default: m.AgentsSkillsView,
+  })),
+);
+const KnowledgeView = lazy(() =>
+  import('@/components/studios/KnowledgeView').then((m) => ({
+    default: m.KnowledgeView,
+  })),
+);
+const MemoryView = lazy(() =>
+  import('@/components/studios/MemoryView').then((m) => ({
+    default: m.MemoryView,
+  })),
+);
+const AutomationsView = lazy(() =>
+  import('@/components/studios/AutomationsView').then((m) => ({
+    default: m.AutomationsView,
+  })),
+);
+const AnalyticsView = lazy(() =>
+  import('@/components/studios/AnalyticsView').then((m) => ({
+    default: m.AnalyticsView,
+  })),
+);
+const SpotlightApp = lazy(() =>
+  import('@/components/spotlight/SpotlightApp').then((m) => ({
+    default: m.SpotlightApp,
+  })),
+);
+const CommandPalette = lazy(() =>
+  import('@/components/command/CommandPalette').then((m) => ({
+    default: m.CommandPalette,
+  })),
+);
+const OnboardingWizard = lazy(() =>
+  import('@/components/onboarding/OnboardingWizard').then((m) => ({
+    default: m.OnboardingWizard,
+  })),
+);
+const SettingsWorkspace = lazy(() =>
+  import('@/components/settings/SettingsWorkspace').then((m) => ({
+    default: m.SettingsWorkspace,
+  })),
+);
+
+function LazyViewFallback({ transparent = false }: { transparent?: boolean }) {
+  return (
+    <div
+      role="status"
+      aria-label="正在加载视图"
+      className={
+        transparent
+          ? 'flex h-full w-full min-h-0 flex-1 items-center justify-center bg-transparent text-muted-foreground'
+          : 'flex h-full w-full min-h-0 flex-1 items-center justify-center bg-background text-muted-foreground'
+      }
+    >
+      <Spinner size="md" className="text-muted-foreground/70" />
+    </div>
+  );
+}
 
 const COMPACT_THREE_PANE_BREAKPOINT = 1080;
 const MIN_REAL_VIEWPORT_WIDTH = 320;
@@ -151,7 +216,9 @@ export default function App() {
             data-testid="spotlight-standalone"
             className="flex h-full w-full items-center justify-center bg-transparent p-2"
           >
-            <SpotlightApp />
+            <Suspense fallback={<LazyViewFallback transparent />}>
+              <SpotlightApp />
+            </Suspense>
           </div>
         </TooltipProvider>
       </ErrorBoundary>
@@ -167,8 +234,13 @@ export default function App() {
   );
 }
 
+async function runAutomationTaskLazy(task: AutomationTask) {
+  const { executeAutomationTask } = await import('@/lib/automation-runner');
+  return executeAutomationTask(task);
+}
+
 function WorkstationShell() {
-  useWorkstationBootstrap({ onExecuteAutomation: executeAutomationTask });
+  useWorkstationBootstrap({ onExecuteAutomation: runAutomationTaskLazy });
 
   const [promptedUpdate, setPromptedUpdate] = useState<AvailableUpdate | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
@@ -201,6 +273,7 @@ function WorkstationShell() {
   );
   const openSettings = useWorkstationStore((s) => s.openSettings);
   const closeSettings = useWorkstationStore((s) => s.closeSettings);
+  const commandPaletteOpen = useWorkstationStore((s) => s.commandPaletteOpen);
   const toggleCommandPalette = useWorkstationStore((s) => s.toggleCommandPalette);
   const rightCanvasOpen = useWorkstationStore((s) => s.rightCanvasOpen);
   const setRightCanvasOpen = useWorkstationStore((s) => s.setRightCanvasOpen);
@@ -209,6 +282,17 @@ function WorkstationShell() {
   const setSpotlightPreviewOpen = useWorkstationStore(
     (s) => s.setSpotlightPreviewOpen,
   );
+
+  // 延迟挂载重量级抽屉与弹窗：首次打开后再拉取对应分包，之后保留挂载以维持关闭动效与内部状态。
+  const [rightCanvasMounted, setRightCanvasMounted] = useState(rightCanvasOpen);
+  if (rightCanvasOpen && !rightCanvasMounted) {
+    setRightCanvasMounted(true);
+  }
+  const [commandPaletteMounted, setCommandPaletteMounted] =
+    useState(commandPaletteOpen);
+  if (commandPaletteOpen && !commandPaletteMounted) {
+    setCommandPaletteMounted(true);
+  }
 
   // 紧凑视口 (< 1080px) 防挤压互斥：打开右侧 WorkbenchCanvas 时自动收起左侧会话栏，反之展开会话栏时自动让出右侧空间。
   useEffect(() => {
@@ -269,11 +353,14 @@ function WorkstationShell() {
   // 桌面端启用多设备端到端加密云同步时，启动即温和触发一次同步并按配置周期自动同步
   useEffect(() => {
     if (!cloudSyncEnabled || !isTauriRuntime()) return undefined;
-    void runCloudSyncIfEnabled().catch(() => {});
+    const triggerSync = () => {
+      void import('@/lib/cloud-sync')
+        .then(({ runCloudSyncIfEnabled }) => runCloudSyncIfEnabled())
+        .catch(() => {});
+    };
+    triggerSync();
     const intervalMs = Math.max(1, cloudSyncAutoIntervalMins || 15) * 60_000;
-    const timer = window.setInterval(() => {
-      void runCloudSyncIfEnabled().catch(() => {});
-    }, intervalMs);
+    const timer = window.setInterval(triggerSync, intervalMs);
     return () => window.clearInterval(timer);
   }, [cloudSyncEnabled, cloudSyncAutoIntervalMins]);
 
@@ -429,55 +516,71 @@ function WorkstationShell() {
                 sidebarCollapsed={sidebarCollapsed}
                 onExpandSidebar={handleExpandSidebar}
               />
-              <WorkbenchCanvas />
+              {rightCanvasMounted && (
+                <Suspense fallback={null}>
+                  <WorkbenchCanvas />
+                </Suspense>
+              )}
             </>
-          ) : activeNavView === 'media' ? (
-            <MediaStudioView />
-          ) : activeNavView === 'settings' ? (
-            <SettingsWorkspace
-              activeSection={activeSettingsSection}
-              onSectionChange={setActiveSettingsSection}
-              onUpdateAvailable={setPromptedUpdate}
-              onBack={closeSettings}
-            />
-          ) : activeNavView === 'arena' ? (
-            <ArenaView />
-          ) : activeNavView === 'agents' || activeNavView === 'skills' ? (
-            <AgentsSkillsView />
-          ) : activeNavView === 'knowledge' ? (
-            <KnowledgeView />
-          ) : activeNavView === 'memories' ? (
-            <MemoryView />
-          ) : activeNavView === 'automations' ? (
-            <AutomationsView />
           ) : (
-            <AnalyticsView />
+            <Suspense fallback={<LazyViewFallback />}>
+              {activeNavView === 'media' ? (
+                <MediaStudioView />
+              ) : activeNavView === 'settings' ? (
+                <SettingsWorkspace
+                  activeSection={activeSettingsSection}
+                  onSectionChange={setActiveSettingsSection}
+                  onUpdateAvailable={setPromptedUpdate}
+                  onBack={closeSettings}
+                />
+              ) : activeNavView === 'arena' ? (
+                <ArenaView />
+              ) : activeNavView === 'agents' || activeNavView === 'skills' ? (
+                <AgentsSkillsView />
+              ) : activeNavView === 'knowledge' ? (
+                <KnowledgeView />
+              ) : activeNavView === 'memories' ? (
+                <MemoryView />
+              ) : activeNavView === 'automations' ? (
+                <AutomationsView />
+              ) : (
+                <AnalyticsView />
+              )}
+            </Suspense>
           )}
         </div>
       </div>
 
-      <CommandPalette onOpenSettings={openSettings} />
+      {commandPaletteMounted && (
+        <Suspense fallback={null}>
+          <CommandPalette onOpenSettings={openSettings} />
+        </Suspense>
+      )}
 
       {onboardingOpen && (
-        <OnboardingWizard
-          onComplete={() => {
-            setOnboardingCompleted(true);
-            setOnboardingOpen(false);
-          }}
-          onSkip={() => {
-            setOnboardingCompleted(true);
-            setOnboardingOpen(false);
-          }}
-          onRestoreFromBackup={() => {
-            setOnboardingCompleted(true);
-            setOnboardingOpen(false);
-            openSettings('data');
-          }}
-        />
+        <Suspense fallback={null}>
+          <OnboardingWizard
+            onComplete={() => {
+              setOnboardingCompleted(true);
+              setOnboardingOpen(false);
+            }}
+            onSkip={() => {
+              setOnboardingCompleted(true);
+              setOnboardingOpen(false);
+            }}
+            onRestoreFromBackup={() => {
+              setOnboardingCompleted(true);
+              setOnboardingOpen(false);
+              openSettings('data');
+            }}
+          />
+        </Suspense>
       )}
 
       {spotlightPreviewOpen && (
-        <SpotlightApp onClose={() => setSpotlightPreviewOpen(false)} />
+        <Suspense fallback={null}>
+          <SpotlightApp onClose={() => setSpotlightPreviewOpen(false)} />
+        </Suspense>
       )}
 
       <UpdatePrompt

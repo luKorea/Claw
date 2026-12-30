@@ -22,7 +22,6 @@ import { useSkillsStore } from '@/stores/skills';
 import { useToolsStore } from '@/stores/tools';
 import { useWorkspacesStore } from '@/stores/workspaces';
 import { detectArtifactsFromMarkdown } from '@/lib/artifacts';
-import { BROWSER_DEMO_API_KEY } from '@/lib/browser-fallback';
 import {
   runChatTurn,
   resolveMaxTokens,
@@ -42,7 +41,10 @@ import {
   type ResolvedRuntimeTarget,
 } from '@/lib/model-routing';
 import { selectAdapter } from '@/lib/providers';
-import { shouldUseBrowserFallback } from '@/lib/tauri-bridge';
+import {
+  BROWSER_DEMO_API_KEY,
+  shouldUseBrowserFallback,
+} from '@/lib/tauri-bridge';
 import { filterEnabled } from '@/lib/tools/builtin';
 import { mergeToolDefinitions } from '@/lib/tools/executor';
 import { autoTitle, now, uuid } from '@/lib/utils';

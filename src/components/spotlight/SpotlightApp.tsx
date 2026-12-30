@@ -16,7 +16,6 @@ import {
 } from 'lucide-react';
 
 import { useAvailableModels } from '@/hooks/useAvailableModels';
-import { BROWSER_DEMO_API_KEY } from '@/lib/browser-fallback';
 import { runChatTurn } from '@/lib/chat-engine';
 import { getApiKey } from '@/lib/keyring';
 import {
@@ -26,7 +25,10 @@ import {
   resolveRuntimeTarget,
   type ResolvedRuntimeTarget,
 } from '@/lib/model-routing';
-import { shouldUseBrowserFallback } from '@/lib/tauri-bridge';
+import {
+  BROWSER_DEMO_API_KEY,
+  shouldUseBrowserFallback,
+} from '@/lib/tauri-bridge';
 import { cn, now, uuid } from '@/lib/utils';
 import { promoteSpotlightToMain, toggleSpotlightWindow } from '@/lib/workstation';
 import { useSettingsStore } from '@/stores/settings';

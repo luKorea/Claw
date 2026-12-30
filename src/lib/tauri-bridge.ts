@@ -10,12 +10,26 @@
 
 import { invoke } from '@tauri-apps/api/core';
 
-import { handleBrowserFallbackInvoke } from '@/lib/browser-fallback';
+import type * as BrowserFallbackModule from '@/lib/browser-fallback';
 
 type EventHandler<T> = (payload: T) => void;
 
+/** 浏览器演示降级模式的内置占位 API Key 常量（从 tauri-bridge 独立导出，避免把 2,500+ 行演示数据拉入主包）。 */
+export const BROWSER_DEMO_API_KEY = 'sk-demo-browser-key';
+
 const browserEventListeners = new Map<string, Set<EventHandler<unknown>>>();
 let browserFallbackOverrideForTest: boolean | null = null;
+let fallbackModPromise: Promise<typeof BrowserFallbackModule> | null = null;
+
+function loadBrowserFallbackModule(): Promise<typeof BrowserFallbackModule> {
+  if (!fallbackModPromise) {
+    fallbackModPromise = import('@/lib/browser-fallback').catch((err) => {
+      fallbackModPromise = null;
+      throw err;
+    });
+  }
+  return fallbackModPromise;
+}
 
 /** 检测当前是否运行在真实 Tauri 桌面容器内。 */
 export function isTauriRuntime(): boolean {
@@ -67,6 +81,7 @@ export async function tauriInvoke<T>(
   args?: Record<string, unknown>,
 ): Promise<T> {
   if (shouldUseBrowserFallback()) {
+    const { handleBrowserFallbackInvoke } = await loadBrowserFallbackModule();
     return handleBrowserFallbackInvoke<T>(command, args, emitBrowserEvent);
   }
   if (args === undefined) {
