@@ -16,17 +16,24 @@ import { useModelsStore } from '@/stores/models';
 import { useToolsStore } from '@/stores/tools';
 import type {
   ApprovalMode,
+  CloudSyncProvider,
   FontSizeScale,
   MessageDensity,
+  NetworkProxyMode,
   SendShortcutMode,
   ThemePreset,
+  VoiceTtsEngine,
   WebSearchEngine,
 } from '@/types/workstation';
 
 export type Theme = 'light' | 'dark' | 'system';
 
-export const DEFAULT_THEME_PRESET: ThemePreset = 'cherry-green';
+export const DEFAULT_THEME_PRESET: ThemePreset = 'cobalt-blue';
 export const CUSTOM_CSS_STYLE_ID = 'claw-custom-css';
+export const DEFAULT_NETWORK_NO_PROXY = 'localhost,127.0.0.1,korealu.top';
+export const DEFAULT_VOICE_TTS_MODEL = 'tts-1';
+export const DEFAULT_VOICE_TTS_VOICE = 'alloy';
+export const DEFAULT_CLOUD_SYNC_PATH = 'claw-sync/snapshot.json';
 
 export interface DisplayPreferences {
   theme?: Theme;
@@ -34,6 +41,21 @@ export interface DisplayPreferences {
   customCss?: string;
   fontSize: FontSizeScale;
   messageDensity: MessageDensity;
+}
+
+export interface CloudSyncSettingsPatch {
+  cloudSyncEnabled: boolean;
+  cloudSyncProvider: CloudSyncProvider;
+  cloudSyncEndpoint: string;
+  cloudSyncBucket: string;
+  cloudSyncRegion: string;
+  cloudSyncPath: string;
+  cloudSyncUsername: string;
+  cloudSyncAutoIntervalMins: number;
+  cloudSyncEncryptEnabled: boolean;
+  cloudSyncIncludeApiKeys: boolean;
+  cloudSyncLastSyncedAt: number | null;
+  cloudSyncLastStatus: string | null;
 }
 
 export interface SettingsState {
@@ -61,6 +83,27 @@ export interface SettingsState {
   messageDensity: MessageDensity;
   sendShortcut: SendShortcutMode;
   closeToTray: boolean;
+  onboardingCompleted: boolean;
+  networkProxyMode: NetworkProxyMode;
+  networkProxyUrl: string;
+  networkNoProxy: string;
+  voiceSttModel: string;
+  voiceTtsEngine: VoiceTtsEngine;
+  voiceTtsModel: string;
+  voiceTtsVoice: string;
+  voiceTtsSpeed: number;
+  cloudSyncEnabled: boolean;
+  cloudSyncProvider: CloudSyncProvider;
+  cloudSyncEndpoint: string;
+  cloudSyncBucket: string;
+  cloudSyncRegion: string;
+  cloudSyncPath: string;
+  cloudSyncUsername: string;
+  cloudSyncAutoIntervalMins: number;
+  cloudSyncEncryptEnabled: boolean;
+  cloudSyncIncludeApiKeys: boolean;
+  cloudSyncLastSyncedAt: number | null;
+  cloudSyncLastStatus: string | null;
 
   setTheme: (theme: Theme) => void;
   setThemePreset: (preset: ThemePreset) => void;
@@ -87,6 +130,16 @@ export interface SettingsState {
   setMessageDensity: (density: MessageDensity) => void;
   setSendShortcut: (mode: SendShortcutMode) => void;
   setCloseToTray: (enabled: boolean) => void;
+  setOnboardingCompleted: (done: boolean) => void;
+  setNetworkProxyMode: (mode: NetworkProxyMode) => void;
+  setNetworkProxyUrl: (url: string) => void;
+  setNetworkNoProxy: (noProxy: string) => void;
+  setVoiceSttModel: (model: string) => void;
+  setVoiceTtsEngine: (engine: VoiceTtsEngine) => void;
+  setVoiceTtsModel: (model: string) => void;
+  setVoiceTtsVoice: (voice: string) => void;
+  setVoiceTtsSpeed: (speed: number) => void;
+  updateCloudSyncSettings: (patch: Partial<CloudSyncSettingsPatch>) => void;
   cleanupProviderReferences: (providerId: string, fallbackDefaultModel?: string) => void;
 }
 
@@ -122,6 +175,27 @@ interface Persisted {
   messageDensity: MessageDensity;
   sendShortcut: SendShortcutMode;
   closeToTray: boolean;
+  onboardingCompleted: boolean;
+  networkProxyMode: NetworkProxyMode;
+  networkProxyUrl: string;
+  networkNoProxy: string;
+  voiceSttModel: string;
+  voiceTtsEngine: VoiceTtsEngine;
+  voiceTtsModel: string;
+  voiceTtsVoice: string;
+  voiceTtsSpeed: number;
+  cloudSyncEnabled: boolean;
+  cloudSyncProvider: CloudSyncProvider;
+  cloudSyncEndpoint: string;
+  cloudSyncBucket: string;
+  cloudSyncRegion: string;
+  cloudSyncPath: string;
+  cloudSyncUsername: string;
+  cloudSyncAutoIntervalMins: number;
+  cloudSyncEncryptEnabled: boolean;
+  cloudSyncIncludeApiKeys: boolean;
+  cloudSyncLastSyncedAt: number | null;
+  cloudSyncLastStatus: string | null;
 }
 
 const VALID_APPROVAL_MODES = new Set<ApprovalMode>([
@@ -147,10 +221,23 @@ const VALID_THEME_PRESETS = new Set<ThemePreset>([
 ]);
 const VALID_DENSITIES = new Set<MessageDensity>(['compact', 'comfortable']);
 const VALID_SEND_SHORTCUTS = new Set<SendShortcutMode>(['enter', 'mod+enter']);
+const VALID_PROXY_MODES = new Set<NetworkProxyMode>(['system', 'custom', 'direct']);
+const VALID_TTS_ENGINES = new Set<VoiceTtsEngine>(['system', 'api']);
+const VALID_CLOUD_SYNC_PROVIDERS = new Set<CloudSyncProvider>(['webdav', 's3']);
 
 function clampMaxResults(value: number): number {
   if (!Number.isFinite(value)) return 5;
   return Math.min(20, Math.max(1, Math.round(value)));
+}
+
+function clampVoiceTtsSpeed(value: number): number {
+  if (!Number.isFinite(value)) return 1;
+  return Math.min(4, Math.max(0.25, Math.round(value * 100) / 100));
+}
+
+function clampCloudSyncInterval(value: number): number {
+  if (!Number.isFinite(value)) return 15;
+  return Math.min(1440, Math.max(0, Math.round(value)));
 }
 
 function isStringArrayMap(value: unknown): value is Record<string, string[]> {
@@ -194,7 +281,7 @@ function modelBelongsToProvider(modelId: string, providerId: string): boolean {
   return false;
 }
 
-/** v1/v2 → v3 → v4 迁移:v2 及更早版本默认切到浅色,v3 完整保留已有设置并补齐 v4 主题预设与自定义 CSS 默认值 */
+/** v1/v2 → v3 → v4 → v5 迁移:v2 及更早版本默认切到浅色,保留已有设置并补齐代理/语音/云同步/引导默认值（永不持久化云同步密码或口令） */
 function migrate(persistedState: unknown, version: number): Partial<Persisted> {
   if (!persistedState || typeof persistedState !== 'object') return {};
   const s = persistedState as Partial<Persisted>;
@@ -216,10 +303,75 @@ function migrate(persistedState: unknown, version: number): Partial<Persisted> {
       ? migrateLegacyModelId(s.translationModel)
       : s.translationModel;
 
+  const v5Defaults: Partial<Persisted> = {
+    onboardingCompleted:
+      typeof s.onboardingCompleted === 'boolean' ? s.onboardingCompleted : false,
+    networkProxyMode:
+      s.networkProxyMode && VALID_PROXY_MODES.has(s.networkProxyMode)
+        ? s.networkProxyMode
+        : 'system',
+    networkProxyUrl: typeof s.networkProxyUrl === 'string' ? s.networkProxyUrl : '',
+    networkNoProxy:
+      typeof s.networkNoProxy === 'string'
+        ? s.networkNoProxy
+        : DEFAULT_NETWORK_NO_PROXY,
+    voiceSttModel: typeof s.voiceSttModel === 'string' ? s.voiceSttModel : '',
+    voiceTtsEngine:
+      s.voiceTtsEngine && VALID_TTS_ENGINES.has(s.voiceTtsEngine)
+        ? s.voiceTtsEngine
+        : 'system',
+    voiceTtsModel:
+      typeof s.voiceTtsModel === 'string' && s.voiceTtsModel.trim()
+        ? s.voiceTtsModel
+        : DEFAULT_VOICE_TTS_MODEL,
+    voiceTtsVoice:
+      typeof s.voiceTtsVoice === 'string' && s.voiceTtsVoice.trim()
+        ? s.voiceTtsVoice
+        : DEFAULT_VOICE_TTS_VOICE,
+    voiceTtsSpeed:
+      typeof s.voiceTtsSpeed === 'number' ? clampVoiceTtsSpeed(s.voiceTtsSpeed) : 1,
+    cloudSyncEnabled:
+      typeof s.cloudSyncEnabled === 'boolean' ? s.cloudSyncEnabled : false,
+    cloudSyncProvider:
+      s.cloudSyncProvider && VALID_CLOUD_SYNC_PROVIDERS.has(s.cloudSyncProvider)
+        ? s.cloudSyncProvider
+        : 'webdav',
+    cloudSyncEndpoint:
+      typeof s.cloudSyncEndpoint === 'string' ? s.cloudSyncEndpoint : '',
+    cloudSyncBucket: typeof s.cloudSyncBucket === 'string' ? s.cloudSyncBucket : '',
+    cloudSyncRegion:
+      typeof s.cloudSyncRegion === 'string' && s.cloudSyncRegion.trim()
+        ? s.cloudSyncRegion
+        : 'auto',
+    cloudSyncPath:
+      typeof s.cloudSyncPath === 'string' && s.cloudSyncPath.trim()
+        ? s.cloudSyncPath
+        : DEFAULT_CLOUD_SYNC_PATH,
+    cloudSyncUsername:
+      typeof s.cloudSyncUsername === 'string' ? s.cloudSyncUsername : '',
+    cloudSyncAutoIntervalMins:
+      typeof s.cloudSyncAutoIntervalMins === 'number'
+        ? clampCloudSyncInterval(s.cloudSyncAutoIntervalMins)
+        : 15,
+    cloudSyncEncryptEnabled:
+      typeof s.cloudSyncEncryptEnabled === 'boolean'
+        ? s.cloudSyncEncryptEnabled
+        : true,
+    cloudSyncIncludeApiKeys:
+      typeof s.cloudSyncIncludeApiKeys === 'boolean'
+        ? s.cloudSyncIncludeApiKeys
+        : false,
+    cloudSyncLastSyncedAt:
+      typeof s.cloudSyncLastSyncedAt === 'number' ? s.cloudSyncLastSyncedAt : null,
+    cloudSyncLastStatus:
+      typeof s.cloudSyncLastStatus === 'string' ? s.cloudSyncLastStatus : null,
+  };
+
   if (version < 3) {
     // v3:用户要求已有安装也默认切到浅色;仅迁移时强制 light,后续用户手动切换仍可持久化。
     return {
       ...s,
+      ...v5Defaults,
       defaultModel,
       quickModel,
       translationModel,
@@ -228,9 +380,10 @@ function migrate(persistedState: unknown, version: number): Partial<Persisted> {
       customCss,
     };
   }
-  if (version < 4) {
+  if (version < 5) {
     return {
       ...s,
+      ...v5Defaults,
       defaultModel,
       quickModel,
       translationModel,
@@ -238,7 +391,7 @@ function migrate(persistedState: unknown, version: number): Partial<Persisted> {
       customCss,
     };
   }
-  return { ...s, defaultModel, quickModel, translationModel };
+  return { ...s, ...v5Defaults, defaultModel, quickModel, translationModel };
 }
 
 /** 选取一个合法的 defaultModel(自动迁移废弃 ID，persisted 值优先,fallback 到 DEFAULT_MODEL_ID) */
@@ -282,6 +435,27 @@ export const useSettingsStore = create<SettingsState>()(
       messageDensity: 'comfortable',
       sendShortcut: 'enter',
       closeToTray: true,
+      onboardingCompleted: false,
+      networkProxyMode: 'system',
+      networkProxyUrl: '',
+      networkNoProxy: DEFAULT_NETWORK_NO_PROXY,
+      voiceSttModel: '',
+      voiceTtsEngine: 'system',
+      voiceTtsModel: DEFAULT_VOICE_TTS_MODEL,
+      voiceTtsVoice: DEFAULT_VOICE_TTS_VOICE,
+      voiceTtsSpeed: 1,
+      cloudSyncEnabled: false,
+      cloudSyncProvider: 'webdav',
+      cloudSyncEndpoint: '',
+      cloudSyncBucket: '',
+      cloudSyncRegion: 'auto',
+      cloudSyncPath: DEFAULT_CLOUD_SYNC_PATH,
+      cloudSyncUsername: '',
+      cloudSyncAutoIntervalMins: 15,
+      cloudSyncEncryptEnabled: true,
+      cloudSyncIncludeApiKeys: false,
+      cloudSyncLastSyncedAt: null,
+      cloudSyncLastStatus: null,
 
       setTheme: (theme) => set({ theme }),
       setThemePreset: (themePreset) => {
@@ -429,6 +603,75 @@ export const useSettingsStore = create<SettingsState>()(
       setMessageDensity: (messageDensity) => set({ messageDensity }),
       setSendShortcut: (sendShortcut) => set({ sendShortcut }),
       setCloseToTray: (closeToTray) => set({ closeToTray }),
+      setOnboardingCompleted: (onboardingCompleted) => set({ onboardingCompleted }),
+      setNetworkProxyMode: (networkProxyMode) => {
+        if (!VALID_PROXY_MODES.has(networkProxyMode)) return;
+        set({ networkProxyMode });
+      },
+      setNetworkProxyUrl: (url) => set({ networkProxyUrl: url.trim() }),
+      setNetworkNoProxy: (noProxy) => set({ networkNoProxy: noProxy.trim() }),
+      setVoiceSttModel: (model) => set({ voiceSttModel: model.trim() }),
+      setVoiceTtsEngine: (voiceTtsEngine) => {
+        if (!VALID_TTS_ENGINES.has(voiceTtsEngine)) return;
+        set({ voiceTtsEngine });
+      },
+      setVoiceTtsModel: (model) =>
+        set({ voiceTtsModel: model.trim() || DEFAULT_VOICE_TTS_MODEL }),
+      setVoiceTtsVoice: (voice) =>
+        set({ voiceTtsVoice: voice.trim() || DEFAULT_VOICE_TTS_VOICE }),
+      setVoiceTtsSpeed: (speed) => set({ voiceTtsSpeed: clampVoiceTtsSpeed(speed) }),
+      updateCloudSyncSettings: (patch) =>
+        set((state) => {
+          const next: Partial<CloudSyncSettingsPatch> = {};
+          if (typeof patch.cloudSyncEnabled === 'boolean') {
+            next.cloudSyncEnabled = patch.cloudSyncEnabled;
+          }
+          if (
+            patch.cloudSyncProvider !== undefined &&
+            VALID_CLOUD_SYNC_PROVIDERS.has(patch.cloudSyncProvider)
+          ) {
+            next.cloudSyncProvider = patch.cloudSyncProvider;
+          }
+          if (typeof patch.cloudSyncEndpoint === 'string') {
+            next.cloudSyncEndpoint = patch.cloudSyncEndpoint.trim();
+          }
+          if (typeof patch.cloudSyncBucket === 'string') {
+            next.cloudSyncBucket = patch.cloudSyncBucket.trim();
+          }
+          if (typeof patch.cloudSyncRegion === 'string') {
+            next.cloudSyncRegion = patch.cloudSyncRegion.trim() || 'auto';
+          }
+          if (typeof patch.cloudSyncPath === 'string') {
+            next.cloudSyncPath = patch.cloudSyncPath.trim() || DEFAULT_CLOUD_SYNC_PATH;
+          }
+          if (typeof patch.cloudSyncUsername === 'string') {
+            next.cloudSyncUsername = patch.cloudSyncUsername.trim();
+          }
+          if (typeof patch.cloudSyncAutoIntervalMins === 'number') {
+            next.cloudSyncAutoIntervalMins = clampCloudSyncInterval(
+              patch.cloudSyncAutoIntervalMins,
+            );
+          }
+          if (typeof patch.cloudSyncEncryptEnabled === 'boolean') {
+            next.cloudSyncEncryptEnabled = patch.cloudSyncEncryptEnabled;
+          }
+          if (typeof patch.cloudSyncIncludeApiKeys === 'boolean') {
+            next.cloudSyncIncludeApiKeys = patch.cloudSyncIncludeApiKeys;
+          }
+          if (
+            patch.cloudSyncLastSyncedAt === null ||
+            typeof patch.cloudSyncLastSyncedAt === 'number'
+          ) {
+            next.cloudSyncLastSyncedAt = patch.cloudSyncLastSyncedAt;
+          }
+          if (
+            patch.cloudSyncLastStatus === null ||
+            typeof patch.cloudSyncLastStatus === 'string'
+          ) {
+            next.cloudSyncLastStatus = patch.cloudSyncLastStatus;
+          }
+          return { ...state, ...next };
+        }),
       cleanupProviderReferences: (providerId, fallbackDefaultModel) =>
         set((state) => {
           const pid = providerId.trim();
@@ -475,7 +718,7 @@ export const useSettingsStore = create<SettingsState>()(
     }),
     {
       name: STORAGE_KEY,
-      version: 4,
+      version: 5,
       storage: createJSONStorage(() => localStorage),
       migrate,
       // v1 → v2 兼容:旧 key 读一次后立刻写回 v2 并删 v1
@@ -518,6 +761,55 @@ export const useSettingsStore = create<SettingsState>()(
         if (!VALID_DENSITIES.has(state.messageDensity)) state.messageDensity = 'comfortable';
         if (!VALID_SEND_SHORTCUTS.has(state.sendShortcut)) state.sendShortcut = 'enter';
         if (typeof state.closeToTray !== 'boolean') state.closeToTray = true;
+        if (typeof state.onboardingCompleted !== 'boolean') state.onboardingCompleted = false;
+        if (!VALID_PROXY_MODES.has(state.networkProxyMode)) state.networkProxyMode = 'system';
+        if (typeof state.networkProxyUrl !== 'string') state.networkProxyUrl = '';
+        if (typeof state.networkNoProxy !== 'string') {
+          state.networkNoProxy = DEFAULT_NETWORK_NO_PROXY;
+        }
+        if (typeof state.voiceSttModel !== 'string') state.voiceSttModel = '';
+        if (!VALID_TTS_ENGINES.has(state.voiceTtsEngine)) state.voiceTtsEngine = 'system';
+        if (typeof state.voiceTtsModel !== 'string' || !state.voiceTtsModel.trim()) {
+          state.voiceTtsModel = DEFAULT_VOICE_TTS_MODEL;
+        }
+        if (typeof state.voiceTtsVoice !== 'string' || !state.voiceTtsVoice.trim()) {
+          state.voiceTtsVoice = DEFAULT_VOICE_TTS_VOICE;
+        }
+        state.voiceTtsSpeed = clampVoiceTtsSpeed(state.voiceTtsSpeed);
+        if (typeof state.cloudSyncEnabled !== 'boolean') state.cloudSyncEnabled = false;
+        if (!VALID_CLOUD_SYNC_PROVIDERS.has(state.cloudSyncProvider)) {
+          state.cloudSyncProvider = 'webdav';
+        }
+        if (typeof state.cloudSyncEndpoint !== 'string') state.cloudSyncEndpoint = '';
+        if (typeof state.cloudSyncBucket !== 'string') state.cloudSyncBucket = '';
+        if (typeof state.cloudSyncRegion !== 'string' || !state.cloudSyncRegion.trim()) {
+          state.cloudSyncRegion = 'auto';
+        }
+        if (typeof state.cloudSyncPath !== 'string' || !state.cloudSyncPath.trim()) {
+          state.cloudSyncPath = DEFAULT_CLOUD_SYNC_PATH;
+        }
+        if (typeof state.cloudSyncUsername !== 'string') state.cloudSyncUsername = '';
+        state.cloudSyncAutoIntervalMins = clampCloudSyncInterval(
+          state.cloudSyncAutoIntervalMins,
+        );
+        if (typeof state.cloudSyncEncryptEnabled !== 'boolean') {
+          state.cloudSyncEncryptEnabled = true;
+        }
+        if (typeof state.cloudSyncIncludeApiKeys !== 'boolean') {
+          state.cloudSyncIncludeApiKeys = false;
+        }
+        if (
+          state.cloudSyncLastSyncedAt !== null &&
+          typeof state.cloudSyncLastSyncedAt !== 'number'
+        ) {
+          state.cloudSyncLastSyncedAt = null;
+        }
+        if (
+          state.cloudSyncLastStatus !== null &&
+          typeof state.cloudSyncLastStatus !== 'string'
+        ) {
+          state.cloudSyncLastStatus = null;
+        }
 
         // defaultModel / quickModel / translationModel 合法性校验与旧模型迁移
         state.defaultModel = resolveDefaultModel(
@@ -581,6 +873,27 @@ export const useSettingsStore = create<SettingsState>()(
         messageDensity: s.messageDensity,
         sendShortcut: s.sendShortcut,
         closeToTray: s.closeToTray,
+        onboardingCompleted: s.onboardingCompleted,
+        networkProxyMode: s.networkProxyMode,
+        networkProxyUrl: s.networkProxyUrl,
+        networkNoProxy: s.networkNoProxy,
+        voiceSttModel: s.voiceSttModel,
+        voiceTtsEngine: s.voiceTtsEngine,
+        voiceTtsModel: s.voiceTtsModel,
+        voiceTtsVoice: s.voiceTtsVoice,
+        voiceTtsSpeed: s.voiceTtsSpeed,
+        cloudSyncEnabled: s.cloudSyncEnabled,
+        cloudSyncProvider: s.cloudSyncProvider,
+        cloudSyncEndpoint: s.cloudSyncEndpoint,
+        cloudSyncBucket: s.cloudSyncBucket,
+        cloudSyncRegion: s.cloudSyncRegion,
+        cloudSyncPath: s.cloudSyncPath,
+        cloudSyncUsername: s.cloudSyncUsername,
+        cloudSyncAutoIntervalMins: s.cloudSyncAutoIntervalMins,
+        cloudSyncEncryptEnabled: s.cloudSyncEncryptEnabled,
+        cloudSyncIncludeApiKeys: s.cloudSyncIncludeApiKeys,
+        cloudSyncLastSyncedAt: s.cloudSyncLastSyncedAt,
+        cloudSyncLastStatus: s.cloudSyncLastStatus,
       }),
     },
   ),

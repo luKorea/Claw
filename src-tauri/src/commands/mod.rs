@@ -8,6 +8,8 @@ pub mod models;
 pub mod prompt;
 pub mod settings;
 pub mod shell;
+pub mod sync;
 pub mod tool;
+pub mod voice;
 pub mod web;
 pub mod workstation;

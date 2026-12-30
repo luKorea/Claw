@@ -31,7 +31,7 @@ describe('stores/settings', () => {
     resetWorkstationStoreForTest();
     useSettingsStore.setState({
       theme: 'light',
-      themePreset: 'cherry-green',
+      themePreset: 'cobalt-blue',
       customCss: '',
       defaultModel: DEFAULT_MODEL_ID,
       defaultImageModel: 'gpt-image-1',
@@ -75,10 +75,10 @@ describe('stores/settings', () => {
   });
 
   describe('persist middleware', () => {
-    it('新安装默认 light 与 Cherry Studio 偏好默认值', () => {
+    it('新安装默认 light 与工程钴蓝默认主题偏好', () => {
       const s = useSettingsStore.getState();
       expect(s.theme).toBe('light');
-      expect(s.themePreset).toBe('cherry-green');
+      expect(s.themePreset).toBe('cobalt-blue');
       expect(s.customCss).toBe('');
       expect(s.defaultImageModel).toBe('gpt-image-1');
       expect(s.defaultVideoModel).toBe('MiniMax-Hailuo-02');
@@ -124,7 +124,7 @@ describe('stores/settings', () => {
       expect(s.disabledProviders).toEqual([]);
       expect(s.defaultImageModel).toBe('gpt-image-1');
       expect(s.defaultVideoModel).toBe('MiniMax-Hailuo-02');
-      expect(s.themePreset).toBe('cherry-green');
+      expect(s.themePreset).toBe('cobalt-blue');
       expect(s.customCss).toBe('');
     });
 
@@ -153,7 +153,7 @@ describe('stores/settings', () => {
       expect(s.messageDensity).toBe('compact');
       expect(s.sendShortcut).toBe('mod+enter');
       expect(s.closeToTray).toBe(false);
-      expect(s.themePreset).toBe('cherry-green');
+      expect(s.themePreset).toBe('cobalt-blue');
       expect(s.customCss).toBe('');
     });
 
@@ -172,7 +172,7 @@ describe('stores/settings', () => {
       await act(async () => {
         await useSettingsStore.persist.rehydrate();
       });
-      expect(useSettingsStore.getState().themePreset).toBe('cherry-green');
+      expect(useSettingsStore.getState().themePreset).toBe('cobalt-blue');
       expect(useSettingsStore.getState().customCss).toBe('');
 
       localStorage.setItem(

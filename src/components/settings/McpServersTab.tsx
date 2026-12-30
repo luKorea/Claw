@@ -570,7 +570,7 @@ function McpEditorDialog({
 
         {activeTab === 'json' ? (
           <div key="json" className="claw-panel-enter flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
-            <div className="flex min-h-0 flex-1 flex-col space-y-1.5 overflow-y-auto pr-1">
+            <div className="flex min-h-0 flex-1 flex-col space-y-1.5 overflow-y-auto px-1 pt-1 pr-1.5 pb-1">
               <Label htmlFor="mcp-json-dialog">MCP JSON</Label>
               <Textarea
                 id="mcp-json-dialog"
@@ -594,7 +594,7 @@ function McpEditorDialog({
           </div>
         ) : (
           <div key="form" className="claw-panel-enter flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
-            <div className="grid min-h-0 flex-1 gap-3 overflow-y-auto pr-1 sm:grid-cols-2">
+            <div className="grid min-h-0 flex-1 gap-3 overflow-y-auto px-1 pt-1 pr-1.5 pb-1 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <Label htmlFor="mcp-form-name">Server 名称</Label>
                 <Input
@@ -885,7 +885,7 @@ function McpCatalogDialog({
 
         {error && <p className="text-xs text-destructive">{error}</p>}
 
-        <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto pr-1">
+        <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-1 pt-1 pr-1.5 pb-1">
           {loading ? (
             <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
               <Spinner size="sm" />

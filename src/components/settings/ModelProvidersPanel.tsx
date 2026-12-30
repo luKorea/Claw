@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AudioLinesIcon,
   BrainIcon,
   CheckCircle2Icon,
+  CheckIcon,
   ChevronDownIcon,
   CpuIcon,
   DatabaseIcon,
@@ -19,6 +20,7 @@ import {
   PlusIcon,
   RefreshCwIcon,
   SearchIcon,
+  Share2Icon,
   SlidersHorizontalIcon,
   StarIcon,
   Trash2Icon,
@@ -31,6 +33,7 @@ import { useSettings } from '@/hooks/useSettings';
 import { LISTABLE_PROVIDERS_FRONTEND, useModels } from '@/hooks/useModels';
 import { openExternalUrl } from '@/lib/external-links';
 import { isProviderDisabled } from '@/lib/model-routing';
+import { encodeProviderShareCode } from '@/lib/provider-share';
 import { useProviderKeysStore } from '@/stores/providerKeys';
 import { useSettingsStore } from '@/stores/settings';
 import { useModelsStore } from '@/stores/models';
@@ -299,7 +302,7 @@ export function ModelProvidersPanel() {
   // 同步全部自定义服务商的密钥配置状态，确保侧栏徽章同时校验 enabled && configured
   useEffect(() => {
     if (customProviders.length === 0) {
-      setCustomKeyConfigured({});
+      setCustomKeyConfigured((prev) => (Object.keys(prev).length === 0 ? prev : {}));
       return;
     }
     let active = true;
@@ -317,7 +320,16 @@ export function ModelProvidersPanel() {
       }),
     ).then((entries) => {
       if (!active) return;
-      setCustomKeyConfigured(Object.fromEntries(entries));
+      setCustomKeyConfigured((prev) => {
+        const prevKeys = Object.keys(prev);
+        if (
+          prevKeys.length === entries.length &&
+          entries.every(([k, v]) => prev[k] === v)
+        ) {
+          return prev;
+        }
+        return Object.fromEntries(entries);
+      });
     });
     return () => {
       active = false;
@@ -433,26 +445,53 @@ export function ModelProvidersPanel() {
     [customProviders, selectedId],
   );
 
-  const handleActivateLocalRuntime = async (discovery: LocalModelDiscovery) => {
-    const existing = customByNormalizedUrl.get(normalizeBaseUrl(discovery.baseUrl));
-    if (existing) {
-      setSelectedId(existing.id);
-      return;
-    }
-    const models = uniqIds(discovery.models);
-    const meta = LOCAL_RUNTIME_META[discovery.runtime];
-    const created = await createProvider({
-      name: `${meta.label} 本地服务`,
-      protocol: 'openai-compatible',
-      baseUrl: discovery.baseUrl,
-      modelIds: models.length > 0 ? models : ['llama3.2'],
-      selectedModelId: models[0] ?? 'llama3.2',
-      supportsThinking: false,
-      supportsTools: true,
-      streamMode: 'auto',
-    });
-    setSelectedId(created.id);
-  };
+  const handleActivateLocalRuntime = useCallback(
+    async (discovery: LocalModelDiscovery) => {
+      const existing = customByNormalizedUrl.get(normalizeBaseUrl(discovery.baseUrl));
+      if (existing) {
+        setSelectedId(existing.id);
+        return;
+      }
+      const models = uniqIds(discovery.models);
+      const meta = LOCAL_RUNTIME_META[discovery.runtime];
+      const created = await createProvider({
+        name: `${meta.label} 本地服务`,
+        protocol: 'openai-compatible',
+        baseUrl: discovery.baseUrl,
+        modelIds: models.length > 0 ? models : ['llama3.2'],
+        selectedModelId: models[0] ?? 'llama3.2',
+        supportsThinking: false,
+        supportsTools: true,
+        streamMode: 'auto',
+      });
+      setSelectedId(created.id);
+    },
+    [createProvider, customByNormalizedUrl],
+  );
+
+  const handleCustomDeleted = useCallback(() => {
+    setCustomDetailDirty(false);
+    setSelectedId('anthropic');
+  }, []);
+
+  const handleCustomKeyConfiguredChange = useCallback(
+    (providerId: string, configured: boolean) => {
+      setCustomKeyConfigured((prev) =>
+        prev[providerId] === configured
+          ? prev
+          : {
+              ...prev,
+              [providerId]: configured,
+            },
+      );
+    },
+    [],
+  );
+
+  const handleProviderCreated = useCallback((id: CustomProviderId) => {
+    setCustomDetailDirty(false);
+    setSelectedId(id);
+  }, []);
 
   const selectedDisplayLabel = useMemo(() => {
     if (isStaticProviderId(selectedId)) return BUILTIN_PROVIDER_META[selectedId].label;
@@ -792,23 +831,15 @@ export function ModelProvidersPanel() {
                 }
                 onRescan={scanLocalRuntimes}
                 onActivate={handleActivateLocalRuntime}
-                onOpenExisting={(id) => requestSelect(id)}
+                onOpenExisting={requestSelect}
               />
             ) : selectedCustomProvider ? (
               <CustomProviderDetail
                 key={selectedCustomProvider.id}
                 provider={selectedCustomProvider}
-                onDeleted={() => {
-                  setCustomDetailDirty(false);
-                  setSelectedId('anthropic');
-                }}
+                onDeleted={handleCustomDeleted}
                 onDirtyChange={setCustomDetailDirty}
-                onKeyConfiguredChange={(configured) =>
-                  setCustomKeyConfigured((prev) => ({
-                    ...prev,
-                    [selectedCustomProvider.id]: configured,
-                  }))
-                }
+                onKeyConfiguredChange={handleCustomKeyConfiguredChange}
               />
             ) : null}
           </div>
@@ -818,10 +849,7 @@ export function ModelProvidersPanel() {
       <AddProviderModal
         open={addModalOpen}
         onOpenChange={setAddModalOpen}
-        onCreated={(id) => {
-          setCustomDetailDirty(false);
-          setSelectedId(id);
-        }}
+        onCreated={handleProviderCreated}
       />
 
       <ConfirmDialog
@@ -1792,7 +1820,7 @@ function CustomProviderDetail({
   provider: CustomProvider;
   onDeleted: () => void;
   onDirtyChange?: (dirty: boolean) => void;
-  onKeyConfiguredChange?: (configured: boolean) => void;
+  onKeyConfiguredChange?: (providerId: string, configured: boolean) => void;
 }) {
   const updateProvider = useCustomProvidersStore((s) => s.updateProvider);
   const removeProvider = useCustomProvidersStore((s) => s.removeProvider);
@@ -1885,22 +1913,88 @@ function CustomProviderDetail({
   );
   const [confirmDeleteProvider, setConfirmDeleteProvider] = useState(false);
   const [confirmClearKey, setConfirmClearKey] = useState(false);
+  const [shareFeedback, setShareFeedback] = useState<{
+    kind: 'ok' | 'error';
+    message: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setShareFeedback(null);
+  }, [provider.id]);
+
+  useEffect(() => {
+    if (!shareFeedback) return undefined;
+    const timer = window.setTimeout(() => setShareFeedback(null), 4500);
+    return () => window.clearTimeout(timer);
+  }, [shareFeedback]);
+
+  const handleCopyShareTemplate = async () => {
+    try {
+      const code = encodeProviderShareCode(provider);
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(code);
+      } else if (typeof document !== 'undefined') {
+        const textarea = document.createElement('textarea');
+        textarea.value = code;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        textarea.remove();
+      }
+      setShareFeedback({
+        kind: 'ok',
+        message: '已复制无 Key 分享码，好友粘贴后仅需填写自己的密钥',
+      });
+    } catch (err) {
+      setShareFeedback({
+        kind: 'error',
+        message: err instanceof Error ? err.message : '复制分享码失败，请重试',
+      });
+    }
+  };
+
+  // 使用 ref 持有外部回调，彻底隔离父组件函数引用变化，杜绝 effect 无限重渲染循环
+  const onKeyConfiguredChangeRef = useRef(onKeyConfiguredChange);
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    onKeyConfiguredChangeRef.current = onKeyConfiguredChange;
+  }, [onKeyConfiguredChange]);
+
+  useEffect(() => {
+    onDirtyChangeRef.current = onDirtyChange;
+  }, [onDirtyChange]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const refreshKeyStatus = useCallback(async () => {
     setKeyLoading(true);
     setKeyError(null);
     try {
       const status = await getApiKeyStatus(provider.id);
+      if (!isMountedRef.current) return;
       setKeyStatus(status);
-      onKeyConfiguredChange?.(
+      onKeyConfiguredChangeRef.current?.(
+        provider.id,
         isLocalLoopbackUrl(provider.baseUrl) || Boolean(status.configured),
       );
     } catch (err) {
+      if (!isMountedRef.current) return;
       setKeyError(err instanceof Error ? err.message : String(err));
     } finally {
-      setKeyLoading(false);
+      if (isMountedRef.current) {
+        setKeyLoading(false);
+      }
     }
-  }, [onKeyConfiguredChange, provider.baseUrl, provider.id]);
+  }, [provider.baseUrl, provider.id]);
 
   useEffect(() => {
     void refreshKeyStatus();
@@ -1924,11 +2018,11 @@ function CustomProviderDetail({
     draft.supportsTools !== provider.supportsTools;
 
   useEffect(() => {
-    onDirtyChange?.(isMetaDirty);
+    onDirtyChangeRef.current?.(isMetaDirty);
     return () => {
-      onDirtyChange?.(false);
+      onDirtyChangeRef.current?.(false);
     };
-  }, [isMetaDirty, onDirtyChange]);
+  }, [isMetaDirty]);
 
   const handleResetDraft = () => {
     setDraft({
@@ -2081,14 +2175,19 @@ function CustomProviderDetail({
     setKeyError(null);
     try {
       const status = await syncApiKeyStatus(provider.id);
+      if (!isMountedRef.current) return;
       setKeyStatus(status);
-      onKeyConfiguredChange?.(
+      onKeyConfiguredChangeRef.current?.(
+        provider.id,
         isLocalLoopbackUrl(provider.baseUrl) || Boolean(status.configured),
       );
     } catch (err) {
+      if (!isMountedRef.current) return;
       setKeyError(err instanceof Error ? err.message : String(err));
     } finally {
-      setKeyLoading(false);
+      if (isMountedRef.current) {
+        setKeyLoading(false);
+      }
     }
   };
 
@@ -2469,6 +2568,20 @@ function CustomProviderDetail({
         </div>
 
         <div className="flex shrink-0 items-center gap-2.5 pt-0.5">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-7 shrink-0 gap-1.5 whitespace-nowrap px-2.5 text-xs"
+            onClick={() => void handleCopyShareTemplate()}
+          >
+            {shareFeedback?.kind === 'ok' ? (
+              <CheckIcon className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+            ) : (
+              <Share2Icon className="size-3.5" />
+            )}
+            分享模板
+          </Button>
           <span className="whitespace-nowrap text-xs font-medium text-muted-foreground">
             {isEffectivelyEnabled ? '已启用' : '已停用'}
           </span>
@@ -2494,6 +2607,26 @@ function CustomProviderDetail({
           </Button>
         </div>
       </div>
+
+      {shareFeedback && (
+        <div
+          role={shareFeedback.kind === 'error' ? 'alert' : 'status'}
+          data-testid="provider-share-toast"
+          className={cn(
+            'claw-panel-enter flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-medium',
+            shareFeedback.kind === 'ok'
+              ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+              : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300',
+          )}
+        >
+          {shareFeedback.kind === 'ok' ? (
+            <CheckCircle2Icon className="size-3.5 shrink-0" />
+          ) : (
+            <XCircleIcon className="size-3.5 shrink-0" />
+          )}
+          <span>{shareFeedback.message}</span>
+        </div>
+      )}
 
       {isMetaDirty && (
         <div

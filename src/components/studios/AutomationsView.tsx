@@ -325,7 +325,7 @@ function AutomationEditorDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto pr-1 pb-3">
+        <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto px-1 pt-1 pr-1.5 pb-3">
           <div className="space-y-1.5">
             <Label htmlFor="auto-name">任务名称</Label>
             <Input
@@ -736,7 +736,7 @@ export function AutomationsView() {
 
       <div className="grid min-h-0 w-full flex-1 grid-cols-1 gap-4 overflow-y-auto p-5 lg:grid-cols-[minmax(0,1fr)_360px] lg:overflow-hidden">
         {/* 任务列表 */}
-        <section className="flex min-h-0 flex-col lg:overflow-y-auto lg:pr-0.5">
+        <section className="flex min-h-0 flex-col p-1 lg:overflow-y-auto lg:pr-1.5">
           {loading && tasks.length === 0 ? (
             <div className="flex items-center justify-center gap-2 py-16 text-xs text-muted-foreground">
               <Spinner size="sm" />

@@ -38,15 +38,26 @@ fn is_web_search_provider(provider: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+fn is_sync_secret_key(provider: &str) -> bool {
+    let Some(id) = provider.strip_prefix("sync:") else {
+        return false;
+    };
+    (2..=48).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
 fn validate_provider(provider: &str) -> AppResult<()> {
     if ALL_PROVIDERS.contains(&provider)
         || is_custom_provider(provider)
         || is_web_search_provider(provider)
+        || is_sync_secret_key(provider)
     {
         Ok(())
     } else {
         Err(AppError::InvalidInput(format!(
-            "未知 provider: {provider}。可选: {}、custom:<id> 或 web_search_<engine>",
+            "未知 provider: {provider}。可选: {}、custom:<id>、web_search_<engine> 或 sync:<key>",
             ALL_PROVIDERS.join(", ")
         )))
     }
@@ -374,10 +385,15 @@ mod tests {
         assert!(validate_provider("web_search_brave").is_ok());
         assert!(validate_provider("web_search_searxng").is_ok());
         assert!(validate_provider("web_search_duckduckgo").is_ok());
+        assert!(validate_provider("sync:webdav-password").is_ok());
+        assert!(validate_provider("sync:s3-secret").is_ok());
+        assert!(validate_provider("sync:passphrase").is_ok());
+        assert!(validate_provider("sync:ab").is_ok());
     }
 
     #[test]
     fn validate_provider_rejects_malformed_custom_provider_ids() {
+        let too_long_sync = format!("sync:{}", "a".repeat(49));
         for p in [
             "custom:",
             "custom:../x",
@@ -385,6 +401,12 @@ mod tests {
             "custom:abc def",
             "web_search_",
             "web_search_../x",
+            "sync:",
+            "sync:a",
+            "sync:UpperCase",
+            "sync:../secret",
+            "sync:a b",
+            too_long_sync.as_str(),
         ] {
             assert!(validate_provider(p).is_err(), "{p} 应被拒绝");
         }

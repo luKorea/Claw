@@ -226,7 +226,7 @@ describe('DisplayGeneralPanel & ShortcutsPanel', () => {
     mockedInvoke.mockResolvedValue(undefined);
     useSettingsStore.setState({
       theme: 'light',
-      themePreset: 'cherry-green',
+      themePreset: 'cobalt-blue',
       customCss: '',
       fontSize: 'md',
       messageDensity: 'comfortable',
@@ -260,15 +260,15 @@ describe('DisplayGeneralPanel & ShortcutsPanel', () => {
   it('支持选择 6 套 Cherry Studio 主题配色预设与实时应用/恢复自定义 CSS', () => {
     render(<DisplayGeneralPanel />);
 
-    // 默认选中 Cherry 翡翠绿并标有默认徽标
-    const defaultSwatch = screen.getByRole('button', { name: /Cherry 翡翠绿/ });
+    // 默认选中 工程钴蓝 并标有默认徽标
+    const defaultSwatch = screen.getByRole('button', { name: /工程钴蓝/ });
     expect(defaultSwatch).toHaveAttribute('aria-pressed', 'true');
     expect(defaultSwatch).toHaveTextContent('默认');
 
     // 其余 5 套预设全部可见并可切换
+    expect(screen.getByRole('button', { name: /Cherry 翡翠绿/ })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /樱桃绯红/ })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /极简石墨/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /工程钴蓝/ })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /暖陶橙/ })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /静谧紫/ })).toBeInTheDocument();
 
@@ -408,7 +408,7 @@ describe('DataBackupPanel', () => {
     });
     useSettingsStore.setState({
       theme: 'light',
-      themePreset: 'cherry-green',
+      themePreset: 'cobalt-blue',
       customCss: '',
       defaultImageModel: 'gpt-image-1',
       defaultVideoModel: 'MiniMax-Hailuo-02',

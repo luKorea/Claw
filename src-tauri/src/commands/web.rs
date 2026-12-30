@@ -185,7 +185,7 @@ fn build_http_client(timeout_secs: u64, enforce_ssrf_redirects: bool) -> AppResu
         reqwest::redirect::Policy::limited(5)
     };
 
-    reqwest::Client::builder()
+    crate::util::apply_configured_proxy(reqwest::Client::builder())
         .default_headers(headers)
         .timeout(Duration::from_secs(timeout_secs))
         .redirect(redirect_policy)
@@ -1019,7 +1019,9 @@ async fn probe_lmstudio(client: &reqwest::Client) -> LocalModelDiscovery {
 
 #[tauri::command]
 pub async fn discover_local_models() -> AppResult<Vec<LocalModelDiscovery>> {
+    // 本机 Ollama / LM Studio 恒定访问 127.0.0.1，强制直连避免被全局代理误路由
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_millis(1500))
         .build()
         .map_err(|e| AppError::Other(format!("构建本地模型探测客户端失败: {e}")))?;

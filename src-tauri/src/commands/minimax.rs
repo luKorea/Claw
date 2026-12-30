@@ -470,7 +470,7 @@ async fn stream_minimax_inner(
 
     let body = ensure_streaming_body(&input.body)?;
     // 不设置 120s 总时长上限（避免深度推理中途被掐断），改为建连 30s + 逐块 180s 空闲超时
-    let client = reqwest::Client::builder()
+    let client = crate::util::apply_configured_proxy(reqwest::Client::builder())
         .connect_timeout(MINIMAX_CONNECT_TIMEOUT)
         .build()
         .map_err(|e| AppError::Other(format!("MiniMax reqwest client build failed: {e}")))?;

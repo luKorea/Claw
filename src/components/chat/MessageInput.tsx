@@ -4,22 +4,32 @@ import {
   AtSignIcon,
   BookOpenIcon,
   BrainIcon,
+  CheckIcon,
   ChevronDownIcon,
+  ClipboardIcon,
   Columns3Icon,
+  CopyIcon,
   DownloadIcon,
   FileCode2Icon,
+  FileSpreadsheetIcon,
   FileTextIcon,
+  FilesIcon,
   FilmIcon,
   GitBranchIcon,
   GlobeIcon,
   ImageIcon,
+  Loader2Icon,
   MessageSquarePlusIcon,
+  MicIcon,
   Minimize2Icon,
   PaperclipIcon,
   PlugIcon,
+  RefreshCwIcon,
   SlashIcon,
   SparklesIcon,
   SquareIcon,
+  Trash2Icon,
+  Undo2Icon,
   WrenchIcon,
   XIcon,
 } from 'lucide-react';
@@ -29,12 +39,33 @@ import { useChat } from '@/hooks/useChat';
 import { useConversations } from '@/hooks/useConversations';
 import { usePrompts } from '@/hooks/usePrompts';
 import { useTimeoutMessage } from '@/hooks/useTimeoutMessage';
+import {
+  fetchImageUrlAsDataUrl,
+  inferExtensionForLanguage,
+  inspectPasteEvent,
+  readSmartClipboard,
+  type ClipboardFileEntry,
+  type ClipboardImagePayload,
+  type ClipboardSnapshot,
+} from '@/lib/clipboard';
 import { formatCompactTokens } from '@/lib/compaction';
 import { saveTextFileWithDialog } from '@/lib/file-export';
 import { listMcpResources, readMcpResource } from '@/lib/mcp';
 import { resolveModelSupportsThinking } from '@/lib/model-routing';
-import { isTauriRuntime, tauriInvoke } from '@/lib/tauri-bridge';
+import {
+  isTauriRuntime,
+  shouldUseBrowserFallback,
+  tauriInvoke,
+} from '@/lib/tauri-bridge';
 import { cn, uuid } from '@/lib/utils';
+import {
+  BrowserSpeechRecognizer,
+  formatRecordingDuration,
+  isBrowserSpeechRecognitionSupported,
+  resolveVoiceSttTarget,
+  transcribeRecordedBlob,
+  VoiceRecorder,
+} from '@/lib/voice';
 import {
   extractAttachmentText,
   getGitDiff,
@@ -60,6 +91,14 @@ import type {
 } from '@/types/workstation';
 
 import { Button } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
@@ -93,12 +132,117 @@ interface SlashOption {
 
 const MAX_ROWS = 12;
 const MAX_TEXT_ATTACHMENT_CHARS = 48_000;
+const SMART_PASTE_LONG_TEXT_CHARS = 360;
+const SMART_PASTE_LONG_TEXT_LINES = 10;
+
+type AttachmentPickerCategory = 'image' | 'document' | 'code';
+
+interface PickerCategoryConfig {
+  title: string;
+  filters: Array<{ name: string; extensions: string[] }>;
+  browserAccept: string;
+}
+
+const ATTACHMENT_PICKER_CONFIG: Record<AttachmentPickerCategory, PickerCategoryConfig> = {
+  image: {
+    title: '选择图片',
+    filters: [
+      {
+        name: '图片文件',
+        extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'],
+      },
+    ],
+    browserAccept: 'image/*',
+  },
+  document: {
+    title: '选择文档或表格',
+    filters: [
+      {
+        name: '文档与表格',
+        extensions: ['pdf', 'docx', 'xlsx', 'csv', 'md', 'txt'],
+      },
+    ],
+    browserAccept: '.pdf,.docx,.xlsx,.csv,.md,.txt',
+  },
+  code: {
+    title: '选择代码或任意文件',
+    filters: [
+      {
+        name: '代码与文本文件',
+        extensions: [
+          'ts',
+          'tsx',
+          'js',
+          'jsx',
+          'py',
+          'rs',
+          'go',
+          'json',
+          'yaml',
+          'yml',
+          'sql',
+          'html',
+          'css',
+          'sh',
+          'log',
+          'txt',
+          'md',
+        ],
+      },
+      {
+        name: '所有文件',
+        extensions: ['*'],
+      },
+    ],
+    browserAccept: '',
+  },
+};
+
+type SmartPasteState =
+  | {
+      kind: 'images';
+      attachmentIds: string[];
+      previewUrl: string;
+      name: string;
+      width?: number;
+      height?: number;
+      count: number;
+      fallbackText?: string;
+    }
+  | {
+      kind: 'files';
+      files: ClipboardFileEntry[];
+    }
+  | {
+      kind: 'image-url';
+      url: string;
+    }
+  | {
+      kind: 'web-url';
+      url: string;
+    }
+  | {
+      kind: 'long-text';
+      pastedText: string;
+      lineCount: number;
+      charCount: number;
+      sizeBytes: number;
+      detectedLanguage?: string;
+    };
 
 const APPROVAL_LABELS: Record<ApprovalMode, string> = {
   'read-only': '只读',
   ask: '询问审批',
   'workspace-auto': '工作区自动',
   'full-auto': '全自动',
+};
+
+const ATTACHMENT_KIND_LABELS: Record<AttachmentKind, string> = {
+  image: '图片',
+  pdf: 'PDF 文档',
+  code: '代码片段',
+  text: '文本附件',
+  file: '文档附件',
 };
 
 function flattenFiles(nodes: readonly FileTreeNode[], acc: FileTreeNode[] = []): FileTreeNode[] {
@@ -114,7 +258,7 @@ function flattenFiles(nodes: readonly FileTreeNode[], acc: FileTreeNode[] = []):
 }
 
 function inferAttachmentKind(fileName: string, mimeType: string): AttachmentKind {
-  if (mimeType.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg)$/i.test(fileName)) {
+  if (mimeType.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg|avif|bmp)$/i.test(fileName)) {
     return 'image';
   }
   if (mimeType === 'application/pdf' || /\.pdf$/i.test(fileName)) {
@@ -135,6 +279,8 @@ function inferImageMimeFromPath(filePath: string): string {
   if (lower.endsWith('.webp')) return 'image/webp';
   if (lower.endsWith('.gif')) return 'image/gif';
   if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.avif')) return 'image/avif';
+  if (lower.endsWith('.bmp')) return 'image/bmp';
   return 'image/png';
 }
 
@@ -143,6 +289,89 @@ function estimateBase64Bytes(dataUrl: string): number {
   if (commaIdx < 0) return 0;
   const payload = dataUrl.slice(commaIdx + 1);
   return Math.max(0, Math.floor((payload.length * 3) / 4));
+}
+
+function measureUtf8Bytes(content: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(content).length;
+  }
+  return content.length;
+}
+
+function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatUrlHostname(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname || rawUrl;
+  } catch {
+    return rawUrl.slice(0, 40);
+  }
+}
+
+function clipboardImageToAttachment(
+  image: ClipboardImagePayload,
+  path?: string,
+): Attachment {
+  return {
+    id: `att_${uuid().slice(0, 8)}`,
+    kind: 'image',
+    name: image.sourceName || 'clipboard-image.png',
+    mimeType: image.mimeType || 'image/png',
+    sizeBytes: image.sizeBytes || estimateBase64Bytes(image.dataUrl),
+    path,
+    dataUrl: image.dataUrl,
+  };
+}
+
+function textSnippetToAttachment(content: string, detectedLanguage?: string): Attachment {
+  const ext = inferExtensionForLanguage(detectedLanguage) || 'txt';
+  const isCode = Boolean(detectedLanguage && detectedLanguage !== 'text');
+  const truncated = content.length > MAX_TEXT_ATTACHMENT_CHARS;
+  const extractedText = truncated ? content.slice(0, MAX_TEXT_ATTACHMENT_CHARS) : content;
+  const mimeType = detectedLanguage === 'json' ? 'application/json' : 'text/plain';
+
+  return {
+    id: `att_${uuid().slice(0, 8)}`,
+    kind: isCode ? 'code' : 'text',
+    name: `clipboard-snippet.${ext}`,
+    mimeType,
+    sizeBytes: measureUtf8Bytes(content),
+    extractedText,
+    truncated,
+  };
+}
+
+/** 从输入框正文移除刚刚粘贴的精确片段，兼容 textarea 将 CRLF/CR 归一化为 LF 后的匹配。 */
+function removeExactSlice(source: string, slice: string): string {
+  if (!slice) return source;
+  let effectiveSlice = slice;
+  let idx = source.lastIndexOf(effectiveSlice);
+  if (idx < 0) {
+    const normalized = slice.replace(/\r\n|\r/g, '\n');
+    if (normalized !== slice) {
+      idx = source.lastIndexOf(normalized);
+      effectiveSlice = normalized;
+    }
+  }
+  if (idx < 0) return source;
+  const before = source.slice(0, idx);
+  const after = source.slice(idx + effectiveSlice.length);
+  if (!before.trim() && !after.trim()) return '';
+  if (before.endsWith(' ') && after.startsWith(' ')) {
+    return `${before}${after.slice(1)}`;
+  }
+  if (!after.trim()) {
+    return before.replace(/[ \t\n]+$/, '');
+  }
+  if (!before.trim()) {
+    return after.replace(/^[ \t\n]+/, '');
+  }
+  return `${before}${after}`;
 }
 
 function basenameOfPath(filePath: string): string {
@@ -271,12 +500,29 @@ export function MessageInput({ onSend, className }: Props) {
   const [urlDraft, setUrlDraft] = useState('');
   const [fetchingUrl, setFetchingUrl] = useState(false);
   const [budgetOpen, setBudgetOpen] = useState(false);
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [clipboardSnapshot, setClipboardSnapshot] = useState<ClipboardSnapshot | null>(null);
+  const [clipboardLoading, setClipboardLoading] = useState(false);
+  const [clipboardActionBusy, setClipboardActionBusy] = useState(false);
+  const [smartPaste, setSmartPaste] = useState<SmartPasteState | null>(null);
+  const [smartPasteBusy, setSmartPasteBusy] = useState(false);
+  const [previewAttachmentId, setPreviewAttachmentId] = useState<string | null>(null);
+  const [copiedPreview, setCopiedPreview] = useState(false);
+  const [voicePhase, setVoicePhase] = useState<'idle' | 'recording' | 'transcribing'>('idle');
+  const [voiceSeconds, setVoiceSeconds] = useState(0);
+  const [voiceInterimText, setVoiceInterimText] = useState('');
 
   const [toast, showToast] = useTimeoutMessage(2600);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const popoverOptionRefs = useRef<Record<number, HTMLButtonElement | null>>({});
   const shouldScrollPopoverRef = useRef(false);
+  const clipboardReqSeqRef = useRef(0);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const voiceEngineRef = useRef<'api' | 'browser' | null>(null);
+  const voiceRecorderRef = useRef<VoiceRecorder | null>(null);
+  const speechRecognizerRef = useRef<BrowserSpeechRecognizer | null>(null);
+  const voiceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const { send, cancel, compactConversation, isStreaming, error } = useChat();
   const { current, createNew, update: updateConv } = useConversations();
@@ -643,6 +889,8 @@ export function MessageInput({ onSend, className }: Props) {
           setAttachments([]);
           setMentions([]);
           setPendingPreset(null);
+          setSmartPaste(null);
+          setPreviewAttachmentId(null);
           await createNew({
             workspaceId: activeWorkspaceId,
           });
@@ -727,6 +975,36 @@ export function MessageInput({ onSend, className }: Props) {
     });
   }, [popoverIndex]);
 
+  const previewAttachment = useMemo(
+    () => attachments.find((item) => item.id === previewAttachmentId) ?? null,
+    [attachments, previewAttachmentId],
+  );
+
+  useEffect(() => {
+    setCopiedPreview(false);
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  }, [previewAttachmentId]);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+      if (voiceTimerRef.current) {
+        clearInterval(voiceTimerRef.current);
+        voiceTimerRef.current = null;
+      }
+      voiceRecorderRef.current?.cancel();
+      voiceRecorderRef.current = null;
+      speechRecognizerRef.current?.cancel();
+      speechRecognizerRef.current = null;
+    },
+    [],
+  );
+
   const adjustHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
@@ -742,113 +1020,486 @@ export function MessageInput({ onSend, className }: Props) {
     el.style.height = '';
   }, []);
 
+  const scheduleAdjustHeight = useCallback(() => {
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => adjustHeight());
+    } else {
+      adjustHeight();
+    }
+  }, [adjustHeight]);
+
+  const insertTextIntoComposer = useCallback(
+    (snippet: string) => {
+      if (!snippet) return;
+      const el = textareaRef.current;
+      setText((prev) => {
+        if (el && typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number') {
+          const start = el.selectionStart;
+          const end = el.selectionEnd;
+          if (start !== end || start < prev.length) {
+            return `${prev.slice(0, start)}${snippet}${prev.slice(end)}`;
+          }
+        }
+        if (!prev) return snippet;
+        const needsBreak = snippet.includes('\n') && !prev.endsWith('\n');
+        const needsSpace = !needsBreak && !/\s$/.test(prev);
+        return `${prev}${needsBreak ? '\n' : needsSpace ? ' ' : ''}${snippet}`;
+      });
+      scheduleAdjustHeight();
+      textareaRef.current?.focus();
+    },
+    [scheduleAdjustHeight],
+  );
+
   const appendFiles = useCallback(
     async (files: FileList | File[]) => {
       const list = Array.from(files);
-      if (list.length === 0) return;
+      if (list.length === 0) return [];
       const converted = await Promise.all(list.map((f) => fileToAttachment(f)));
       setAttachments((prev) => [...prev, ...converted]);
       showToast(`已添加 ${converted.length} 个附件`);
+      return converted;
     },
     [showToast],
   );
 
-  const handlePickAttachment = async () => {
-    if (isTauriRuntime()) {
-      try {
-        const { open } = await import('@tauri-apps/plugin-dialog');
-        const selected = await open({
-          multiple: true,
-          title: '选择附件（文档、代码或图片）',
-          filters: [
-            {
-              name: '文档、代码与图片',
-              extensions: [
-                'pdf',
-                'docx',
-                'xlsx',
-                'md',
-                'txt',
-                'csv',
-                'json',
-                'ts',
-                'tsx',
-                'js',
-                'jsx',
-                'py',
-                'rs',
-                'go',
-                'png',
-                'jpg',
-                'jpeg',
-                'webp',
-                'gif',
-              ],
-            },
-          ],
-        });
-        const paths = Array.isArray(selected)
-          ? selected
-          : typeof selected === 'string'
-            ? [selected]
-            : [];
-        if (paths.length === 0) return;
+  const attachLocalPaths = useCallback(
+    async (paths: readonly string[]): Promise<Attachment[]> => {
+      if (paths.length === 0) return [];
+      const next: Attachment[] = [];
+      let failedCount = 0;
 
-        const next: Attachment[] = [];
-        let failedCount = 0;
+      for (const p of paths) {
+        try {
+          const extKind = inferAttachmentKind(p, '');
+          if (extKind === 'image') {
+            const dataUrl = await tauriInvoke<string>('read_image_as_data_url', {
+              path: p,
+            });
+            const name = basenameOfPath(p);
+            next.push({
+              id: `att_${uuid().slice(0, 8)}`,
+              kind: 'image',
+              name,
+              mimeType: inferImageMimeFromPath(p),
+              sizeBytes: estimateBase64Bytes(dataUrl),
+              path: p,
+              dataUrl,
+            });
+          } else {
+            const extracted = await extractAttachmentText(p);
+            next.push({
+              id: `att_${uuid().slice(0, 8)}`,
+              kind: inferAttachmentKind(extracted.name, extracted.mimeType),
+              name: extracted.name,
+              mimeType: extracted.mimeType,
+              sizeBytes: extracted.sizeBytes,
+              path: extracted.path,
+              extractedText: extracted.extractedText,
+              truncated: extracted.truncated,
+            });
+          }
+        } catch {
+          failedCount += 1;
+        }
+      }
 
-        for (const p of paths) {
-          try {
-            const extKind = inferAttachmentKind(p, '');
-            if (extKind === 'image') {
+      if (next.length > 0) {
+        setAttachments((prev) => [...prev, ...next]);
+        showToast(
+          failedCount > 0
+            ? `已添加 ${next.length} 个附件（${failedCount} 个读取失败）`
+            : `已添加 ${next.length} 个本地附件`,
+        );
+      } else if (failedCount > 0) {
+        showToast('所选附件读取失败，请检查文件格式与大小');
+      }
+      return next;
+    },
+    [showToast],
+  );
+
+  const attachClipboardFiles = useCallback(
+    async (
+      files: readonly ClipboardFileEntry[],
+      preloadedImage?: ClipboardImagePayload | null,
+    ): Promise<Attachment[]> => {
+      if (files.length === 0) return [];
+      const next: Attachment[] = [];
+      let failedCount = 0;
+
+      for (const file of files) {
+        try {
+          if (file.kind === 'image') {
+            try {
               const dataUrl = await tauriInvoke<string>('read_image_as_data_url', {
-                path: p,
+                path: file.path,
               });
-              const name = basenameOfPath(p);
               next.push({
                 id: `att_${uuid().slice(0, 8)}`,
                 kind: 'image',
-                name,
-                mimeType: inferImageMimeFromPath(p),
-                sizeBytes: estimateBase64Bytes(dataUrl),
-                path: p,
+                name: file.name || basenameOfPath(file.path),
+                mimeType: inferImageMimeFromPath(file.path),
+                sizeBytes: file.sizeBytes || estimateBase64Bytes(dataUrl),
+                path: file.path,
                 dataUrl,
               });
-            } else {
-              const extracted = await extractAttachmentText(p);
-              next.push({
-                id: `att_${uuid().slice(0, 8)}`,
-                kind: inferAttachmentKind(extracted.name, extracted.mimeType),
-                name: extracted.name,
-                mimeType: extracted.mimeType,
-                sizeBytes: extracted.sizeBytes,
-                path: extracted.path,
-                extractedText: extracted.extractedText,
-                truncated: extracted.truncated,
-              });
+            } catch (readErr) {
+              if (files.length === 1 && preloadedImage?.dataUrl) {
+                next.push(clipboardImageToAttachment(preloadedImage, file.path));
+              } else {
+                throw readErr;
+              }
             }
-          } catch {
-            failedCount += 1;
+          } else {
+            const extracted = await extractAttachmentText(file.path);
+            next.push({
+              id: `att_${uuid().slice(0, 8)}`,
+              kind: inferAttachmentKind(extracted.name, extracted.mimeType),
+              name: extracted.name,
+              mimeType: extracted.mimeType,
+              sizeBytes: extracted.sizeBytes,
+              path: extracted.path,
+              extractedText: extracted.extractedText,
+              truncated: extracted.truncated,
+            });
           }
+        } catch {
+          failedCount += 1;
         }
-
-        if (next.length > 0) {
-          setAttachments((prev) => [...prev, ...next]);
-          showToast(
-            failedCount > 0
-              ? `已添加 ${next.length} 个附件（${failedCount} 个读取失败）`
-              : `已添加 ${next.length} 个本地附件`,
-          );
-        } else if (failedCount > 0) {
-          showToast('所选附件读取失败，请检查文件格式与大小');
-        }
-        return;
-      } catch {
-        // 降级到标准文件输入
       }
-    }
-    fileInputRef.current?.click();
-  };
+
+      if (next.length > 0) {
+        setAttachments((prev) => [...prev, ...next]);
+        showToast(
+          failedCount > 0
+            ? `已附加 ${next.length} 个文件（${failedCount} 个读取失败）`
+            : `已附加 ${next.length} 个剪贴板文件`,
+        );
+      } else if (failedCount > 0) {
+        showToast('读取剪贴板文件失败，请检查文件是否存在');
+      }
+      return next;
+    },
+    [showToast],
+  );
+
+  const refreshClipboardSnapshot = useCallback(
+    async (options?: { manual?: boolean }) => {
+      const seq = ++clipboardReqSeqRef.current;
+      setClipboardLoading(true);
+      try {
+        const snapshot = await readSmartClipboard();
+        if (seq !== clipboardReqSeqRef.current) return;
+        setClipboardSnapshot(snapshot);
+        if (
+          options?.manual &&
+          snapshot.kind === 'empty' &&
+          !snapshot.image &&
+          snapshot.files.length === 0 &&
+          !snapshot.text?.trim()
+        ) {
+          showToast('剪贴板暂无图片、文件或可用文本');
+        }
+      } catch {
+        if (seq !== clipboardReqSeqRef.current) return;
+        setClipboardSnapshot(null);
+        if (options?.manual) {
+          showToast('无法读取系统剪贴板，请检查权限后重试');
+        }
+      } finally {
+        if (seq === clipboardReqSeqRef.current) {
+          setClipboardLoading(false);
+        }
+      }
+    },
+    [showToast],
+  );
+
+  const handleAttachMenuOpenChange = useCallback(
+    (open: boolean) => {
+      setAttachMenuOpen(open);
+      if (open) {
+        void refreshClipboardSnapshot({ manual: false });
+      }
+    },
+    [refreshClipboardSnapshot],
+  );
+
+  const handlePickAttachmentByCategory = useCallback(
+    async (category: AttachmentPickerCategory) => {
+      const cfg = ATTACHMENT_PICKER_CONFIG[category];
+      setAttachMenuOpen(false);
+
+      if (isTauriRuntime()) {
+        try {
+          const { open } = await import('@tauri-apps/plugin-dialog');
+          const selected = await open({
+            multiple: true,
+            title: cfg.title,
+            filters: cfg.filters,
+          });
+          const paths = Array.isArray(selected)
+            ? selected
+            : typeof selected === 'string'
+              ? [selected]
+              : [];
+          if (paths.length === 0) return;
+          await attachLocalPaths(paths);
+          return;
+        } catch {
+          // 降级到标准文件输入
+        }
+      }
+
+      const input = fileInputRef.current;
+      if (input) {
+        input.accept = cfg.browserAccept;
+        input.click();
+      }
+    },
+    [attachLocalPaths],
+  );
+
+  const handleClipboardAttachImage = useCallback(
+    (image: ClipboardImagePayload) => {
+      const att = clipboardImageToAttachment(image);
+      setAttachments((prev) => [...prev, att]);
+      setAttachMenuOpen(false);
+      showToast('已添加剪贴板图片附件');
+    },
+    [showToast],
+  );
+
+  const handleHandoffToMedia = useCallback(
+    (target: 'i2i' | 'i2v', imageUrl: string, removeAttachmentIds?: readonly string[]) => {
+      const promptHint = text.trim() || undefined;
+      if (target === 'i2i') {
+        useMediaStore.getState().handoffImageToImage(imageUrl, promptHint);
+      } else {
+        useMediaStore.getState().handoffImageToVideo(imageUrl, promptHint);
+      }
+      if (removeAttachmentIds && removeAttachmentIds.length > 0) {
+        setAttachments((prev) => prev.filter((item) => !removeAttachmentIds.includes(item.id)));
+      }
+      setAttachMenuOpen(false);
+      setSmartPaste(null);
+      setPreviewAttachmentId(null);
+      setActiveNavView('media');
+      showToast(target === 'i2i' ? '已送入 AI 图生图' : '已送入 AI 图生视频');
+    },
+    [setActiveNavView, showToast, text],
+  );
+
+  const handleClipboardAttachFiles = useCallback(
+    async (files: readonly ClipboardFileEntry[], preloadedImage?: ClipboardImagePayload | null) => {
+      setClipboardActionBusy(true);
+      try {
+        await attachClipboardFiles(files, preloadedImage);
+        setAttachMenuOpen(false);
+      } finally {
+        setClipboardActionBusy(false);
+      }
+    },
+    [attachClipboardFiles],
+  );
+
+  const handleClipboardFetchImageUrl = useCallback(
+    async (url: string) => {
+      setClipboardActionBusy(true);
+      try {
+        const img = await fetchImageUrlAsDataUrl(url);
+        setAttachments((prev) => [...prev, clipboardImageToAttachment(img)]);
+        setAttachMenuOpen(false);
+        showToast('已拉取远程图片为附件');
+      } catch {
+        showToast('拉取远程图片失败，请检查链接是否可访问');
+      } finally {
+        setClipboardActionBusy(false);
+      }
+    },
+    [showToast],
+  );
+
+  const handleClipboardFetchWebUrl = useCallback(
+    async (url: string) => {
+      setClipboardActionBusy(true);
+      try {
+        const res = await webFetch(url);
+        addMention({
+          id: `m_${uuid().slice(0, 8)}`,
+          type: 'url',
+          label: res.title || url,
+          value: res.finalUrl || url,
+          content: res.contentMarkdown,
+        });
+        setAttachMenuOpen(false);
+        showToast(`已抓取网页：${res.title || url}`);
+      } catch {
+        showToast('网页抓取失败，请检查链接');
+      } finally {
+        setClipboardActionBusy(false);
+      }
+    },
+    [addMention, showToast],
+  );
+
+  const handleClipboardAddTextCard = useCallback(
+    (content: string, detectedLanguage?: string) => {
+      const att = textSnippetToAttachment(content, detectedLanguage);
+      setAttachments((prev) => [...prev, att]);
+      setAttachMenuOpen(false);
+      showToast(`已添加附件卡片 ${att.name}`);
+    },
+    [showToast],
+  );
+
+  const handleSmartPasteFetchImageUrl = useCallback(
+    async (url: string) => {
+      setSmartPasteBusy(true);
+      try {
+        const img = await fetchImageUrlAsDataUrl(url);
+        setAttachments((prev) => [...prev, clipboardImageToAttachment(img)]);
+        setText((prev) => removeExactSlice(prev, url));
+        setSmartPaste(null);
+        scheduleAdjustHeight();
+        showToast('已拉取图片并替换为附件');
+      } catch {
+        showToast('拉取图片链接失败，已保留原链接');
+      } finally {
+        setSmartPasteBusy(false);
+      }
+    },
+    [scheduleAdjustHeight, showToast],
+  );
+
+  const handleSmartPasteImageUrlToI2i = useCallback(
+    async (url: string) => {
+      setSmartPasteBusy(true);
+      try {
+        let resolvedUrl = url;
+        try {
+          const img = await fetchImageUrlAsDataUrl(url);
+          if (img.dataUrl) {
+            resolvedUrl = img.dataUrl;
+          }
+        } catch {
+          // 若远程图片无法代理转 dataUrl，则保留原 URL 交给媒体工坊处理
+        }
+        const cleanedText = removeExactSlice(text, url);
+        setText(cleanedText);
+        useMediaStore
+          .getState()
+          .handoffImageToImage(resolvedUrl, cleanedText.trim() || undefined);
+        setSmartPaste(null);
+        setActiveNavView('media');
+        showToast('已送入 AI 图生图');
+      } finally {
+        setSmartPasteBusy(false);
+      }
+    },
+    [setActiveNavView, showToast, text],
+  );
+
+  const handleSmartPasteFetchWebUrl = useCallback(
+    async (url: string) => {
+      setSmartPasteBusy(true);
+      try {
+        const res = await webFetch(url);
+        addMention({
+          id: `m_${uuid().slice(0, 8)}`,
+          type: 'url',
+          label: res.title || url,
+          value: res.finalUrl || url,
+          content: res.contentMarkdown,
+        });
+        setText((prev) => removeExactSlice(prev, url));
+        setSmartPaste(null);
+        scheduleAdjustHeight();
+        showToast(`已抓取网页：${res.title || url}`);
+      } catch {
+        showToast('抓取网页失败，已保留原链接');
+      } finally {
+        setSmartPasteBusy(false);
+      }
+    },
+    [addMention, scheduleAdjustHeight, showToast],
+  );
+
+  const handleSmartPasteAttachFiles = useCallback(
+    async (files: readonly ClipboardFileEntry[]) => {
+      setSmartPasteBusy(true);
+      try {
+        await attachClipboardFiles(files);
+        setSmartPaste(null);
+      } finally {
+        setSmartPasteBusy(false);
+      }
+    },
+    [attachClipboardFiles],
+  );
+
+  const handleSmartPasteCollapseLongText = useCallback(
+    (pastedText: string, detectedLanguage?: string) => {
+      const att = textSnippetToAttachment(pastedText, detectedLanguage);
+      setAttachments((prev) => [...prev, att]);
+      setText((prev) => removeExactSlice(prev, pastedText));
+      setSmartPaste(null);
+      scheduleAdjustHeight();
+      showToast(`已折叠为附件 ${att.name}`);
+    },
+    [scheduleAdjustHeight, showToast],
+  );
+
+  const removeAttachmentById = useCallback((id: string) => {
+    setAttachments((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      setSmartPaste((cur) => {
+        if (cur?.kind !== 'images') return cur;
+        const remainingIds = cur.attachmentIds.filter((attId) => attId !== id);
+        if (remainingIds.length === 0) return null;
+        if (remainingIds.length === cur.attachmentIds.length) return cur;
+        const primaryChanged = remainingIds[0] !== cur.attachmentIds[0];
+        const nextPrimary = next.find((item) => item.id === remainingIds[0]);
+        if (!nextPrimary) return null;
+        return {
+          ...cur,
+          attachmentIds: remainingIds,
+          count: remainingIds.length,
+          previewUrl: nextPrimary.dataUrl ?? '',
+          name: nextPrimary.name,
+          ...(primaryChanged ? { width: undefined, height: undefined } : {}),
+        };
+      });
+      return next;
+    });
+  }, []);
+
+  const handleCopyPreviewAttachment = useCallback(
+    async (att: Attachment) => {
+      const contentToCopy =
+        att.kind === 'image'
+          ? (att.dataUrl ?? att.path ?? att.name)
+          : (att.extractedText ?? '');
+      if (!contentToCopy) {
+        showToast('暂无可复制内容');
+        return;
+      }
+      try {
+        await navigator.clipboard?.writeText(contentToCopy);
+        setCopiedPreview(true);
+        if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => {
+          setCopiedPreview(false);
+          copyTimerRef.current = null;
+        }, 1800);
+        showToast(att.kind === 'image' ? '已复制图片链接' : '已复制附件内容');
+      } catch {
+        showToast('复制失败，请手动选中复制');
+      }
+    },
+    [showToast],
+  );
 
   const handleFetchInlineUrl = async () => {
     const trimmed = urlDraft.trim();
@@ -897,6 +1548,165 @@ export function MessageInput({ onSend, className }: Props) {
     setActiveNavView('media');
   };
 
+  const clearVoiceTimer = useCallback(() => {
+    if (voiceTimerRef.current) {
+      clearInterval(voiceTimerRef.current);
+      voiceTimerRef.current = null;
+    }
+  }, []);
+
+  const startVoiceTimer = useCallback(() => {
+    clearVoiceTimer();
+    setVoiceSeconds(0);
+    voiceTimerRef.current = setInterval(() => {
+      setVoiceSeconds((prev) => prev + 1);
+    }, 1000);
+  }, [clearVoiceTimer]);
+
+  const startBrowserVoiceRecognition = useCallback(() => {
+    try {
+      const recognizer = new BrowserSpeechRecognizer();
+      speechRecognizerRef.current = recognizer;
+      voiceEngineRef.current = 'browser';
+      setVoiceInterimText('');
+      setVoicePhase('recording');
+      startVoiceTimer();
+
+      recognizer.start({
+        onInterim: (interim) => {
+          setVoiceInterimText(interim);
+        },
+        onError: (message) => {
+          clearVoiceTimer();
+          speechRecognizerRef.current = null;
+          voiceEngineRef.current = null;
+          setVoiceInterimText('');
+          setVoicePhase('idle');
+          showToast(message);
+        },
+        onEnd: (finalText) => {
+          clearVoiceTimer();
+          speechRecognizerRef.current = null;
+          voiceEngineRef.current = null;
+          setVoiceInterimText('');
+          setVoicePhase('idle');
+          if (finalText.trim()) {
+            insertTextIntoComposer(finalText.trim());
+            showToast('已通过系统语音识别插入');
+          } else {
+            showToast('未识别到语音内容，请重试');
+          }
+        },
+      });
+    } catch (err) {
+      clearVoiceTimer();
+      speechRecognizerRef.current = null;
+      voiceEngineRef.current = null;
+      setVoiceInterimText('');
+      setVoicePhase('idle');
+      showToast(
+        err instanceof Error ? err.message : '无法启动系统语音识别，请检查麦克风权限',
+      );
+    }
+  }, [clearVoiceTimer, insertTextIntoComposer, showToast, startVoiceTimer]);
+
+  const handleVoiceToggle = useCallback(async () => {
+    if (voicePhase === 'transcribing') return;
+
+    if (voicePhase === 'recording') {
+      clearVoiceTimer();
+      const activeEngine = voiceEngineRef.current;
+
+      if (activeEngine === 'browser') {
+        const recognizer = speechRecognizerRef.current;
+        voiceEngineRef.current = null;
+        if (recognizer) {
+          recognizer.stop();
+        } else {
+          setVoiceInterimText('');
+          setVoicePhase('idle');
+        }
+        return;
+      }
+
+      const recorder = voiceRecorderRef.current;
+      voiceRecorderRef.current = null;
+      voiceEngineRef.current = null;
+      if (!recorder) {
+        setVoicePhase('idle');
+        return;
+      }
+
+      setVoicePhase('transcribing');
+      try {
+        const recorded = await recorder.stop();
+        const result = await transcribeRecordedBlob(recorded.blob, {
+          mimeType: recorded.mimeType,
+        });
+        if (result.text) {
+          insertTextIntoComposer(result.text);
+          showToast('语音已转写');
+        } else {
+          showToast('未识别到有效语音内容，请重试');
+        }
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : '语音转写失败，请检查语音模型配置',
+        );
+      } finally {
+        setVoicePhase('idle');
+        setVoiceSeconds(0);
+      }
+      return;
+    }
+
+    const apiTarget = resolveVoiceSttTarget();
+    const canUseApiRecorder =
+      Boolean(apiTarget) && !shouldUseBrowserFallback() && VoiceRecorder.isSupported();
+
+    if (canUseApiRecorder) {
+      const recorder = new VoiceRecorder();
+      try {
+        await recorder.start();
+        voiceRecorderRef.current = recorder;
+        voiceEngineRef.current = 'api';
+        setVoicePhase('recording');
+        startVoiceTimer();
+        return;
+      } catch (err) {
+        recorder.cancel();
+        const message = err instanceof Error ? err.message : '无法启动麦克风录音';
+        if (
+          !message.includes('权限被拒绝') &&
+          isBrowserSpeechRecognitionSupported()
+        ) {
+          startBrowserVoiceRecognition();
+          return;
+        }
+        showToast(message);
+        return;
+      }
+    }
+
+    if (isBrowserSpeechRecognitionSupported()) {
+      startBrowserVoiceRecognition();
+      return;
+    }
+
+    showToast(
+      apiTarget
+        ? '当前环境暂不支持麦克风录音或系统语音识别，请检查麦克风权限'
+        : '请先在设置中配置 OpenAI 或兼容中转站模型，或使用支持系统语音识别的运行环境',
+    );
+  }, [
+    clearVoiceTimer,
+    insertTextIntoComposer,
+    showToast,
+    startBrowserVoiceRecognition,
+    startVoiceTimer,
+    voicePhase,
+  ]);
+
   const submit = useCallback(async () => {
     const value = text.trim();
     if ((!value && attachments.length === 0) || isStreaming) return;
@@ -918,6 +1728,8 @@ export function MessageInput({ onSend, className }: Props) {
         setAttachments([]);
         setMentions([]);
         setPendingPreset(null);
+        setSmartPaste(null);
+        setPreviewAttachmentId(null);
         await createNew({ workspaceId: activeWorkspaceId });
         showToast('已创建新会话');
         return;
@@ -955,6 +1767,8 @@ export function MessageInput({ onSend, className }: Props) {
     setAttachments([]);
     setMentions([]);
     setPendingPreset(null);
+    setSmartPaste(null);
+    setPreviewAttachmentId(null);
 
     try {
       await send({
@@ -1047,12 +1861,28 @@ export function MessageInput({ onSend, className }: Props) {
         setBudgetOpen(false);
         return;
       }
+      if (attachMenuOpen) {
+        setAttachMenuOpen(false);
+        return;
+      }
+      if (previewAttachmentId) {
+        setPreviewAttachmentId(null);
+        return;
+      }
       if (activePopoverCount > 0) return;
       if (hasOpenOverlayDialogOrPopover()) return;
       if (isStreaming) cancel();
     },
     { enableOnFormTags: ['TEXTAREA'] },
-    [isStreaming, cancel, urlInputOpen, budgetOpen, activePopoverCount],
+    [
+      isStreaming,
+      cancel,
+      urlInputOpen,
+      budgetOpen,
+      attachMenuOpen,
+      previewAttachmentId,
+      activePopoverCount,
+    ],
   );
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1107,22 +1937,115 @@ export function MessageInput({ onSend, className }: Props) {
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    const pastedImages: File[] = [];
-    for (const item of Array.from(items)) {
-      if (item.kind === 'file' && item.type.startsWith('image/')) {
-        const file = item.getAsFile();
-        if (file) pastedImages.push(file);
-      }
-    }
-    if (pastedImages.length > 0) {
+    const inspection = inspectPasteEvent({ clipboardData: e.clipboardData });
+
+    // 1) 直接从剪贴板拿到图片（截图 / 网页复制图片）
+    if (inspection.images.length > 0) {
       e.preventDefault();
-      void appendFiles(pastedImages);
+      const fallbackText = inspection.text.trim() ? inspection.text : undefined;
+      void (async () => {
+        const convertedImages = await Promise.all(
+          inspection.images.map((file) => fileToAttachment(file)),
+        );
+        const convertedOthers =
+          inspection.files.length > 0
+            ? await Promise.all(inspection.files.map((file) => fileToAttachment(file)))
+            : [];
+        const allNew = [...convertedImages, ...convertedOthers];
+        if (allNew.length === 0) return;
+        setAttachments((prev) => [...prev, ...allNew]);
+        const primary = convertedImages[0];
+        if (primary) {
+          setSmartPaste({
+            kind: 'images',
+            attachmentIds: convertedImages.map((item) => item.id),
+            previewUrl: primary.dataUrl ?? '',
+            name: primary.name,
+            count: convertedImages.length,
+            fallbackText,
+          });
+        }
+      })();
+      return;
+    }
+
+    // 2) 直接携带非图片 File 对象
+    if (inspection.files.length > 0) {
+      e.preventDefault();
+      void appendFiles(inspection.files);
+      return;
+    }
+
+    // 3) macOS WKWebView 下复制 Finder 文件或 AppKit TIFF 截图时 clipboardData 可能为空，回退原生读取
+    if (!inspection.text.trim()) {
+      void readSmartClipboard()
+        .then((snapshot) => {
+          if (snapshot.kind === 'files' && snapshot.files.length > 0) {
+            setSmartPaste({ kind: 'files', files: snapshot.files });
+            return;
+          }
+          if (snapshot.image?.dataUrl) {
+            const att = clipboardImageToAttachment(
+              snapshot.image,
+              snapshot.files.length === 1 ? snapshot.files[0]?.path : undefined,
+            );
+            setAttachments((prev) => [...prev, att]);
+            setSmartPaste({
+              kind: 'images',
+              attachmentIds: [att.id],
+              previewUrl: snapshot.image.dataUrl,
+              name: att.name,
+              width: snapshot.image.width,
+              height: snapshot.image.height,
+              count: 1,
+              fallbackText: snapshot.text?.trim() ? snapshot.text : undefined,
+            });
+            return;
+          }
+          if (snapshot.files.length > 0) {
+            setSmartPaste({ kind: 'files', files: snapshot.files });
+          }
+        })
+        .catch(() => {
+          // 剪贴板不可用时静默忽略，不干扰用户输入
+        });
+      return;
+    }
+
+    // 4) 纯文本粘贴：永不拦截默认粘贴，按内容特征弹出非阻塞智能选择条
+    const { snapshot, text: pastedText } = inspection;
+    if (snapshot.kind === 'url' && snapshot.urls.length === 1) {
+      const targetUrl = snapshot.urls[0]!;
+      setSmartPaste({
+        kind: snapshot.isImageUrl ? 'image-url' : 'web-url',
+        url: targetUrl,
+      });
+      return;
+    }
+
+    const lineCount = snapshot.lineCount || pastedText.split(/\r?\n/).length;
+    const charCount = snapshot.charCount || pastedText.length;
+    if (
+      charCount >= SMART_PASTE_LONG_TEXT_CHARS ||
+      lineCount >= SMART_PASTE_LONG_TEXT_LINES
+    ) {
+      setSmartPaste({
+        kind: 'long-text',
+        pastedText,
+        lineCount,
+        charCount,
+        sizeBytes: measureUtf8Bytes(pastedText),
+        detectedLanguage: snapshot.detectedLanguage,
+      });
     }
   };
 
   const canSend = Boolean(text.trim() || attachments.length > 0);
+  const showClipboardFilesCard = Boolean(
+    clipboardSnapshot &&
+      clipboardSnapshot.files.length > 0 &&
+      (clipboardSnapshot.kind === 'files' || !clipboardSnapshot.image?.dataUrl),
+  );
   const hasContextSignal = Boolean(activeWorkspace || selectedSkillNames.length > 0);
   const contextTooltip = [
     activeWorkspace ? `工作区：${activeWorkspace.name}` : '未绑定工作区',
@@ -1255,7 +2178,7 @@ export function MessageInput({ onSend, className }: Props) {
 
         {/* 内联 @网页 URL 抓取条 */}
         {urlInputOpen && (
-          <div className="mb-2 flex items-center gap-2 rounded-xl border bg-card p-2 shadow-sm">
+          <div className="claw-panel-enter mb-2 flex items-center gap-2 rounded-xl border border-border/80 bg-card p-2 shadow-sm">
             <GlobeIcon className="size-4 shrink-0 text-primary" />
             <input
               type="url"
@@ -1276,7 +2199,7 @@ export function MessageInput({ onSend, className }: Props) {
             <Button
               type="button"
               size="sm"
-              className="h-7 px-2.5 text-xs"
+              className="claw-press h-7 px-2.5 text-xs"
               disabled={!urlDraft.trim() || fetchingUrl}
               onClick={() => void handleFetchInlineUrl()}
             >
@@ -1286,11 +2209,336 @@ export function MessageInput({ onSend, className }: Props) {
               type="button"
               size="icon-sm"
               variant="ghost"
-              className="size-7"
+              aria-label="关闭网页抓取条"
+              className="claw-press size-7"
               onClick={() => setUrlInputOpen(false)}
             >
               <XIcon className="size-3.5" />
             </Button>
+          </div>
+        )}
+
+        {/* 非阻塞智能粘贴选择条（不抢焦点、可一键转换/折叠/撤销） */}
+        {smartPaste && (
+          <div
+            data-testid="smart-paste-bar"
+            role="region"
+            aria-label="智能粘贴建议"
+            className="claw-panel-enter mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-popover/95 px-2.5 py-2 text-xs shadow-sm backdrop-blur-sm"
+          >
+            {smartPaste.kind === 'images' && (
+              <>
+                <div className="flex min-w-0 items-center gap-2">
+                  {smartPaste.previewUrl ? (
+                    <img
+                      src={smartPaste.previewUrl}
+                      alt={smartPaste.name}
+                      className="size-8 shrink-0 rounded-md border border-border/70 object-cover"
+                    />
+                  ) : (
+                    <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+                      <ImageIcon className="size-4" />
+                    </span>
+                  )}
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 font-medium text-foreground">
+                      <span className="truncate">
+                        已读取剪贴板图片
+                        {smartPaste.count > 1 ? ` ×${smartPaste.count}` : ''}
+                      </span>
+                      {smartPaste.width && smartPaste.height && (
+                        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground tabular-nums">
+                          {smartPaste.width}×{smartPaste.height}
+                        </span>
+                      )}
+                    </div>
+                    <div className="truncate text-[11px] text-muted-foreground">
+                      {smartPaste.name}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    className="claw-press h-6.5 rounded-md px-2 text-[11px]"
+                    onClick={() => setSmartPaste(null)}
+                  >
+                    保留在对话
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="claw-press h-6.5 rounded-md border-border/80 px-2 text-[11px]"
+                    onClick={() =>
+                      handleHandoffToMedia(
+                        'i2i',
+                        smartPaste.previewUrl,
+                        smartPaste.attachmentIds,
+                      )
+                    }
+                  >
+                    转去 AI 图生图
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="claw-press h-6.5 rounded-md border-border/80 px-2 text-[11px]"
+                    onClick={() =>
+                      handleHandoffToMedia(
+                        'i2v',
+                        smartPaste.previewUrl,
+                        smartPaste.attachmentIds,
+                      )
+                    }
+                  >
+                    转去 AI 图生视频
+                  </Button>
+                  {smartPaste.fallbackText && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="claw-press h-6.5 rounded-md px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                      onClick={() => {
+                        const fallback = smartPaste.fallbackText;
+                        setAttachments((prev) =>
+                          prev.filter(
+                            (item) => !smartPaste.attachmentIds.includes(item.id),
+                          ),
+                        );
+                        setSmartPaste(null);
+                        if (fallback) {
+                          insertTextIntoComposer(fallback);
+                        }
+                        showToast('已改为粘贴纯文本');
+                      }}
+                    >
+                      改粘贴纯文本
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="claw-press h-6.5 gap-1 rounded-md px-2 text-[11px] text-muted-foreground hover:text-destructive"
+                    onClick={() => {
+                      setAttachments((prev) =>
+                        prev.filter(
+                          (item) => !smartPaste.attachmentIds.includes(item.id),
+                        ),
+                      );
+                      setSmartPaste(null);
+                      showToast('已撤销粘贴的图片');
+                    }}
+                  >
+                    <Undo2Icon className="size-3" />
+                    <span>撤销</span>
+                  </Button>
+                </div>
+              </>
+            )}
+
+            {smartPaste.kind === 'files' && (
+              <>
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+                    <FilesIcon className="size-3.5" />
+                  </span>
+                  <span className="truncate font-medium text-foreground">
+                    检测到剪贴板中的 {smartPaste.files.length} 个本地文件（
+                    {smartPaste.files[0]?.name}
+                    {smartPaste.files.length > 1 ? '…' : ''}）
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="claw-press h-6.5 rounded-md px-2 text-[11px]"
+                    disabled={smartPasteBusy}
+                    onClick={() => void handleSmartPasteAttachFiles(smartPaste.files)}
+                  >
+                    {smartPasteBusy ? '读取中…' : '全部作为附件添加'}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="claw-press h-6.5 rounded-md border-border/80 px-2 text-[11px]"
+                    disabled={smartPasteBusy}
+                    onClick={() => {
+                      const joinedPaths = smartPaste.files
+                        .map((item) => item.path)
+                        .join('\n');
+                      insertTextIntoComposer(joinedPaths);
+                      setSmartPaste(null);
+                      showToast('已插入本地文件路径');
+                    }}
+                  >
+                    仅插入路径
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="claw-press h-6.5 rounded-md px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                    onClick={() => setSmartPaste(null)}
+                  >
+                    忽略
+                  </Button>
+                </div>
+              </>
+            )}
+
+            {smartPaste.kind === 'image-url' && (
+              <>
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+                    <ImageIcon className="size-3.5" />
+                  </span>
+                  <div className="min-w-0">
+                    <span className="font-medium text-foreground">检测到图片链接</span>
+                    <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">
+                      {formatUrlHostname(smartPaste.url)}
+                    </span>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="claw-press h-6.5 rounded-md px-2 text-[11px]"
+                    disabled={smartPasteBusy}
+                    onClick={() => void handleSmartPasteFetchImageUrl(smartPaste.url)}
+                  >
+                    {smartPasteBusy ? '拉取中…' : '拉取为图片附件'}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="claw-press h-6.5 rounded-md border-border/80 px-2 text-[11px]"
+                    disabled={smartPasteBusy}
+                    onClick={() => void handleSmartPasteImageUrlToI2i(smartPaste.url)}
+                  >
+                    转去 AI 图生图
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="claw-press h-6.5 rounded-md px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                    onClick={() => setSmartPaste(null)}
+                  >
+                    保留链接
+                  </Button>
+                </div>
+              </>
+            )}
+
+            {smartPaste.kind === 'web-url' && (
+              <>
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+                    <GlobeIcon className="size-3.5" />
+                  </span>
+                  <div className="min-w-0">
+                    <span className="font-medium text-foreground">检测到网页链接</span>
+                    <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">
+                      {formatUrlHostname(smartPaste.url)}
+                    </span>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="claw-press h-6.5 rounded-md px-2 text-[11px]"
+                    disabled={smartPasteBusy}
+                    onClick={() => void handleSmartPasteFetchWebUrl(smartPaste.url)}
+                  >
+                    {smartPasteBusy ? '抓取中…' : '抓取为 @网页上下文'}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="claw-press h-6.5 rounded-md px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                    onClick={() => setSmartPaste(null)}
+                  >
+                    保留链接
+                  </Button>
+                </div>
+              </>
+            )}
+
+            {smartPaste.kind === 'long-text' && (
+              <>
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+                    {smartPaste.detectedLanguage ? (
+                      <FileCode2Icon className="size-3.5" />
+                    ) : (
+                      <FileTextIcon className="size-3.5" />
+                    )}
+                  </span>
+                  <span className="truncate font-medium text-foreground tabular-nums">
+                    已粘贴大段内容（{smartPaste.lineCount} 行 ·{' '}
+                    {(smartPaste.sizeBytes / 1024).toFixed(1)} KB
+                    {smartPaste.detectedLanguage ? ` · ${smartPaste.detectedLanguage}` : ''}）
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="claw-press h-6.5 rounded-md px-2 text-[11px]"
+                    onClick={() =>
+                      handleSmartPasteCollapseLongText(
+                        smartPaste.pastedText,
+                        smartPaste.detectedLanguage,
+                      )
+                    }
+                  >
+                    折叠为文件附件卡片
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="claw-press h-6.5 rounded-md px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                    onClick={() => setSmartPaste(null)}
+                  >
+                    保留在输入框
+                  </Button>
+                  <button
+                    type="button"
+                    aria-label="关闭智能粘贴提示"
+                    onClick={() => setSmartPaste(null)}
+                    className="claw-press flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  >
+                    <XIcon className="size-3.5" />
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* 系统语音识别实时字幕预览条 */}
+        {voicePhase === 'recording' && voiceInterimText && (
+          <div
+            data-testid="voice-interim-bar"
+            className="claw-panel-enter mb-2 flex items-center gap-2 rounded-xl border border-rose-500/25 bg-popover/95 px-3 py-1.5 text-xs text-muted-foreground shadow-sm backdrop-blur-sm"
+          >
+            <span className="size-2 shrink-0 animate-pulse rounded-full bg-rose-500" />
+            <span className="min-w-0 flex-1 truncate text-foreground">
+              {voiceInterimText}
+            </span>
           </div>
         )}
 
@@ -1373,27 +2621,39 @@ export function MessageInput({ onSend, className }: Props) {
                 {attachments.map((att) => (
                   <span
                     key={att.id}
-                    className="inline-flex items-center gap-1.5 rounded-lg border bg-surface-subtle px-2 py-1 text-[11px] text-foreground"
+                    className="inline-flex items-center gap-1 rounded-lg border border-border/80 bg-surface-subtle p-1 pr-1.5 text-[11px] text-foreground transition-colors hover:border-primary/40"
                   >
-                    {att.kind === 'image' && att.dataUrl ? (
-                      <img
-                        src={att.dataUrl}
-                        alt={att.name}
-                        className="size-6 rounded object-cover"
-                      />
-                    ) : att.kind === 'image' ? (
-                      <ImageIcon className="size-3.5 text-primary" />
-                    ) : (
-                      <FileTextIcon className="size-3.5 text-primary" />
-                    )}
-                    <span className="max-w-36 truncate font-medium">{att.name}</span>
+                    <button
+                      type="button"
+                      aria-label={`预览附件 ${att.name}`}
+                      onClick={() => setPreviewAttachmentId(att.id)}
+                      className="claw-press flex min-w-0 items-center gap-1.5 rounded px-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      {att.kind === 'image' && att.dataUrl ? (
+                        <img
+                          src={att.dataUrl}
+                          alt={att.name}
+                          className="size-6 shrink-0 rounded object-cover"
+                        />
+                      ) : att.kind === 'image' ? (
+                        <ImageIcon className="size-3.5 shrink-0 text-primary" />
+                      ) : att.kind === 'code' ? (
+                        <FileCode2Icon className="size-3.5 shrink-0 text-primary" />
+                      ) : (
+                        <FileTextIcon className="size-3.5 shrink-0 text-primary" />
+                      )}
+                      <span className="max-w-36 truncate font-medium">{att.name}</span>
+                      {att.sizeBytes > 0 && (
+                        <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+                          {formatByteSize(att.sizeBytes)}
+                        </span>
+                      )}
+                    </button>
                     <button
                       type="button"
                       aria-label={`移除附件 ${att.name}`}
-                      onClick={() =>
-                        setAttachments((prev) => prev.filter((a) => a.id !== att.id))
-                      }
-                      className="rounded text-muted-foreground hover:text-foreground"
+                      onClick={() => removeAttachmentById(att.id)}
+                      className="claw-press rounded p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                     >
                       <XIcon className="size-3" />
                     </button>
@@ -1443,22 +2703,457 @@ export function MessageInput({ onSend, className }: Props) {
 
             {/* 左侧快捷能力组（单行自适应，不折行） */}
             <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden @[520px]:gap-1">
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    size="icon-sm"
-                    variant="ghost"
-                    aria-label="添加附件"
-                    disabled={isStreaming}
-                    onClick={() => void handlePickAttachment()}
-                    className="size-7 shrink-0 rounded-lg text-muted-foreground hover:text-foreground"
-                  >
-                    <PaperclipIcon className="size-4" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>添加图片 / PDF / DOCX / 代码附件</TooltipContent>
-              </Tooltip>
+              <Popover open={attachMenuOpen} onOpenChange={handleAttachMenuOpenChange}>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <PopoverTrigger asChild>
+                      <Button
+                        type="button"
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label="添加附件"
+                        disabled={isStreaming}
+                        className={cn(
+                          'claw-press size-7 shrink-0 rounded-lg text-muted-foreground hover:text-foreground',
+                          attachMenuOpen && 'bg-accent text-accent-foreground',
+                        )}
+                      >
+                        <PaperclipIcon className="size-4" />
+                      </Button>
+                    </PopoverTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent>添加附件与剪贴板内容</TooltipContent>
+                </Tooltip>
+
+                <PopoverContent
+                  data-testid="attachment-menu-popover"
+                  align="start"
+                  side="top"
+                  sideOffset={8}
+                  className="claw-panel-enter w-[348px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-border/80 bg-popover p-0 shadow-xl"
+                >
+                  {/* Section A — 智能剪贴板感知区 */}
+                  <div className="border-b border-border/70 bg-surface-subtle/70 p-3">
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-tight text-foreground">
+                        <ClipboardIcon className="size-3.5 text-primary" />
+                        <span>智能剪贴板</span>
+                        {clipboardLoading && (
+                          <Loader2Icon className="size-3 animate-spin text-muted-foreground" />
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        aria-label="刷新剪贴板"
+                        disabled={clipboardLoading || clipboardActionBusy}
+                        onClick={() => void refreshClipboardSnapshot({ manual: true })}
+                        className="claw-press flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+                      >
+                        <RefreshCwIcon
+                          className={cn('size-3', clipboardLoading && 'animate-spin')}
+                        />
+                      </button>
+                    </div>
+
+                    {clipboardLoading && !clipboardSnapshot ? (
+                      <div className="flex items-center gap-2 rounded-lg border border-border/60 bg-background/70 px-2.5 py-2 text-xs text-muted-foreground">
+                        <Loader2Icon className="size-3.5 animate-spin text-primary" />
+                        <span>正在读取剪贴板内容…</span>
+                      </div>
+                    ) : showClipboardFilesCard && clipboardSnapshot ? (
+                      <div className="space-y-2 rounded-lg border border-border/70 bg-background/90 p-2.5">
+                        <div className="flex items-start gap-2">
+                          <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                            <FilesIcon className="size-4" />
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs font-medium text-foreground">
+                              剪贴板本地文件（{clipboardSnapshot.files.length} 个）
+                            </div>
+                            <div className="mt-0.5 space-y-0.5 text-[11px] text-muted-foreground">
+                              {clipboardSnapshot.files.slice(0, 3).map((file) => (
+                                <div
+                                  key={file.path}
+                                  className="flex items-center justify-between gap-2"
+                                >
+                                  <span className="truncate">{file.name}</span>
+                                  {file.sizeBytes > 0 && (
+                                    <span className="shrink-0 font-mono text-[10px] tabular-nums">
+                                      {formatByteSize(file.sizeBytes)}
+                                    </span>
+                                  )}
+                                </div>
+                              ))}
+                              {clipboardSnapshot.files.length > 3 && (
+                                <div className="text-[10px] text-muted-foreground/80">
+                                  另有 {clipboardSnapshot.files.length - 3} 个文件
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="claw-press h-7 rounded-md px-2.5 text-[11px]"
+                            disabled={clipboardActionBusy}
+                            onClick={() =>
+                              void handleClipboardAttachFiles(
+                                clipboardSnapshot.files,
+                                clipboardSnapshot.image,
+                              )
+                            }
+                          >
+                            {clipboardActionBusy
+                              ? '正在附加…'
+                              : `附加这 ${clipboardSnapshot.files.length} 个文件`}
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="claw-press h-7 rounded-md border-border/80 px-2.5 text-[11px]"
+                            disabled={clipboardActionBusy}
+                            onClick={() => {
+                              insertTextIntoComposer(
+                                clipboardSnapshot.files.map((f) => f.path).join('\n'),
+                              );
+                              setAttachMenuOpen(false);
+                              showToast('已插入剪贴板文件路径');
+                            }}
+                          >
+                            仅插入路径
+                          </Button>
+                        </div>
+                      </div>
+                    ) : clipboardSnapshot?.image?.dataUrl ? (
+                      <div className="space-y-2 rounded-lg border border-border/70 bg-background/90 p-2.5">
+                        <div className="flex items-center gap-2.5">
+                          <img
+                            src={clipboardSnapshot.image.dataUrl}
+                            alt={clipboardSnapshot.image.sourceName || '剪贴板图片'}
+                            className="size-10 shrink-0 rounded-lg border border-border/70 object-cover"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs font-medium text-foreground">
+                              剪贴板图片
+                            </div>
+                            <div className="truncate font-mono text-[11px] text-muted-foreground tabular-nums">
+                              {[
+                                clipboardSnapshot.image.width &&
+                                clipboardSnapshot.image.height
+                                  ? `${clipboardSnapshot.image.width}×${clipboardSnapshot.image.height}`
+                                  : null,
+                                clipboardSnapshot.image.sizeBytes > 0
+                                  ? formatByteSize(clipboardSnapshot.image.sizeBytes)
+                                  : null,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ') || clipboardSnapshot.image.sourceName}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="claw-press h-7 rounded-md px-2.5 text-[11px]"
+                            onClick={() =>
+                              handleClipboardAttachImage(clipboardSnapshot.image!)
+                            }
+                          >
+                            添加为图片附件
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="claw-press h-7 rounded-md border-border/80 px-2 text-[11px]"
+                            onClick={() =>
+                              handleHandoffToMedia(
+                                'i2i',
+                                clipboardSnapshot.image!.dataUrl,
+                              )
+                            }
+                          >
+                            图生图
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="claw-press h-7 rounded-md border-border/80 px-2 text-[11px]"
+                            onClick={() =>
+                              handleHandoffToMedia(
+                                'i2v',
+                                clipboardSnapshot.image!.dataUrl,
+                              )
+                            }
+                          >
+                            图生视频
+                          </Button>
+                        </div>
+                      </div>
+                    ) : clipboardSnapshot?.kind === 'url' &&
+                      (clipboardSnapshot.urls[0] || clipboardSnapshot.text) ? (
+                      (() => {
+                        const targetUrl =
+                          clipboardSnapshot.urls[0] ??
+                          clipboardSnapshot.text?.trim() ??
+                          '';
+                        return (
+                          <div className="space-y-2 rounded-lg border border-border/70 bg-background/90 p-2.5">
+                            <div className="flex items-start gap-2">
+                              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                                {clipboardSnapshot.isImageUrl ? (
+                                  <ImageIcon className="size-4" />
+                                ) : (
+                                  <GlobeIcon className="size-4" />
+                                )}
+                              </span>
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate text-xs font-medium text-foreground">
+                                  {formatUrlHostname(targetUrl)}
+                                </div>
+                                <div className="truncate font-mono text-[11px] text-muted-foreground">
+                                  {targetUrl}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {clipboardSnapshot.isImageUrl ? (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  className="claw-press h-7 rounded-md px-2.5 text-[11px]"
+                                  disabled={clipboardActionBusy}
+                                  onClick={() =>
+                                    void handleClipboardFetchImageUrl(targetUrl)
+                                  }
+                                >
+                                  {clipboardActionBusy ? '拉取中…' : '拉取为图片附件'}
+                                </Button>
+                              ) : (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  className="claw-press h-7 rounded-md px-2.5 text-[11px]"
+                                  disabled={clipboardActionBusy}
+                                  onClick={() =>
+                                    void handleClipboardFetchWebUrl(targetUrl)
+                                  }
+                                >
+                                  {clipboardActionBusy
+                                    ? '抓取中…'
+                                    : '抓取网页正文 (@上下文)'}
+                                </Button>
+                              )}
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                className="claw-press h-7 rounded-md border-border/80 px-2.5 text-[11px]"
+                                disabled={clipboardActionBusy}
+                                onClick={() => {
+                                  insertTextIntoComposer(targetUrl);
+                                  setAttachMenuOpen(false);
+                                }}
+                              >
+                                仅插入链接
+                              </Button>
+                            </div>
+                          </div>
+                        );
+                      })()
+                    ) : (clipboardSnapshot?.kind === 'code' ||
+                        clipboardSnapshot?.kind === 'long-text') &&
+                      clipboardSnapshot.text ? (
+                      <div className="space-y-2 rounded-lg border border-border/70 bg-background/90 p-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-foreground">
+                            {clipboardSnapshot.kind === 'code'
+                              ? '剪贴板代码片段'
+                              : '剪贴板长文本'}
+                          </span>
+                          <span className="shrink-0 rounded-full bg-primary/12 px-2 py-0.5 font-mono text-[10px] font-medium text-accent-foreground ring-1 ring-primary/20 tabular-nums">
+                            {clipboardSnapshot.lineCount} 行 ·{' '}
+                            {clipboardSnapshot.detectedLanguage ?? '文本'}
+                          </span>
+                        </div>
+                        <pre className="line-clamp-2 overflow-hidden rounded-md bg-muted/60 px-2 py-1.5 font-mono text-[11px] leading-4 whitespace-pre-wrap text-muted-foreground">
+                          {clipboardSnapshot.text}
+                        </pre>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="claw-press h-7 rounded-md px-2.5 text-[11px]"
+                            onClick={() =>
+                              handleClipboardAddTextCard(
+                                clipboardSnapshot.text!,
+                                clipboardSnapshot.detectedLanguage,
+                              )
+                            }
+                          >
+                            作为附件卡片添加
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="claw-press h-7 rounded-md border-border/80 px-2.5 text-[11px]"
+                            onClick={() => {
+                              insertTextIntoComposer(clipboardSnapshot.text!);
+                              setAttachMenuOpen(false);
+                            }}
+                          >
+                            粘贴到输入框
+                          </Button>
+                        </div>
+                      </div>
+                    ) : clipboardSnapshot?.kind === 'text' &&
+                      clipboardSnapshot.text?.trim() ? (
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/90 px-2.5 py-2">
+                        <div className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+                          {clipboardSnapshot.text.trim()}
+                        </div>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          className="claw-press h-6.5 shrink-0 rounded-md px-2 text-[11px]"
+                          onClick={() => {
+                            insertTextIntoComposer(clipboardSnapshot.text!);
+                            setAttachMenuOpen(false);
+                          }}
+                        >
+                          粘贴到输入框
+                        </Button>
+                      </div>
+                    ) : (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={clipboardLoading}
+                        onClick={() => void refreshClipboardSnapshot({ manual: true })}
+                        className="claw-press h-8 w-full justify-center gap-1.5 rounded-lg border-dashed border-border/80 bg-background/70 text-xs text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                      >
+                        <ClipboardIcon className="size-3.5 text-primary" />
+                        <span>读取剪贴板图片或内容</span>
+                      </Button>
+                    )}
+                  </div>
+
+                  {/* Section B — 分类选择添加方式 */}
+                  <div className="p-1.5">
+                    <div className="px-2 py-1 text-[10px] font-medium text-muted-foreground">
+                      选择添加方式
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handlePickAttachmentByCategory('image')}
+                      className="claw-press flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors hover:bg-accent/80"
+                    >
+                      <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+                        <ImageIcon className="size-3.5" />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-medium text-foreground">上传图片</div>
+                        <div className="text-[10px] text-muted-foreground">
+                          PNG · JPG · WebP · GIF
+                        </div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handlePickAttachmentByCategory('document')}
+                      className="claw-press flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors hover:bg-accent/80"
+                    >
+                      <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+                        <FileSpreadsheetIcon className="size-3.5" />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-medium text-foreground">
+                          上传文档 / 表格
+                        </div>
+                        <div className="text-[10px] text-muted-foreground">
+                          PDF · DOCX · XLSX · CSV · MD · TXT
+                        </div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handlePickAttachmentByCategory('code')}
+                      className="claw-press flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors hover:bg-accent/80"
+                    >
+                      <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+                        <FileCode2Icon className="size-3.5" />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-medium text-foreground">
+                          上传代码 / 任意文件
+                        </div>
+                        <div className="text-[10px] text-muted-foreground">
+                          TS · PY · RS · GO · JSON · SQL 及任意文件
+                        </div>
+                      </div>
+                    </button>
+
+                    <div className="my-1 border-t border-border/60" />
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAttachMenuOpen(false);
+                        setText((prev) =>
+                          prev.endsWith('@')
+                            ? prev
+                            : `${prev}${prev && !prev.endsWith(' ') ? ' ' : ''}@`,
+                        );
+                        textareaRef.current?.focus();
+                      }}
+                      className="claw-press flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors hover:bg-accent/80"
+                    >
+                      <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-muted text-foreground">
+                        <AtSignIcon className="size-3.5" />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-medium text-foreground">
+                          引用工作区 / 知识库 (@)
+                        </div>
+                        <div className="text-[10px] text-muted-foreground">
+                          工作区文件 · Git 变更 · 知识库 · MCP 资源
+                        </div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAttachMenuOpen(false);
+                        setUrlInputOpen(true);
+                      }}
+                      className="claw-press flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors hover:bg-accent/80"
+                    >
+                      <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-muted text-foreground">
+                        <GlobeIcon className="size-3.5" />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-medium text-foreground">
+                          抓取网页链接 (URL)
+                        </div>
+                        <div className="text-[10px] text-muted-foreground">
+                          提取网页正文并转为 Markdown 注入上下文
+                        </div>
+                      </div>
+                    </button>
+                  </div>
+                </PopoverContent>
+              </Popover>
 
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -1667,6 +3362,55 @@ export function MessageInput({ onSend, className }: Props) {
                 <TooltipContent>{contextTooltip}</TooltipContent>
               </Tooltip>
 
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    size={voicePhase === 'idle' ? 'icon-sm' : 'sm'}
+                    variant={voicePhase === 'recording' ? 'outline' : 'ghost'}
+                    data-testid="voice-input-trigger"
+                    aria-label={voicePhase === 'recording' ? '停止录音' : '语音输入'}
+                    disabled={isStreaming || voicePhase === 'transcribing'}
+                    onClick={() => void handleVoiceToggle()}
+                    className={cn(
+                      'claw-press h-8 shrink-0 rounded-xl transition-all',
+                      voicePhase === 'idle' &&
+                        'size-8 text-muted-foreground hover:bg-muted/70 hover:text-foreground',
+                      voicePhase === 'recording' &&
+                        'gap-1.5 border-rose-500/40 bg-rose-500/10 px-2.5 text-xs font-medium text-rose-600 hover:bg-rose-500/18 hover:text-rose-700 dark:border-rose-400/40 dark:bg-rose-500/15 dark:text-rose-400',
+                      voicePhase === 'transcribing' &&
+                        'gap-1.5 bg-primary/10 px-2.5 text-xs font-medium text-primary',
+                    )}
+                  >
+                    {voicePhase === 'recording' ? (
+                      <>
+                        <span
+                          data-testid="voice-recording-pulse"
+                          className="size-2 animate-pulse rounded-full bg-rose-500 ring-2 ring-rose-500/25"
+                        />
+                        <span className="font-mono text-[11px] tabular-nums">
+                          {formatRecordingDuration(voiceSeconds)}
+                        </span>
+                      </>
+                    ) : voicePhase === 'transcribing' ? (
+                      <>
+                        <Loader2Icon className="size-3.5 animate-spin" />
+                        <span>转写中…</span>
+                      </>
+                    ) : (
+                      <MicIcon className="size-4" />
+                    )}
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {voicePhase === 'recording'
+                    ? '停止并转写'
+                    : voicePhase === 'transcribing'
+                      ? '正在转写语音…'
+                      : '语音输入'}
+                </TooltipContent>
+              </Tooltip>
+
               {isStreaming ? (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -1706,6 +3450,145 @@ export function MessageInput({ onSend, className }: Props) {
           </div>
         </div>
       </div>
+
+      {/* 附件预览 Lightbox / 文本检查器 */}
+      <Dialog
+        open={Boolean(previewAttachment)}
+        onOpenChange={(open) => {
+          if (!open) setPreviewAttachmentId(null);
+        }}
+      >
+        <DialogContent
+          data-testid="attachment-preview-dialog"
+          className="max-w-2xl gap-0 overflow-hidden border-border/80 bg-popover p-0 sm:max-w-2xl"
+        >
+          {previewAttachment && (
+            <>
+              <DialogHeader className="border-b border-border/70 px-5 pt-5 pb-3.5 text-left">
+                <DialogTitle className="flex items-center gap-2 pr-8 text-sm font-semibold">
+                  {previewAttachment.kind === 'image' ? (
+                    <ImageIcon className="size-4 shrink-0 text-primary" />
+                  ) : previewAttachment.kind === 'code' ? (
+                    <FileCode2Icon className="size-4 shrink-0 text-primary" />
+                  ) : (
+                    <FileTextIcon className="size-4 shrink-0 text-primary" />
+                  )}
+                  <span className="truncate">{previewAttachment.name}</span>
+                </DialogTitle>
+                <DialogDescription className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                  <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-foreground">
+                    {ATTACHMENT_KIND_LABELS[previewAttachment.kind]}
+                  </span>
+                  <span className="font-mono text-[11px] tabular-nums">
+                    {formatByteSize(previewAttachment.sizeBytes)}
+                  </span>
+                  {previewAttachment.extractedText !== undefined && (
+                    <span className="font-mono text-[11px] tabular-nums">
+                      {previewAttachment.extractedText.length.toLocaleString()} 字符 ·{' '}
+                      {previewAttachment.extractedText
+                        ? previewAttachment.extractedText.split(/\r?\n/).length
+                        : 0}{' '}
+                      行
+                    </span>
+                  )}
+                  {previewAttachment.truncated && (
+                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                      已按上限截断
+                    </span>
+                  )}
+                </DialogDescription>
+              </DialogHeader>
+
+              <div className="max-h-[60vh] overflow-auto px-5 py-4">
+                {previewAttachment.kind === 'image' && previewAttachment.dataUrl ? (
+                  <div className="flex items-center justify-center rounded-xl border border-border/70 bg-surface-subtle p-3">
+                    <img
+                      src={previewAttachment.dataUrl}
+                      alt={previewAttachment.name}
+                      className="max-h-[52vh] w-auto rounded-lg object-contain"
+                    />
+                  </div>
+                ) : (
+                  <pre className="overflow-x-auto rounded-xl border border-border/70 bg-surface-subtle p-3.5 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-foreground">
+                    {previewAttachment.extractedText || '（该附件暂无可预览的文本内容）'}
+                  </pre>
+                )}
+              </div>
+
+              <DialogFooter className="flex-row items-center justify-between gap-2 border-t border-border/70 bg-surface-subtle/60 px-5 py-3 sm:justify-between">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {previewAttachment.kind === 'image' && previewAttachment.dataUrl && (
+                    <>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="claw-press h-7.5 border-border/80 px-2.5 text-xs"
+                        onClick={() =>
+                          handleHandoffToMedia('i2i', previewAttachment.dataUrl!, [
+                            previewAttachment.id,
+                          ])
+                        }
+                      >
+                        转去图生图
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="claw-press h-7.5 border-border/80 px-2.5 text-xs"
+                        onClick={() =>
+                          handleHandoffToMedia('i2v', previewAttachment.dataUrl!, [
+                            previewAttachment.id,
+                          ])
+                        }
+                      >
+                        转去图生视频
+                      </Button>
+                    </>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="claw-press h-7.5 gap-1 border-border/80 px-2.5 text-xs"
+                    onClick={() => void handleCopyPreviewAttachment(previewAttachment)}
+                  >
+                    {copiedPreview ? (
+                      <>
+                        <CheckIcon className="size-3.5 text-emerald-500" />
+                        <span>已复制</span>
+                      </>
+                    ) : (
+                      <>
+                        <CopyIcon className="size-3.5" />
+                        <span>复制</span>
+                      </>
+                    )}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="claw-press h-7.5 gap-1 px-2.5 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    onClick={() => {
+                      removeAttachmentById(previewAttachment.id);
+                      setPreviewAttachmentId(null);
+                      showToast(`已移除附件 ${previewAttachment.name}`);
+                    }}
+                  >
+                    <Trash2Icon className="size-3.5" />
+                    <span>移除</span>
+                  </Button>
+                </div>
+              </DialogFooter>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

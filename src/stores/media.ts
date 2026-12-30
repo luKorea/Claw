@@ -23,11 +23,14 @@ export interface MediaState {
   activeTab: MediaKind;
   selectedItemId: string | null;
   handoffFirstFrame: MediaHandoffFrame | null;
+  handoffImageReference: MediaHandoffFrame | null;
   error: string | null;
 
   setActiveTab: (tab: MediaKind) => void;
   setSelectedItemId: (id: string | null) => void;
   clearHandoff: () => void;
+  clearImageHandoff: () => void;
+  handoffImageToImage: (url: string, prompt?: string) => void;
   handoffImageToVideo: (url: string, prompt?: string) => void;
   hydrate: () => Promise<MediaGeneration[]>;
   createImage: (input: GenerateImageInput) => Promise<MediaGeneration>;
@@ -62,6 +65,7 @@ export const useMediaStore = create<MediaState>((set) => ({
   activeTab: 'image',
   selectedItemId: null,
   handoffFirstFrame: null,
+  handoffImageReference: null,
   error: null,
 
   setActiveTab: (activeTab) => set({ activeTab }),
@@ -69,6 +73,14 @@ export const useMediaStore = create<MediaState>((set) => ({
   setSelectedItemId: (selectedItemId) => set({ selectedItemId }),
 
   clearHandoff: () => set({ handoffFirstFrame: null }),
+
+  clearImageHandoff: () => set({ handoffImageReference: null }),
+
+  handoffImageToImage: (url, prompt) =>
+    set({
+      activeTab: 'image',
+      handoffImageReference: prompt ? { url, prompt } : { url },
+    }),
 
   handoffImageToVideo: (url, prompt) =>
     set({
@@ -187,6 +199,7 @@ export function resetMediaStoreForTest(): void {
     activeTab: 'image',
     selectedItemId: null,
     handoffFirstFrame: null,
+    handoffImageReference: null,
     error: null,
   });
 }

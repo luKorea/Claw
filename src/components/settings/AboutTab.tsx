@@ -1,13 +1,28 @@
 /**
- * AboutTab — 关于与版本更新（Cherry Studio 桌面卡片风格）
+ * AboutTab — 关于与版本更新、诊断与支持（Cherry Studio 桌面卡片风格）
  */
 
 import { useEffect, useState } from 'react';
 import { getVersion } from '@tauri-apps/api/app';
-import { ExternalLinkIcon, RefreshCwIcon, ShieldCheckIcon } from 'lucide-react';
+import {
+  BugIcon,
+  CheckCircle2Icon,
+  DownloadIcon,
+  ExternalLinkIcon,
+  FolderOpenIcon,
+  LifeBuoyIcon,
+  RefreshCwIcon,
+  ShieldCheckIcon,
+  XCircleIcon,
+} from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
+import {
+  exportDiagnosticsBundle,
+  openLogsDirectory,
+  type DiagnosticsExportResult,
+} from '@/lib/diagnostics';
 import { openExternalUrl } from '@/lib/external-links';
 import {
   type AvailableUpdate,
@@ -17,9 +32,16 @@ import {
 
 const BRAND_ICON_SRC = '/brand/final/claw-ui-mark.svg';
 const FALLBACK_APP_VERSION = '2.1.2';
+const CLAW_ISSUES_NEW_URL = 'https://github.com/luKorea/Claw/issues/new';
 
 interface AboutTabProps {
   onUpdateAvailable?: (update: AvailableUpdate) => void;
+}
+
+function getFileBasename(filePath: string): string {
+  const normalized = filePath.replace(/[\\/]+$/, '');
+  const parts = normalized.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || filePath;
 }
 
 export function AboutTab({ onUpdateAvailable }: AboutTabProps) {
@@ -29,6 +51,12 @@ export function AboutTab({ onUpdateAvailable }: AboutTabProps) {
   const [updateMessageTone, setUpdateMessageTone] = useState<'muted' | 'destructive'>(
     'muted',
   );
+
+  const [exportingDiagnostics, setExportingDiagnostics] = useState(false);
+  const [openingLogs, setOpeningLogs] = useState(false);
+  const [diagnosticsResult, setDiagnosticsResult] =
+    useState<DiagnosticsExportResult | null>(null);
+  const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -63,6 +91,38 @@ export function AboutTab({ onUpdateAvailable }: AboutTabProps) {
 
     setUpdateMessage(result.message);
     setUpdateMessageTone(result.status === 'error' ? 'destructive' : 'muted');
+  };
+
+  const handleExportDiagnostics = async () => {
+    if (exportingDiagnostics) return;
+    setExportingDiagnostics(true);
+    setDiagnosticsError(null);
+    setDiagnosticsResult(null);
+    try {
+      const result = await exportDiagnosticsBundle();
+      setDiagnosticsResult(result);
+    } catch (err) {
+      setDiagnosticsError(
+        err instanceof Error ? err.message : '导出脱敏诊断包失败，请重试',
+      );
+    } finally {
+      setExportingDiagnostics(false);
+    }
+  };
+
+  const handleOpenLogsDir = async () => {
+    if (openingLogs) return;
+    setOpeningLogs(true);
+    setDiagnosticsError(null);
+    try {
+      await openLogsDirectory();
+    } catch (err) {
+      setDiagnosticsError(
+        err instanceof Error ? err.message : '打开日志目录失败，请重试',
+      );
+    } finally {
+      setOpeningLogs(false);
+    }
   };
 
   return (
@@ -132,6 +192,95 @@ export function AboutTab({ onUpdateAvailable }: AboutTabProps) {
             </div>
           )}
         </div>
+      </section>
+
+      {/* Diagnostics & Support Card */}
+      <section
+        data-testid="diagnostics-card"
+        className="space-y-3.5 rounded-xl border bg-card p-5 shadow-2xs"
+      >
+        <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+          <LifeBuoyIcon className="size-4 text-primary" />
+          诊断与支持
+        </div>
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          排查模型连接、网络代理或 MCP 扩展异常时，可一键导出诊断日志包。导出前会自动脱敏所有 API Key、Bearer Token 与账户凭据。
+        </p>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            aria-label="导出脱敏诊断包"
+            disabled={exportingDiagnostics}
+            onClick={() => void handleExportDiagnostics()}
+          >
+            {exportingDiagnostics ? (
+              <Spinner size="sm" />
+            ) : (
+              <DownloadIcon className="size-3.5" />
+            )}
+            导出脱敏诊断包
+          </Button>
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            aria-label="打开日志目录"
+            disabled={openingLogs}
+            onClick={() => void handleOpenLogsDir()}
+          >
+            {openingLogs ? (
+              <Spinner size="sm" />
+            ) : (
+              <FolderOpenIcon className="size-3.5" />
+            )}
+            打开日志目录
+          </Button>
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void openExternalUrl(CLAW_ISSUES_NEW_URL)}
+          >
+            <BugIcon className="size-3.5" />
+            反馈问题
+            <ExternalLinkIcon className="size-3" />
+          </Button>
+        </div>
+
+        {diagnosticsResult && (
+          <div
+            role="status"
+            data-testid="diagnostics-export-success"
+            title={diagnosticsResult.path}
+            className="claw-panel-enter flex items-start gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+          >
+            <CheckCircle2Icon className="mt-0.5 size-3.5 shrink-0" />
+            <span className="break-all">
+              已导出诊断包{' '}
+              <code className="rounded bg-background/70 px-1 py-0.5 font-mono text-[11px] text-foreground">
+                {getFileBasename(diagnosticsResult.path)}
+              </code>{' '}
+              · 共 {diagnosticsResult.lineCount} 行 · 已自动脱敏{' '}
+              {diagnosticsResult.redactedSecrets} 处敏感凭据
+            </span>
+          </div>
+        )}
+
+        {diagnosticsError && (
+          <div
+            role="alert"
+            data-testid="diagnostics-error"
+            className="claw-panel-enter flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+          >
+            <XCircleIcon className="mt-0.5 size-3.5 shrink-0" />
+            <span className="break-all">{diagnosticsError}</span>
+          </div>
+        )}
       </section>
 
       {/* Architecture & Privacy Card */}

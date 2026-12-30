@@ -177,15 +177,29 @@ pub fn run() {
             commands::workstation::delete_automation,
             commands::workstation::list_automation_runs,
             commands::workstation::record_automation_run,
-            // Desktop OS Window, External Links, File Export & Spotlight
+            // Desktop OS Window, External Links, File Export, Proxy, Diagnostics & Spotlight
             commands::desktop::open_external_url,
             commands::desktop::save_text_file,
             commands::desktop::read_image_as_data_url,
+            commands::desktop::read_clipboard_content,
+            commands::desktop::fetch_image_url_as_data_url,
             commands::desktop::set_close_to_tray,
             commands::desktop::get_system_proxy,
+            commands::desktop::set_network_proxy_config,
+            commands::desktop::get_network_proxy_config,
+            commands::desktop::test_network_proxy,
+            commands::desktop::export_diagnostics_bundle,
+            commands::desktop::open_logs_directory,
             commands::desktop::toggle_spotlight_window,
             commands::desktop::promote_spotlight_to_main,
             commands::desktop::send_desktop_notification,
+            // Cloud Sync (WebDAV & S3 with AES-256-GCM envelope encryption)
+            commands::sync::cloud_sync_test,
+            commands::sync::cloud_sync_pull,
+            commands::sync::cloud_sync_push,
+            // Voice (STT & TTS)
+            commands::voice::transcribe_audio,
+            commands::voice::synthesize_speech,
             // AI Image & Video Generation Studio
             commands::media::list_media_generations,
             commands::media::generate_image,

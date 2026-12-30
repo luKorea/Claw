@@ -362,7 +362,7 @@ function AgentEditorDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1.5 pb-3">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-1 pt-1 pr-1.5 pb-3">
           <div className="space-y-3">
             <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_220px]">
               <div className="space-y-1.5">
@@ -563,7 +563,7 @@ function AgentEditorDialog({
               {mcpServers.length === 0 ? (
                 <p className="text-[11px] text-muted-foreground">暂无已安装 MCP</p>
               ) : (
-                <div className="max-h-32 space-y-1.5 overflow-y-auto">
+                <div className="max-h-32 space-y-1.5 overflow-y-auto p-1">
                   {mcpServers.map((server) => {
                     const checked = form.mcpServerIds.includes(server.id);
                     return (
@@ -598,7 +598,7 @@ function AgentEditorDialog({
               {knowledgeBases.length === 0 ? (
                 <p className="text-[11px] text-muted-foreground">暂无知识库</p>
               ) : (
-                <div className="max-h-32 space-y-1.5 overflow-y-auto">
+                <div className="max-h-32 space-y-1.5 overflow-y-auto p-1">
                   {knowledgeBases.map((kb) => {
                     const checked = form.kbIds.includes(kb.id);
                     return (
@@ -633,7 +633,7 @@ function AgentEditorDialog({
               {skills.length === 0 ? (
                 <p className="text-[11px] text-muted-foreground">暂无本地 Skill</p>
               ) : (
-                <div className="max-h-32 space-y-1.5 overflow-y-auto">
+                <div className="max-h-32 space-y-1.5 overflow-y-auto p-1">
                   {skills.map((skill) => {
                     const checked = form.skillNames.includes(skill.name);
                     return (
@@ -783,7 +783,7 @@ function SkillEditorDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1 pb-3">
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-1 pt-1 pb-3">
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
               <Label htmlFor="skill-name">Skill 名称 (kebab-case)</Label>

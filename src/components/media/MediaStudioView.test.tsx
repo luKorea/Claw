@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 
 import { MediaStudioView } from '@/components/media/MediaStudioView';
+import type * as ClipboardLib from '@/lib/clipboard';
 import type * as MediaLib from '@/lib/media';
 import {
   generateImage,
@@ -34,20 +35,54 @@ const mockedInvoke = vi.mocked(invoke);
 
 const enrichPromptOverride = vi.hoisted(() => ({
   fn: null as
-    | ((prompt: string, kind: 'image' | 'video') => Promise<{ prompt: string; usedLlm: boolean }>)
+    | ((
+        prompt: string,
+        kind: 'image' | 'video',
+        style?: MediaLib.MediaPolishStyle,
+      ) => Promise<{ prompt: string; usedLlm: boolean }>)
     | null,
 }));
+
+const clipboardOverride = vi.hoisted(() => ({
+  readSmartClipboard: null as (() => Promise<ClipboardLib.ClipboardSnapshot>) | null,
+  fetchImageUrlAsDataUrl: null as
+    | ((url: string) => Promise<ClipboardLib.ClipboardImagePayload>)
+    | null,
+}));
+
+vi.mock('@/lib/clipboard', async (importOriginal) => {
+  const actual = await importOriginal<typeof ClipboardLib>();
+  return {
+    ...actual,
+    readSmartClipboard: () => {
+      if (clipboardOverride.readSmartClipboard) {
+        return clipboardOverride.readSmartClipboard();
+      }
+      return actual.readSmartClipboard();
+    },
+    fetchImageUrlAsDataUrl: (url: string) => {
+      if (clipboardOverride.fetchImageUrlAsDataUrl) {
+        return clipboardOverride.fetchImageUrlAsDataUrl(url);
+      }
+      return actual.fetchImageUrlAsDataUrl(url);
+    },
+  };
+});
 
 vi.mock('@/lib/media', async (importOriginal) => {
   const actual = await importOriginal<typeof MediaLib>();
   return {
     ...actual,
-    enrichMediaPromptWithLlm: (prompt: string, kind: 'image' | 'video') => {
+    enrichMediaPromptWithLlm: (
+      prompt: string,
+      kind: 'image' | 'video',
+      style?: MediaLib.MediaPolishStyle,
+    ) => {
       if (enrichPromptOverride.fn) {
-        return enrichPromptOverride.fn(prompt, kind);
+        return enrichPromptOverride.fn(prompt, kind, style);
       }
       if (typeof actual.enrichMediaPromptWithLlm === 'function') {
-        return actual.enrichMediaPromptWithLlm(prompt, kind);
+        return actual.enrichMediaPromptWithLlm(prompt, kind, style);
       }
       return Promise.resolve({
         prompt: prompt.trim()
@@ -111,6 +146,8 @@ describe('MediaStudioView (2-Pane Studio Architecture + Capsule Composer)', () =
     localStorage.clear();
     mockedInvoke.mockReset();
     enrichPromptOverride.fn = null;
+    clipboardOverride.readSmartClipboard = null;
+    clipboardOverride.fetchImageUrlAsDataUrl = null;
     resetMediaStoreForTest();
     resetCustomProvidersStoreForTest();
     resetProviderKeysStoreForTest();
@@ -277,10 +314,15 @@ describe('MediaStudioView (2-Pane Studio Architecture + Capsule Composer)', () =
       target: { value: '模糊, 水印' },
     });
 
-    // 5. 输入描述并点击 AI 润色（异步调用 enrichMediaPromptWithLlm）
+    // 5. 输入描述并点击 AI 润色（非破坏性预览卡片，确认采用后才回填编辑框）
     const promptBox = screen.getByLabelText('画面描述') as HTMLTextAreaElement;
     fireEvent.change(promptBox, { target: { value: '极简玻璃建筑雕塑' } });
-    fireEvent.click(screen.getByRole('button', { name: /AI 润色/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'AI 润色' }));
+    const polishCard = await screen.findByTestId('polish-suggestion-card');
+    expect(within(polishCard).getByText(/电影级柔光棚拍布光/)).toBeInTheDocument();
+    // 未点击采用前不覆盖用户原提示词
+    expect(promptBox.value).toBe('极简玻璃建筑雕塑');
+    fireEvent.click(within(polishCard).getByRole('button', { name: /采用润色/ }));
     await waitFor(() => {
       expect(promptBox.value).toContain('电影级柔光棚拍布光');
     });
@@ -1173,12 +1215,12 @@ describe('MediaStudioView (2-Pane Studio Architecture + Capsule Composer)', () =
       expect(screen.getByRole('button', { name: '选择生成模型' })).toHaveTextContent('gpt-image-1');
     });
 
-    // 2. 点击 AI 润色验证 loading 态与 LLM 真实润色提示
+    // 2. 点击 AI 润色验证 loading 态、非破坏性预览卡片（模型润色标签）及采用/撤销能力
     fireEvent.change(screen.getByLabelText('画面描述'), {
       target: { value: '极简陶艺工作室' },
     });
-    fireEvent.click(screen.getByRole('button', { name: /AI 润色/ }));
-    expect(screen.getByRole('button', { name: /AI 润色/ })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'AI 润色' }));
+    expect(screen.getByRole('button', { name: 'AI 润色' })).toBeDisabled();
     expect(screen.getByText('润色中…')).toBeInTheDocument();
 
     act(() => {
@@ -1188,12 +1230,27 @@ describe('MediaStudioView (2-Pane Studio Architecture + Capsule Composer)', () =
       });
     });
 
+    const suggestionCard = await screen.findByTestId('polish-suggestion-card');
+    expect(within(suggestionCard).getByText('模型润色')).toBeInTheDocument();
+    expect(within(suggestionCard).getByText(/手工釉面质感/)).toBeInTheDocument();
+    // 确认未直接覆盖原输入框
+    expect((screen.getByLabelText('画面描述') as HTMLTextAreaElement).value).toBe(
+      '极简陶艺工作室',
+    );
+
+    fireEvent.click(within(suggestionCard).getByRole('button', { name: /采用润色/ }));
     await waitFor(() => {
       expect((screen.getByLabelText('画面描述') as HTMLTextAreaElement).value).toContain(
         '手工釉面质感',
       );
       expect(screen.getByRole('status')).toHaveTextContent('已由模型润色提示词');
     });
+
+    // 支持一键撤销润色恢复原提示词
+    fireEvent.click(screen.getByRole('button', { name: '撤销润色' }));
+    expect((screen.getByLabelText('画面描述') as HTMLTextAreaElement).value).toBe(
+      '极简陶艺工作室',
+    );
   });
 
   it('支持失败记录一键重试生成、视频轮询手动停止/恢复以及画布与历史栏删除二次确认', async () => {
@@ -1377,5 +1434,485 @@ describe('MediaStudioView (2-Pane Studio Architecture + Capsule Composer)', () =
       expect(within(dialog).getByText('作品 1 / 3')).toBeInTheDocument();
       expect(within(dialog).getByRole('button', { name: '上一张' })).toBeDisabled();
     });
+  });
+
+  it('消费 handoffImageReference 流转：从对话切至 AI 图生图自动填入参考图、提示词并清理 handoff 状态', async () => {
+    mockedInvoke.mockImplementation(async (command) => {
+      if (command === 'list_media_generations') return [];
+      if (command === 'list_custom_providers') return [];
+      return undefined;
+    });
+
+    useMediaStore.setState({ activeTab: 'video' });
+    render(<MediaStudioView />);
+    await waitFor(() => expect(useMediaStore.getState().hydrated).toBe(true));
+
+    act(() => {
+      useMediaStore
+        .getState()
+        .handoffImageToImage(SAMPLE_IMAGE_DATA_URL, '将其重绘为陶瓷微距雕塑');
+    });
+
+    await waitFor(() => {
+      expect(useMediaStore.getState().activeTab).toBe('image');
+      expect(useMediaStore.getState().handoffImageReference).toBeNull();
+      expect(screen.getByAltText('参考图预览')).toHaveAttribute(
+        'src',
+        SAMPLE_IMAGE_DATA_URL,
+      );
+      expect((screen.getByLabelText('画面描述') as HTMLTextAreaElement).value).toBe(
+        '将其重绘为陶瓷微距雕塑',
+      );
+      expect(screen.getByRole('status')).toHaveTextContent('已载入参考图');
+    });
+  });
+
+  it('专用「剪贴板」Popover 支持识别图片、图片链接、文本与空态，并按模式提供明确选择项', async () => {
+    mockedInvoke.mockImplementation(async (command) => {
+      if (command === 'list_media_generations') return [];
+      if (command === 'list_custom_providers') return [];
+      return undefined;
+    });
+
+    let currentSnap: ClipboardLib.ClipboardSnapshot = {
+      kind: 'image',
+      image: {
+        dataUrl: SAMPLE_IMAGE_DATA_URL,
+        mimeType: 'image/png',
+        width: 800,
+        height: 600,
+        sizeBytes: 24576,
+        sourceName: 'clipboard-shot.png',
+      },
+      files: [],
+      text: null,
+      urls: [],
+      isImageUrl: false,
+      lineCount: 0,
+      charCount: 0,
+    };
+    clipboardOverride.readSmartClipboard = async () => currentSnap;
+    clipboardOverride.fetchImageUrlAsDataUrl = async (url) => ({
+      dataUrl: SAMPLE_IMAGE_2_DATA_URL,
+      mimeType: 'image/png',
+      width: 512,
+      height: 512,
+      sizeBytes: 12000,
+      sourceName: url.split('/').pop() || 'remote.png',
+    });
+
+    render(<MediaStudioView />);
+    await waitFor(() => expect(useMediaStore.getState().hydrated).toBe(true));
+
+    // 1. 生图模式读取剪贴板图片 -> 可选「设为参考图（图生图）」或「转去视频首帧」
+    fireEvent.click(screen.getByTestId('media-clipboard-trigger'));
+    expect(await screen.findByText('clipboard-shot.png')).toBeInTheDocument();
+    expect(screen.getByText(/800×600/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '设为参考图（图生图）' }));
+    await waitFor(() => {
+      expect(screen.getByAltText('参考图预览')).toHaveAttribute(
+        'src',
+        SAMPLE_IMAGE_DATA_URL,
+      );
+    });
+
+    // 2. 剪贴板为图片链接时 -> 支持「拉取为参考图」
+    currentSnap = {
+      kind: 'url',
+      image: null,
+      files: [],
+      text: 'https://cdn.example.com/poster.png',
+      urls: ['https://cdn.example.com/poster.png'],
+      isImageUrl: true,
+      lineCount: 1,
+      charCount: 34,
+    };
+    fireEvent.click(screen.getByTestId('media-clipboard-trigger'));
+    fireEvent.click(await screen.findByRole('button', { name: '拉取为参考图' }));
+    await waitFor(() => {
+      expect(screen.getByAltText('参考图预览')).toHaveAttribute(
+        'src',
+        SAMPLE_IMAGE_2_DATA_URL,
+      );
+    });
+
+    // 3. 剪贴板为纯文本时 -> 在已有提示词下提供「追加到提示词」「替换提示词」「填入反向词」
+    fireEvent.change(screen.getByLabelText('画面描述'), {
+      target: { value: '初始建筑主体' },
+    });
+    currentSnap = {
+      kind: 'text',
+      image: null,
+      files: [],
+      text: '低画质、水印、文字遮挡',
+      urls: [],
+      isImageUrl: false,
+      lineCount: 1,
+      charCount: 11,
+    };
+    fireEvent.click(screen.getByTestId('media-clipboard-trigger'));
+    expect(await screen.findByRole('button', { name: '追加到提示词' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '替换提示词' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '填入反向词' }));
+    expect((screen.getByLabelText('反向提示词') as HTMLInputElement).value).toBe(
+      '低画质、水印、文字遮挡',
+    );
+
+    // 4. 空剪贴板显示友好提示与「重新读取」按钮
+    currentSnap = {
+      kind: 'empty',
+      image: null,
+      files: [],
+      text: null,
+      urls: [],
+      isImageUrl: false,
+      lineCount: 0,
+      charCount: 0,
+    };
+    fireEvent.click(screen.getByTestId('media-clipboard-trigger'));
+    expect(
+      await screen.findByText(/剪贴板暂无图片或文本/),
+    ).toBeInTheDocument();
+
+    // 5. 视频模式读取剪贴板图片 -> 提供「设为首帧」与「设为尾帧」
+    fireEvent.click(screen.getByRole('tab', { name: /AI 生视频/ }));
+    currentSnap = {
+      kind: 'image',
+      image: {
+        dataUrl: SAMPLE_IMAGE_DATA_URL,
+        mimeType: 'image/png',
+        sizeBytes: 1024,
+        sourceName: 'frame.png',
+      },
+      files: [],
+      text: null,
+      urls: [],
+      isImageUrl: false,
+      lineCount: 0,
+      charCount: 0,
+    };
+    fireEvent.click(screen.getByTestId('media-clipboard-trigger'));
+    fireEvent.click(await screen.findByRole('button', { name: /设为首帧/ }));
+    await waitFor(() => {
+      expect(screen.getByAltText('首帧参考图')).toHaveAttribute(
+        'src',
+        SAMPLE_IMAGE_DATA_URL,
+      );
+    });
+  });
+
+  it('智能 ⌘V 粘贴非破坏性选择条：覆盖冲突不静默替换、视频模式必选首/尾帧、图片链接可拉取、长文本防误混', async () => {
+    mockedInvoke.mockImplementation(async (command) => {
+      if (command === 'list_media_generations') return [];
+      if (command === 'list_custom_providers') return [];
+      return undefined;
+    });
+
+    clipboardOverride.readSmartClipboard = async () => ({
+      kind: 'image',
+      image: {
+        dataUrl: SAMPLE_IMAGE_DATA_URL,
+        mimeType: 'image/png',
+        sizeBytes: 4096,
+        sourceName: 'finder-photo.png',
+      },
+      files: [],
+      text: null,
+      urls: [],
+      isImageUrl: false,
+      lineCount: 0,
+      charCount: 0,
+    });
+    clipboardOverride.fetchImageUrlAsDataUrl = async () => ({
+      dataUrl: SAMPLE_IMAGE_2_DATA_URL,
+      mimeType: 'image/png',
+      sizeBytes: 2048,
+      sourceName: 'url-img.png',
+    });
+
+    render(<MediaStudioView />);
+    await waitFor(() => expect(useMediaStore.getState().hydrated).toBe(true));
+
+    const promptBox = screen.getByLabelText('画面描述') as HTMLTextAreaElement;
+
+    // 1. 空 clipboardData 回退读取系统剪贴板图片 -> 空参考图直接载入并提供「撤销」
+    fireEvent.paste(promptBox, {
+      clipboardData: {
+        files: [],
+        items: [],
+        getData: () => '',
+      },
+    });
+    const loadedBar = await screen.findByTestId('media-paste-choice-bar');
+    expect(within(loadedBar).getByText('已从剪贴板载入参考图')).toBeInTheDocument();
+    expect(screen.getByAltText('参考图预览')).toHaveAttribute(
+      'src',
+      SAMPLE_IMAGE_DATA_URL,
+    );
+
+    // 2. 已有参考图时再次粘贴新图片 -> 不静默覆盖，弹出冲突选择条
+    clipboardOverride.readSmartClipboard = async () => ({
+      kind: 'image',
+      image: {
+        dataUrl: SAMPLE_IMAGE_2_DATA_URL,
+        mimeType: 'image/png',
+        sizeBytes: 4096,
+        sourceName: 'new-photo.png',
+      },
+      files: [],
+      text: null,
+      urls: [],
+      isImageUrl: false,
+      lineCount: 0,
+      charCount: 0,
+    });
+    fireEvent.paste(promptBox, {
+      clipboardData: {
+        files: [],
+        items: [],
+        getData: () => '',
+      },
+    });
+    const conflictBar = await screen.findByTestId('media-paste-choice-bar');
+    expect(within(conflictBar).getByText('剪贴板检测到新图片')).toBeInTheDocument();
+    // 原参考图未被破坏
+    expect(screen.getByAltText('参考图预览')).toHaveAttribute(
+      'src',
+      SAMPLE_IMAGE_DATA_URL,
+    );
+    fireEvent.click(within(conflictBar).getByRole('button', { name: '替换当前参考图' }));
+    expect(screen.getByAltText('参考图预览')).toHaveAttribute(
+      'src',
+      SAMPLE_IMAGE_2_DATA_URL,
+    );
+
+    // 3. 粘贴图片链接 -> 显示「拉取为参考图 / 保留为文本」选择条
+    fireEvent.paste(promptBox, {
+      clipboardData: {
+        files: [],
+        items: [],
+        getData: (type: string) =>
+          type === 'text/plain' ? 'https://cdn.example.com/hero.webp' : '',
+      },
+    });
+    const urlBar = await screen.findByTestId('media-paste-choice-bar');
+    expect(within(urlBar).getByText('检测到图片链接')).toBeInTheDocument();
+    fireEvent.click(within(urlBar).getByRole('button', { name: '拉取为参考图' }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('media-paste-choice-bar')).not.toBeInTheDocument();
+    });
+
+    // 4. 已有提示词时粘贴 >= 80 字长文本 -> 展示「替换原有提示词 / 保留追加 / 移入反向词」选择条
+    fireEvent.change(promptBox, { target: { value: '已有主画面描述' } });
+    const longText =
+      '极简清水混凝土建筑美术馆中庭，清晨斜射自然光穿透天窗，水磨石倒影呈现出精致的几何光影层次，中画幅建筑摄影镜头，细腻材质肌理与克制高级灰调色彩分级，超清 8K 商业成片质感展示';
+    expect(longText.length).toBeGreaterThanOrEqual(80);
+    fireEvent.paste(promptBox, {
+      clipboardData: {
+        files: [],
+        items: [],
+        getData: (type: string) => (type === 'text/plain' ? longText : ''),
+      },
+    });
+    const longBar = await screen.findByTestId('media-paste-choice-bar');
+    expect(within(longBar).getByRole('button', { name: '替换原有提示词' })).toBeInTheDocument();
+    expect(within(longBar).getByRole('button', { name: '保留追加' })).toBeInTheDocument();
+    fireEvent.click(within(longBar).getByRole('button', { name: '移入反向词' }));
+    expect(promptBox.value).toBe('已有主画面描述');
+    expect((screen.getByLabelText('反向提示词') as HTMLInputElement).value).toBe(longText);
+
+    // 5. 视频模式粘贴图片 -> 必选「设为首帧」或「设为尾帧」
+    fireEvent.click(screen.getByRole('tab', { name: /AI 生视频/ }));
+    const videoPromptBox = screen.getByLabelText('分镜描述') as HTMLTextAreaElement;
+    fireEvent.paste(videoPromptBox, {
+      clipboardData: {
+        files: [],
+        items: [],
+        getData: () => '',
+      },
+    });
+    const videoBar = await screen.findByTestId('media-paste-choice-bar');
+    expect(
+      within(videoBar).getByText('剪贴板检测到图片，选择填入位置'),
+    ).toBeInTheDocument();
+    fireEvent.click(within(videoBar).getByRole('button', { name: /设为尾帧/ }));
+    expect(screen.getByAltText('尾帧参考图')).toHaveAttribute(
+      'src',
+      SAMPLE_IMAGE_2_DATA_URL,
+    );
+  });
+
+  it('多来源参考图/首尾帧选择器支持画廊直选与 ⇄ 首尾帧互换，且 AI 润色支持风格选择、追加与放弃', async () => {
+    const calledStyles: Array<MediaLib.MediaPolishStyle | undefined> = [];
+    enrichPromptOverride.fn = async (prompt, _kind, style) => {
+      calledStyles.push(style);
+      return {
+        prompt: `${prompt || '默认主体'} [${style ?? 'auto'} 强化版本]`,
+        usedLlm: true,
+      };
+    };
+
+    mockedInvoke.mockImplementation(async (command) => {
+      if (command === 'list_media_generations') {
+        return [
+          makeImageItem({
+            id: 'img-gallery-1',
+            prompt: '画廊作品一',
+            outputUrls: [SAMPLE_IMAGE_DATA_URL],
+            thumbnailUrl: SAMPLE_IMAGE_DATA_URL,
+          }),
+          makeImageItem({
+            id: 'img-gallery-2',
+            prompt: '画廊作品二',
+            outputUrls: [SAMPLE_IMAGE_2_DATA_URL],
+            thumbnailUrl: SAMPLE_IMAGE_2_DATA_URL,
+          }),
+        ];
+      }
+      if (command === 'list_custom_providers') return [];
+      return undefined;
+    });
+
+    render(<MediaStudioView />);
+    await waitFor(() => expect(useMediaStore.getState().hydrated).toBe(true));
+
+    // 1. 点击「参考图」打开多来源选择 Popover 并从历史画廊直选
+    fireEvent.click(screen.getByRole('button', { name: '参考图' }));
+    const refPopover = await screen.findByTestId('media-ref-source-popover');
+    expect(within(refPopover).getByText('从剪贴板读取图片')).toBeInTheDocument();
+    expect(within(refPopover).getByText('从本地选择图片')).toBeInTheDocument();
+    fireEvent.click(
+      within(refPopover).getByRole('button', { name: '从历史画廊选用：画廊作品一' }),
+    );
+    expect(screen.getByAltText('参考图预览')).toHaveAttribute(
+      'src',
+      SAMPLE_IMAGE_DATA_URL,
+    );
+
+    // 2. 选择「电影写实」润色风格，验证「追加补充」与「放弃」
+    const promptBox = screen.getByLabelText('画面描述') as HTMLTextAreaElement;
+    fireEvent.change(promptBox, { target: { value: '暗夜霓虹小巷' } });
+    fireEvent.click(screen.getByRole('button', { name: '选择润色风格' }));
+    fireEvent.click(await screen.findByRole('button', { name: /电影写实/ }));
+
+    const polishCard = await screen.findByTestId('polish-suggestion-card');
+    expect(calledStyles).toEqual(['cinematic']);
+    expect(within(polishCard).getByText('电影写实')).toBeInTheDocument();
+    fireEvent.click(within(polishCard).getByRole('button', { name: '追加补充' }));
+    expect(promptBox.value).toContain('暗夜霓虹小巷');
+    expect(promptBox.value).toContain('[cinematic 强化版本]');
+
+    // 再次点击润色后点击「放弃」保持输入框不变
+    const beforeDismiss = promptBox.value;
+    fireEvent.click(screen.getByRole('button', { name: 'AI 润色' }));
+    const polishCard2 = await screen.findByTestId('polish-suggestion-card');
+    fireEvent.click(within(polishCard2).getByRole('button', { name: '放弃' }));
+    expect(promptBox.value).toBe(beforeDismiss);
+
+    // 3. 切到视频模式，用历史画廊分别设定首帧与尾帧并测试 ⇄ 互换首尾帧
+    fireEvent.click(screen.getByRole('tab', { name: /AI 生视频/ }));
+    fireEvent.click(screen.getByRole('button', { name: '首尾帧' }));
+    const videoPopover1 = await screen.findByTestId('media-ref-source-popover');
+    fireEvent.click(
+      within(videoPopover1).getByRole('button', { name: '从历史画廊选用：画廊作品一' }),
+    );
+    expect(screen.getByAltText('首帧参考图')).toHaveAttribute(
+      'src',
+      SAMPLE_IMAGE_DATA_URL,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '首尾帧' }));
+    const videoPopover2 = await screen.findByTestId('media-ref-source-popover');
+    // 首帧已填，自动推荐尾帧槽位
+    expect(
+      within(videoPopover2).getByRole('button', { name: '尾帧（可选）' }),
+    ).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(
+      within(videoPopover2).getByRole('button', { name: '从历史画廊选用：画廊作品二' }),
+    );
+    expect(screen.getByAltText('尾帧参考图')).toHaveAttribute(
+      'src',
+      SAMPLE_IMAGE_2_DATA_URL,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '互换首尾帧' }));
+    expect(screen.getByAltText('首帧参考图')).toHaveAttribute(
+      'src',
+      SAMPLE_IMAGE_2_DATA_URL,
+    );
+    expect(screen.getByAltText('尾帧参考图')).toHaveAttribute(
+      'src',
+      SAMPLE_IMAGE_DATA_URL,
+    );
+  });
+
+  it('编辑区人因工具栏（字数/展开收起/清空撤销）、智能比例建议芯片与画布去原生 tooltip / 可展开提示词卡片', async () => {
+    mockedInvoke.mockImplementation(async (command) => {
+      if (command === 'list_media_generations') {
+        return [
+          makeImageItem({
+            id: 'img-artboard',
+            prompt: '一段非常精致的包豪斯玻璃中庭长提示词描述用于展开与回填测试',
+            outputUrls: [SAMPLE_IMAGE_DATA_URL],
+            thumbnailUrl: SAMPLE_IMAGE_DATA_URL,
+          }),
+        ];
+      }
+      if (command === 'list_custom_providers') return [];
+      return undefined;
+    });
+
+    render(<MediaStudioView />);
+    await waitFor(() =>
+      expect(screen.getByTestId('artboard-prompt-pill')).toBeInTheDocument(),
+    );
+
+    // 1. 作品画布绝不存在刺眼的原生 browser title="点击打开全屏暗房检视"
+    expect(
+      document.querySelector('[title="点击打开全屏暗房检视"]'),
+    ).toBeNull();
+
+    // 2. 点击下方提示词胶囊展开完整提示词卡片，点击「填入编辑框」回填提示词
+    fireEvent.click(screen.getByTestId('artboard-prompt-pill'));
+    const expandedPill = screen.getByTestId('artboard-prompt-pill');
+    expect(within(expandedPill).getByText('完整提示词')).toBeInTheDocument();
+    expect(
+      within(expandedPill).getByRole('button', { name: '复制提示词' }),
+    ).toBeInTheDocument();
+    fireEvent.click(
+      within(expandedPill).getByRole('button', { name: '填入编辑框' }),
+    );
+    const promptBox = screen.getByLabelText('画面描述') as HTMLTextAreaElement;
+    expect(promptBox.value).toBe(
+      '一段非常精致的包豪斯玻璃中庭长提示词描述用于展开与回填测试',
+    );
+    expect(screen.getByTestId('prompt-char-count')).toHaveTextContent(
+      `${promptBox.value.length} 字`,
+    );
+
+    // 3. 展开 / 收起编辑区切换 max-h-[300px] 与 max-h-[140px]
+    expect(promptBox.className).toContain('max-h-[140px]');
+    fireEvent.click(screen.getByRole('button', { name: '展开编辑区' }));
+    expect(promptBox.className).toContain('max-h-[300px]');
+    fireEvent.click(screen.getByRole('button', { name: '收起编辑区' }));
+    expect(promptBox.className).toContain('max-h-[140px]');
+
+    // 4. 清空提示词 + 一键「撤销」恢复
+    const savedPrompt = promptBox.value;
+    fireEvent.click(screen.getByRole('button', { name: '清空提示词' }));
+    expect(promptBox.value).toBe('');
+    const undoBanner = screen.getByTestId('undo-clear-banner');
+    fireEvent.click(within(undoBanner).getByRole('button', { name: '撤销' }));
+    expect(promptBox.value).toBe(savedPrompt);
+
+    // 5. 智能画面比例建议芯片：默认比例 16:9，输入含 9:16 的提示词后弹出建议芯片并可一键切换
+    fireEvent.change(promptBox, { target: { value: '竖屏手机壁纸 9:16 极简光影' } });
+    const ratioChip = screen.getByTestId('ratio-suggestion-chip');
+    expect(ratioChip).toHaveTextContent('提示词提及 9:16 · 切换为 9:16');
+    fireEvent.click(within(ratioChip).getByRole('button', { name: /提示词提及 9:16/ }));
+    expect(screen.getByRole('button', { name: '选择画面比例' })).toHaveTextContent(
+      '9:16',
+    );
+    expect(screen.queryByTestId('ratio-suggestion-chip')).not.toBeInTheDocument();
   });
 });

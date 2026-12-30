@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useState } from 'react';
 import { useHotkeys } from 'react-hotkeys-hook';
 
 import { ActivityRail } from '@/components/sidebar/ActivityRail';
@@ -14,6 +14,7 @@ import { AutomationsView } from '@/components/studios/AutomationsView';
 import { AnalyticsView } from '@/components/studios/AnalyticsView';
 import { SpotlightApp } from '@/components/spotlight/SpotlightApp';
 import { CommandPalette } from '@/components/command/CommandPalette';
+import { OnboardingWizard } from '@/components/onboarding/OnboardingWizard';
 import { SettingsWorkspace } from '@/components/settings/SettingsWorkspace';
 import { UpdatePrompt } from '@/components/updater/UpdatePrompt';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
@@ -22,7 +23,9 @@ import { useSettings } from '@/hooks/useSettings';
 import { useConversations } from '@/hooks/useConversations';
 import { useWorkstationBootstrap } from '@/hooks/useWorkstationBootstrap';
 import { executeAutomationTask } from '@/lib/automation-runner';
+import { runCloudSyncIfEnabled } from '@/lib/cloud-sync';
 import { resolveRuntimeTarget } from '@/lib/model-routing';
+import { syncNetworkProxyConfig } from '@/lib/network-proxy';
 import { isTauriRuntime } from '@/lib/tauri-bridge';
 import { setCloseToTray } from '@/lib/workstation';
 import { useCustomProvidersStore } from '@/stores/customProviders';
@@ -65,12 +68,25 @@ function isCompactThreePaneViewport(): boolean {
 export default function App() {
   const theme = useSettingsStore((s) => s.theme);
   const closeToTray = useSettingsStore((s) => s.closeToTray);
+  const networkProxyMode = useSettingsStore((s) => s.networkProxyMode);
+  const networkProxyUrl = useSettingsStore((s) => s.networkProxyUrl);
+  const networkNoProxy = useSettingsStore((s) => s.networkNoProxy);
 
   // 桌面端启动与变更时同步“关闭主窗口最小化到托盘”策略到 Rust 窗口监听
   useEffect(() => {
     if (!isTauriRuntime()) return;
     void setCloseToTray(closeToTray).catch(() => {});
   }, [closeToTray]);
+
+  // 桌面端启动与变更时同步全局网络代理配置至 Rust reqwest 统一客户端
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void syncNetworkProxyConfig({
+      mode: networkProxyMode,
+      customUrl: networkProxyUrl,
+      noProxy: networkNoProxy,
+    }).catch(() => {});
+  }, [networkProxyMode, networkProxyUrl, networkNoProxy]);
 
   // 首次启动先应用当前主题、配色预设、自定义 CSS、字号与消息密度，再订阅后续变化；避免旧 class / data 属性残留。
   useEffect(() => {
@@ -160,7 +176,7 @@ function WorkstationShell() {
       isCompactThreePaneViewport() &&
       useWorkstationStore.getState().rightCanvasOpen,
   );
-  const autoOpenedSettingsRef = useRef(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
 
   const { settings, keys, configuredProviders } = useSettings();
   const conv = useConversations();
@@ -170,6 +186,12 @@ function WorkstationShell() {
   const disabledProviders = useSettingsStore((s) => s.disabledProviders);
   const providerCustomModels = useSettingsStore((s) => s.providerCustomModels);
   const providerHiddenModels = useSettingsStore((s) => s.providerHiddenModels);
+  const onboardingCompleted = useSettingsStore((s) => s.onboardingCompleted);
+  const setOnboardingCompleted = useSettingsStore((s) => s.setOnboardingCompleted);
+  const cloudSyncEnabled = useSettingsStore((s) => s.cloudSyncEnabled);
+  const cloudSyncAutoIntervalMins = useSettingsStore(
+    (s) => s.cloudSyncAutoIntervalMins,
+  );
 
   const activeNavView = useWorkstationStore((s) => s.activeNavView);
   const activeSettingsSection = useWorkstationStore((s) => s.activeSettingsSection);
@@ -235,8 +257,30 @@ function WorkstationShell() {
     if (!customProvidersHydrated) void hydrateCustomProviders();
   }, [customProvidersHydrated, hydrateCustomProviders]);
 
-  // 启动与配置变化时：若默认 provider 未配置 Key 或已被禁用，自动切到可用的静态或自定义模型；
-  // 没有任何可用模型时跳转到全页设置工作区引导配置模型服务。
+  // 允许从设置或其他入口重新唤起首次引导向导
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const handleOpenOnboarding = () => setOnboardingOpen(true);
+    window.addEventListener('claw:open-onboarding', handleOpenOnboarding);
+    return () =>
+      window.removeEventListener('claw:open-onboarding', handleOpenOnboarding);
+  }, []);
+
+  // 桌面端启用多设备端到端加密云同步时，启动即温和触发一次同步并按配置周期自动同步
+  useEffect(() => {
+    if (!cloudSyncEnabled || !isTauriRuntime()) return undefined;
+    void runCloudSyncIfEnabled().catch(() => {});
+    const intervalMs = Math.max(1, cloudSyncAutoIntervalMins || 15) * 60_000;
+    const timer = window.setInterval(() => {
+      void runCloudSyncIfEnabled().catch(() => {});
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [cloudSyncEnabled, cloudSyncAutoIntervalMins]);
+
+  // 启动与配置变化时：
+  // 1) 若默认 provider 未配置 Key 或已被禁用，自动切到可用的静态或自定义模型；
+  // 2) 仅当确实 0 个已配置服务商且未完成引导时，展示 2 步首次启动引导向导；
+  //    老用户（已有配置）或浏览器演示模式已解析出可用模型时绝不弹出引导打扰。
   useEffect(() => {
     const keyStatesReady = ALL_PROVIDER_IDS.every(
       (provider) => !keys[provider].loading,
@@ -245,33 +289,36 @@ function WorkstationShell() {
 
     const resolvedTarget = resolveRuntimeTarget(defaultModel, configuredProviders);
     const resolvedModel = resolvedTarget?.conversationModel ?? null;
-    if (resolvedModel && resolvedModel !== defaultModel) {
-      setDefaultModel(resolvedModel);
+    const hasAnyConfiguredProvider =
+      ALL_PROVIDER_IDS.some((provider) => keys[provider].configured) ||
+      customProviders.length > 0;
+
+    if (resolvedModel) {
+      if (resolvedModel !== defaultModel) {
+        setDefaultModel(resolvedModel);
+      }
+      if (!onboardingOpen && !onboardingCompleted) {
+        setOnboardingCompleted(true);
+      }
       return;
     }
 
-    if (!resolvedModel) {
-      autoOpenedSettingsRef.current = true;
-      openSettings('providers');
-      return;
-    }
-
-    if (autoOpenedSettingsRef.current) {
-      autoOpenedSettingsRef.current = false;
-      closeSettings();
+    if (!hasAnyConfiguredProvider && !onboardingCompleted && !onboardingOpen) {
+      setOnboardingOpen(true);
     }
   }, [
-    closeSettings,
     configuredProviders,
     customProviders,
     customProvidersHydrated,
     defaultModel,
     disabledProviders,
     keys,
-    openSettings,
+    onboardingCompleted,
+    onboardingOpen,
     providerCustomModels,
     providerHiddenModels,
     setDefaultModel,
+    setOnboardingCompleted,
   ]);
 
   // 全局工作台快捷键
@@ -410,6 +457,24 @@ function WorkstationShell() {
       </div>
 
       <CommandPalette onOpenSettings={openSettings} />
+
+      {onboardingOpen && (
+        <OnboardingWizard
+          onComplete={() => {
+            setOnboardingCompleted(true);
+            setOnboardingOpen(false);
+          }}
+          onSkip={() => {
+            setOnboardingCompleted(true);
+            setOnboardingOpen(false);
+          }}
+          onRestoreFromBackup={() => {
+            setOnboardingCompleted(true);
+            setOnboardingOpen(false);
+            openSettings('data');
+          }}
+        />
+      )}
 
       {spotlightPreviewOpen && (
         <SpotlightApp onClose={() => setSpotlightPreviewOpen(false)} />

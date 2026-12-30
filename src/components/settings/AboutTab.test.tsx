@@ -3,12 +3,18 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getVersion } from '@tauri-apps/api/app';
 
 import { AboutTab } from '@/components/settings/AboutTab';
+import {
+  exportDiagnosticsBundle,
+  openLogsDirectory,
+} from '@/lib/diagnostics';
 import { openExternalUrl } from '@/lib/external-links';
 import { checkForUpdate, type AvailableUpdate } from '@/lib/updater';
 
 const mockedGetVersion = vi.mocked(getVersion);
 const mockedCheckForUpdate = vi.mocked(checkForUpdate);
 const mockedOpenExternalUrl = vi.mocked(openExternalUrl);
+const mockedExportDiagnostics = vi.mocked(exportDiagnosticsBundle);
+const mockedOpenLogsDirectory = vi.mocked(openLogsDirectory);
 
 vi.mock('@/lib/updater', async () => {
   return {
@@ -19,6 +25,11 @@ vi.mock('@/lib/updater', async () => {
 
 vi.mock('@/lib/external-links', () => ({
   openExternalUrl: vi.fn(),
+}));
+
+vi.mock('@/lib/diagnostics', () => ({
+  exportDiagnosticsBundle: vi.fn(),
+  openLogsDirectory: vi.fn(),
 }));
 
 function makeUpdate(): AvailableUpdate {
@@ -44,6 +55,15 @@ describe('AboutTab', () => {
     });
     mockedOpenExternalUrl.mockReset();
     mockedOpenExternalUrl.mockResolvedValue(undefined);
+    mockedExportDiagnostics.mockReset();
+    mockedExportDiagnostics.mockResolvedValue({
+      path: '/Users/demo/Downloads/claw-diagnostics-20261230.log',
+      lineCount: 142,
+      redactedSecrets: 4,
+      sizeBytes: 12800,
+    });
+    mockedOpenLogsDirectory.mockReset();
+    mockedOpenLogsDirectory.mockResolvedValue('/Users/demo/Library/Logs/Claw');
   });
 
   it('关于页展示 Claw logo 资源', async () => {
@@ -121,5 +141,35 @@ describe('AboutTab', () => {
     expect(mockedOpenExternalUrl).toHaveBeenCalledWith(
       'https://github.com/luKorea/Claw',
     );
+  });
+
+  it('诊断与支持卡片支持一键导出脱敏诊断包、打开日志目录与反馈问题', async () => {
+    render(<AboutTab />);
+
+    expect(screen.getByTestId('diagnostics-card')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '导出脱敏诊断包' }));
+    const successBanner = await screen.findByTestId('diagnostics-export-success');
+    expect(successBanner).toHaveTextContent('claw-diagnostics-20261230.log');
+    expect(successBanner).toHaveTextContent('已自动脱敏 4 处敏感凭据');
+    expect(mockedExportDiagnostics).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: '打开日志目录' }));
+    await waitFor(() => expect(mockedOpenLogsDirectory).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole('button', { name: /反馈问题/ }));
+    expect(mockedOpenExternalUrl).toHaveBeenCalledWith(
+      'https://github.com/luKorea/Claw/issues/new',
+    );
+  });
+
+  it('导出脱敏诊断包失败时展示清晰错误告警', async () => {
+    mockedExportDiagnostics.mockRejectedValueOnce(new Error('磁盘空间不足'));
+
+    render(<AboutTab />);
+    fireEvent.click(screen.getByRole('button', { name: '导出脱敏诊断包' }));
+
+    const errBox = await screen.findByTestId('diagnostics-error');
+    expect(errBox).toHaveTextContent('磁盘空间不足');
   });
 });

@@ -4,29 +4,43 @@ import {
   CheckCircle2Icon,
   Code2Icon,
   CornerDownLeftIcon,
+  GlobeIcon,
   LaptopIcon,
   MonitorIcon,
   MoonIcon,
   PaletteIcon,
+  PlayIcon,
+  RefreshCwIcon,
   RotateCcwIcon,
   Rows3Icon,
+  SparklesIcon,
   SunIcon,
   TypeIcon,
+  XCircleIcon,
   ZapIcon,
 } from 'lucide-react';
 
+import {
+  detectOsSystemProxy,
+  syncNetworkProxyConfig,
+  testNetworkProxy,
+  type ProxyTestResult,
+} from '@/lib/network-proxy';
 import { useSettingsStore } from '@/stores/settings';
 import { isTauriRuntime, isTestRuntime } from '@/lib/tauri-bridge';
 import type {
   FontSizeScale,
   MessageDensity,
+  NetworkProxyMode,
   SendShortcutMode,
   ThemePreset,
 } from '@/types/workstation';
 import { cn } from '@/lib/utils';
 
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Spinner } from '@/components/ui/spinner';
 import { Switch } from '@/components/ui/switch';
 
 type ThemeOption = 'light' | 'dark' | 'system';
@@ -68,12 +82,19 @@ const THEME_CARDS: ReadonlyArray<{
 
 const THEME_PRESET_OPTIONS: ReadonlyArray<ThemePresetOption> = [
   {
+    id: 'cobalt-blue',
+    label: '工程钴蓝',
+    description: '沉稳钴蓝控制台',
+    lightHex: '#044AE9',
+    darkHex: '#3B82F6',
+    isDefault: true,
+  },
+  {
     id: 'cherry-green',
     label: 'Cherry 翡翠绿',
     description: 'Cherry 标品翡翠绿',
     lightHex: '#00B96B',
     darkHex: '#00B96B',
-    isDefault: true,
   },
   {
     id: 'cherry-crimson',
@@ -88,13 +109,6 @@ const THEME_PRESET_OPTIONS: ReadonlyArray<ThemePresetOption> = [
     description: '黑白单色克制排版',
     lightHex: '#1F1F1F',
     darkHex: '#E5E5E5',
-  },
-  {
-    id: 'cobalt-blue',
-    label: '工程钴蓝',
-    description: '沉稳钴蓝控制台',
-    lightHex: '#044AE9',
-    darkHex: '#3B82F6',
   },
   {
     id: 'claude-amber',
@@ -120,7 +134,7 @@ const CHERRY_CSS_HINTS = [
 
 const CUSTOM_CSS_PLACEHOLDER = `/* 支持直接粘贴 Cherry Studio 社区自定义 CSS 片段 */
 :root {
-  --color-primary: #00b96b;
+  --color-primary: #044ae9;
 }
 
 body[theme-mode="dark"] {
@@ -173,6 +187,15 @@ const SEND_SHORTCUT_OPTIONS: ReadonlyArray<{
     keys: ['⌘', 'Enter'],
     newlineHint: 'Enter 直接换行，适合多段提示词编辑',
   },
+];
+
+const NETWORK_PROXY_MODE_OPTIONS: ReadonlyArray<{
+  id: NetworkProxyMode;
+  label: string;
+}> = [
+  { id: 'system', label: '跟随系统代理' },
+  { id: 'custom', label: '自定义代理' },
+  { id: 'direct', label: '直连不走代理' },
 ];
 
 function hexToRgba(hex: string, alpha: number): string {
@@ -362,13 +385,106 @@ export function DisplayGeneralPanel() {
   const setSendShortcut = useSettingsStore((s) => s.setSendShortcut);
   const closeToTray = useSettingsStore((s) => s.closeToTray);
   const setCloseToTray = useSettingsStore((s) => s.setCloseToTray);
+  const networkProxyMode = useSettingsStore((s) => s.networkProxyMode);
+  const networkProxyUrl = useSettingsStore((s) => s.networkProxyUrl);
+  const networkNoProxy = useSettingsStore((s) => s.networkNoProxy);
+  const setNetworkProxyMode = useSettingsStore((s) => s.setNetworkProxyMode);
+  const setNetworkProxyUrl = useSettingsStore((s) => s.setNetworkProxyUrl);
+  const setNetworkNoProxy = useSettingsStore((s) => s.setNetworkNoProxy);
 
   const [cssDraft, setCssDraft] = useState(customCss);
   const [cssFeedback, setCssFeedback] = useState<string | null>(null);
+  const [detectedSystemProxy, setDetectedSystemProxy] = useState<string | null>(
+    null,
+  );
+  const [detectingSystemProxy, setDetectingSystemProxy] = useState(false);
+  const [testingProxy, setTestingProxy] = useState(false);
+  const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | null>(
+    null,
+  );
 
   useEffect(() => {
     setCssDraft(customCss);
   }, [customCss]);
+
+  const refreshSystemProxy = () => {
+    setDetectingSystemProxy(true);
+    void detectOsSystemProxy()
+      .then((addr) => {
+        setDetectedSystemProxy(
+          typeof addr === 'string' && addr.trim() ? addr.trim() : null,
+        );
+      })
+      .catch(() => {
+        setDetectedSystemProxy(null);
+      })
+      .finally(() => {
+        setDetectingSystemProxy(false);
+      });
+  };
+
+  useEffect(() => {
+    if (networkProxyMode !== 'system') return;
+    let active = true;
+    setDetectingSystemProxy(true);
+    void detectOsSystemProxy()
+      .then((addr) => {
+        if (!active) return;
+        setDetectedSystemProxy(
+          typeof addr === 'string' && addr.trim() ? addr.trim() : null,
+        );
+      })
+      .catch(() => {
+        if (!active) return;
+        setDetectedSystemProxy(null);
+      })
+      .finally(() => {
+        if (active) setDetectingSystemProxy(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [networkProxyMode]);
+
+  const handleProxyModeChange = (mode: NetworkProxyMode) => {
+    setNetworkProxyMode(mode);
+    setProxyTestResult(null);
+    if (isTauriRuntime()) {
+      void syncNetworkProxyConfig({
+        mode,
+        customUrl: networkProxyUrl,
+        noProxy: networkNoProxy,
+      }).catch(() => {});
+    }
+  };
+
+  const handleTestNetworkProxy = async () => {
+    setTestingProxy(true);
+    setProxyTestResult(null);
+    try {
+      const result = await testNetworkProxy({
+        mode: networkProxyMode,
+        customUrl: networkProxyUrl,
+        noProxy: networkNoProxy,
+      });
+      setProxyTestResult(result);
+    } catch (err) {
+      setProxyTestResult({
+        ok: false,
+        statusCode: null,
+        latencyMs: 0,
+        effectiveProxy: null,
+        message: err instanceof Error ? err.message : '代理连通性测试失败',
+      });
+    } finally {
+      setTestingProxy(false);
+    }
+  };
+
+  const activeProxyIndex = Math.max(
+    0,
+    NETWORK_PROXY_MODE_OPTIONS.findIndex((item) => item.id === networkProxyMode),
+  );
 
   const hasUnsavedCss = cssDraft !== customCss;
   const activeFontIndex = Math.max(
@@ -661,6 +777,181 @@ export function DisplayGeneralPanel() {
         </div>
       </section>
 
+      {/* Network & Global Proxy */}
+      <section
+        data-testid="network-proxy-card"
+        className="space-y-3.5 rounded-xl border bg-card p-4 shadow-2xs"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <GlobeIcon className="size-4 text-primary" />
+            <h4 className="text-sm font-semibold">网络与全局代理</h4>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-7 shrink-0 gap-1.5 text-xs"
+            disabled={testingProxy}
+            onClick={() => void handleTestNetworkProxy()}
+          >
+            {testingProxy ? <Spinner size="sm" /> : <PlayIcon className="size-3" />}
+            测试连通性
+          </Button>
+        </div>
+
+        <div className="relative grid grid-cols-3 rounded-xl border bg-surface-subtle/80 p-1">
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute top-1 bottom-1 left-1 w-[calc((100%-0.5rem)/3)] rounded-lg border border-primary/25 bg-background shadow-2xs ring-1 ring-primary/15 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]"
+            style={{ transform: `translateX(${activeProxyIndex * 100}%)` }}
+          />
+          {NETWORK_PROXY_MODE_OPTIONS.map((option) => {
+            const selected = networkProxyMode === option.id;
+            return (
+              <button
+                key={option.id}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => handleProxyModeChange(option.id)}
+                className={cn(
+                  'claw-press relative z-10 rounded-lg px-2 py-2 text-center text-xs font-semibold transition-colors duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]',
+                  selected
+                    ? 'text-primary'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                {option.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {networkProxyMode === 'system' && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-surface-subtle/60 px-3 py-2 text-xs">
+            <span className="text-muted-foreground">
+              {detectingSystemProxy ? (
+                '正在检测操作系统代理设置…'
+              ) : detectedSystemProxy ? (
+                <>
+                  已检测到系统代理：
+                  <code className="rounded bg-background px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+                    {detectedSystemProxy}
+                  </code>
+                </>
+              ) : (
+                '当前未检测到系统代理'
+              )}
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-6 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+              disabled={detectingSystemProxy}
+              onClick={refreshSystemProxy}
+            >
+              <RefreshCwIcon
+                className={cn('size-3', detectingSystemProxy && 'animate-spin')}
+              />
+              重新检测
+            </Button>
+          </div>
+        )}
+
+        {networkProxyMode === 'custom' && (
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="network-proxy-url" className="text-xs">
+                代理地址 (HTTP / HTTPS)
+              </Label>
+              <Input
+                id="network-proxy-url"
+                aria-label="自定义代理地址"
+                value={networkProxyUrl}
+                placeholder="http://127.0.0.1:7897"
+                autoComplete="off"
+                spellCheck={false}
+                className="h-8 font-mono text-xs"
+                onChange={(e) => {
+                  setNetworkProxyUrl(e.target.value);
+                  setProxyTestResult(null);
+                }}
+                onBlur={() => {
+                  if (isTauriRuntime()) {
+                    void syncNetworkProxyConfig({
+                      mode: networkProxyMode,
+                      customUrl: networkProxyUrl,
+                      noProxy: networkNoProxy,
+                    }).catch(() => {});
+                  }
+                }}
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="network-no-proxy" className="text-xs">
+                不走代理域名 (NO_PROXY)
+              </Label>
+              <Input
+                id="network-no-proxy"
+                aria-label="不走代理域名 (NO_PROXY)"
+                value={networkNoProxy}
+                placeholder="localhost,127.0.0.1,korealu.top"
+                autoComplete="off"
+                spellCheck={false}
+                className="h-8 font-mono text-xs"
+                onChange={(e) => {
+                  setNetworkNoProxy(e.target.value);
+                  setProxyTestResult(null);
+                }}
+                onBlur={() => {
+                  if (isTauriRuntime()) {
+                    void syncNetworkProxyConfig({
+                      mode: networkProxyMode,
+                      customUrl: networkProxyUrl,
+                      noProxy: networkNoProxy,
+                    }).catch(() => {});
+                  }
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        {proxyTestResult && (
+          <div
+            role={proxyTestResult.ok ? 'status' : 'alert'}
+            data-testid="network-proxy-test-result"
+            className={cn(
+              'claw-panel-enter flex items-start gap-2 rounded-lg border px-3 py-2 text-xs',
+              proxyTestResult.ok
+                ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300',
+            )}
+          >
+            {proxyTestResult.ok ? (
+              <CheckCircle2Icon className="mt-0.5 size-3.5 shrink-0" />
+            ) : (
+              <XCircleIcon className="mt-0.5 size-3.5 shrink-0" />
+            )}
+            <span className="break-all">
+              {proxyTestResult.ok
+                ? `✓ 连通正常 · ${proxyTestResult.latencyMs}ms${
+                    proxyTestResult.effectiveProxy
+                      ? `（代理：${proxyTestResult.effectiveProxy}）`
+                      : ''
+                  }`
+                : proxyTestResult.message || '代理连通性测试失败'}
+            </span>
+          </div>
+        )}
+
+        <p className="text-[11px] text-muted-foreground">
+          统一作用于对话、生图/生视频、模型拉取、联网搜索、远程 MCP、语音与云同步。
+        </p>
+      </section>
+
       {/* Desktop Behavior */}
       <section className="space-y-3 rounded-xl border bg-card p-4 shadow-2xs">
         <div className="flex items-center gap-2">
@@ -702,6 +993,34 @@ export function DisplayGeneralPanel() {
             <span className="text-[10px] text-muted-foreground">+</span>
             <kbd className="kbd-chip">Space</kbd>
           </span>
+        </div>
+
+        <div className="flex items-center justify-between gap-4 rounded-lg border bg-surface-subtle/40 px-3.5 py-2.5">
+          <div className="flex items-center gap-2.5">
+            <SparklesIcon className="size-4 shrink-0 text-primary" />
+            <div>
+              <p className="text-xs font-medium text-foreground">
+                首次启动引导向导
+              </p>
+              <p className="text-[11px] text-muted-foreground">
+                随时重新打开 2 步 BYOK 配置向导：扫描本地 Ollama、导入无 Key 分享码或快速接入官方服务商。
+              </p>
+            </div>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="reopen-onboarding-btn"
+            className="h-7 shrink-0 text-xs"
+            onClick={() => {
+              if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('claw:open-onboarding'));
+              }
+            }}
+          >
+            重新打开首次引导
+          </Button>
         </div>
       </section>
 

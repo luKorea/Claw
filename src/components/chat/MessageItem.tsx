@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import {
   ArrowUpRightIcon,
   BookOpenIcon,
@@ -17,12 +17,16 @@ import {
   GlobeIcon,
   ImageIcon,
   LayersIcon,
+  Loader2Icon,
   PaperclipIcon,
   PencilIcon,
   PlugIcon,
   RefreshCwIcon,
+  Share2Icon,
   TableIcon,
   TerminalIcon,
+  Volume2Icon,
+  VolumeXIcon,
   WrenchIcon,
   XCircleIcon,
 } from 'lucide-react';
@@ -33,6 +37,12 @@ import { formatModelDisplayLabel } from '@/lib/model-routing';
 import { calculateMessageUsageCostUsd, formatUsd } from '@/lib/pricing';
 import { splitInlineThinkTags } from '@/lib/think-tag-parser';
 import { cn } from '@/lib/utils';
+import {
+  getTtsState,
+  speakMessageText,
+  stopSpeaking,
+  subscribeTtsState,
+} from '@/lib/voice';
 import { useArtifactsStore } from '@/stores/artifacts';
 import { getSiblingInfo, useChatStore } from '@/stores/chat';
 import { useWorkstationStore } from '@/stores/workstation';
@@ -144,6 +154,24 @@ export const MessageItem = memo(function MessageItem({ message }: Props) {
     src: string;
     name?: string;
   } | null>(null);
+
+  const ttsState = useSyncExternalStore(
+    subscribeTtsState,
+    getTtsState,
+    getTtsState,
+  );
+  const isSpeakingThis =
+    !isUser &&
+    ttsState.messageId === message.id &&
+    (ttsState.status === 'speaking' || ttsState.status === 'loading');
+  const isTtsLoadingThis =
+    !isUser &&
+    ttsState.messageId === message.id &&
+    ttsState.status === 'loading';
+  const ttsFeedbackThis =
+    !isUser && ttsState.messageId === message.id
+      ? ttsState.error || ttsState.notice
+      : null;
 
   useEffect(() => {
     if (!copied) return;
@@ -263,6 +291,24 @@ export const MessageItem = memo(function MessageItem({ message }: Props) {
   const handleOpenArtifact = (artifact: ArtifactItem) => {
     setActiveArtifact(artifact.id);
     openRightCanvas('artifacts');
+  };
+
+  const handleToggleTts = () => {
+    if (isSpeakingThis) {
+      stopSpeaking();
+      return;
+    }
+    const contentToSpeak = displayText || rawFullText;
+    if (!contentToSpeak.trim()) return;
+    void speakMessageText(message.id, contentToSpeak);
+  };
+
+  const handleOpenShareImage = () => {
+    window.dispatchEvent(
+      new CustomEvent('claw:open-export-dialog', {
+        detail: { messageId: message.id, defaultFormat: 'image' },
+      }),
+    );
   };
 
   const imageLightbox = (
@@ -640,7 +686,12 @@ export const MessageItem = memo(function MessageItem({ message }: Props) {
               </div>
             )}
 
-            <div className="flex items-center gap-0.5 opacity-60 transition-opacity group-hover/message:opacity-100 focus-within:opacity-100">
+            <div
+              className={cn(
+                'flex items-center gap-0.5 transition-opacity group-hover/message:opacity-100 focus-within:opacity-100',
+                isSpeakingThis ? 'opacity-100' : 'opacity-60',
+              )}
+            >
               <button
                 type="button"
                 aria-label="复制 Markdown"
@@ -667,7 +718,54 @@ export const MessageItem = memo(function MessageItem({ message }: Props) {
                 <RefreshCwIcon className="size-3" />
                 <span>重试</span>
               </button>
+
+              <button
+                type="button"
+                data-testid="message-tts-button"
+                aria-label={isSpeakingThis ? '停止朗读' : '朗读消息'}
+                title={isSpeakingThis ? '停止朗读' : '朗读消息'}
+                disabled={!displayText.trim() && !rawFullText.trim()}
+                onClick={handleToggleTts}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 hover:bg-muted hover:text-foreground disabled:opacity-40',
+                  isSpeakingThis &&
+                    'bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary',
+                )}
+              >
+                {isTtsLoadingThis ? (
+                  <Loader2Icon className="size-3 animate-spin" />
+                ) : isSpeakingThis ? (
+                  <VolumeXIcon className="size-3" />
+                ) : (
+                  <Volume2Icon className="size-3" />
+                )}
+                <span>
+                  {isTtsLoadingThis ? '合成中' : isSpeakingThis ? '停止' : '朗读'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="message-share-image-button"
+                aria-label="生成分享图"
+                title="生成分享长图"
+                onClick={handleOpenShareImage}
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 hover:bg-muted hover:text-foreground"
+              >
+                <Share2Icon className="size-3" />
+                <span>分享图</span>
+              </button>
             </div>
+
+            {ttsFeedbackThis && (
+              <span
+                data-testid="message-tts-feedback"
+                title={ttsFeedbackThis}
+                className="max-w-64 truncate rounded bg-muted px-1.5 py-0.5 text-[10.5px] text-muted-foreground"
+              >
+                {ttsFeedbackThis}
+              </span>
+            )}
 
             {message.usage && (
               <span

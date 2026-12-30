@@ -32,23 +32,23 @@
   --destructive-foreground: #ffffff;
   --radius: 0.625rem;
 
-  /* 默认强调色：Cherry Studio Signature Emerald (#00B96B) */
-  --primary: #00b96b;
+  /* 默认强调色：工程钴蓝 (#044AE9) */
+  --primary: #044ae9;
   --primary-foreground: #ffffff;
-  --accent: rgba(0, 185, 107, 0.10);
-  --accent-foreground: #008a4e;
-  --ring: #00b96b;
-  --sidebar-primary: #00b96b;
+  --accent: rgba(4, 74, 233, 0.10);
+  --accent-foreground: #044ae9;
+  --ring: #044ae9;
+  --sidebar-primary: #044ae9;
   --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: rgba(0, 185, 107, 0.11);
-  --sidebar-accent-foreground: #008a4e;
-  --sidebar-ring: #00b96b;
-  --chart-1: #00b96b;
+  --sidebar-accent: rgba(4, 74, 233, 0.11);
+  --sidebar-accent-foreground: #044ae9;
+  --sidebar-ring: #044ae9;
+  --chart-1: #044ae9;
   --chart-2: #0ea5e9;
   --chart-3: #8b5cf6;
   --chart-4: #f59e0b;
   --chart-5: #f43f5e;
-  --selection-bg: rgba(0, 185, 107, 0.18);
+  --selection-bg: rgba(4, 74, 233, 0.18);
 
   /* Cherry Studio 兼容 CSS 变量别名 */
   --color-primary: var(--primary);
@@ -95,23 +95,23 @@
   --destructive: oklch(0.67 0.2 22);
   --destructive-foreground: #fafafa;
 
-  /* 默认强调色（深色）：Cherry Studio Signature Emerald */
-  --primary: #00b96b;
+  /* 默认强调色（深色）：工程钴蓝 (#3B82F6) */
+  --primary: #3b82f6;
   --primary-foreground: #ffffff;
-  --accent: rgba(0, 185, 107, 0.16);
-  --accent-foreground: #34d399;
-  --ring: #00b96b;
-  --sidebar-primary: #00b96b;
+  --accent: rgba(59, 130, 246, 0.16);
+  --accent-foreground: #93c5fd;
+  --ring: #3b82f6;
+  --sidebar-primary: #3b82f6;
   --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: rgba(0, 185, 107, 0.16);
-  --sidebar-accent-foreground: #34d399;
-  --sidebar-ring: #00b96b;
-  --chart-1: #00b96b;
+  --sidebar-accent: rgba(59, 130, 246, 0.16);
+  --sidebar-accent-foreground: #93c5fd;
+  --sidebar-ring: #3b82f6;
+  --chart-1: #3b82f6;
   --chart-2: #38bdf8;
   --chart-3: #a78bfa;
   --chart-4: #fbbf24;
   --chart-5: #fb7185;
-  --selection-bg: rgba(0, 185, 107, 0.28);
+  --selection-bg: rgba(59, 130, 246, 0.28);
 
   /* Cherry Studio 兼容 CSS 变量别名 */
   --color-primary: var(--primary);

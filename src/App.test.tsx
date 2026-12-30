@@ -86,6 +86,40 @@ vi.mock('@/components/updater/UpdatePrompt', () => ({
   UpdatePrompt: () => <div data-testid="update-prompt" />,
 }));
 
+vi.mock('@/lib/network-proxy', () => ({
+  syncNetworkProxyConfig: vi.fn().mockResolvedValue(undefined),
+  testNetworkProxy: vi.fn(),
+  detectOsSystemProxy: vi.fn().mockResolvedValue(null),
+}));
+
+vi.mock('@/lib/cloud-sync', () => ({
+  runCloudSyncIfEnabled: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock('@/components/onboarding/OnboardingWizard', () => ({
+  OnboardingWizard: ({
+    onComplete,
+    onSkip,
+    onRestoreFromBackup,
+  }: {
+    onComplete: () => void;
+    onSkip: () => void;
+    onRestoreFromBackup: () => void;
+  }) => (
+    <div data-testid="onboarding-wizard">
+      <button type="button" onClick={onComplete}>
+        完成引导
+      </button>
+      <button type="button" onClick={onSkip}>
+        稍后再配，先逛工作台
+      </button>
+      <button type="button" onClick={onRestoreFromBackup}>
+        从备份 JSON 恢复配置
+      </button>
+    </div>
+  ),
+}));
+
 vi.mock('@/hooks/useSettings', () => ({
   useSettings: vi.fn(),
 }));
@@ -162,6 +196,12 @@ describe('App startup API Key guidance & Claw 2.0 Workstation Shell', () => {
       disabledProviders: [],
       providerHiddenModels: {},
       providerCustomModels: {},
+      onboardingCompleted: false,
+      networkProxyMode: 'system',
+      networkProxyUrl: '',
+      networkNoProxy: 'localhost,127.0.0.1,korealu.top',
+      cloudSyncEnabled: false,
+      cloudSyncAutoIntervalMins: 15,
     });
     setDefaultModel.mockReset();
     mockedUseHotkeys.mockClear();
@@ -200,7 +240,7 @@ describe('App startup API Key guidance & Claw 2.0 Workstation Shell', () => {
     expect(screen.getByTestId('chat-layout')).toBeInTheDocument();
   });
 
-  it('没有任何 Provider Key 时自动导航到全页 SettingsWorkspace(providers)', async () => {
+  it('0 个已配置服务商且未完成引导时展示 2 步 OnboardingWizard，不强行跳设置，并支持跳过与从备份恢复', async () => {
     mockedUseSettings.mockReturnValue({
       settings: {
         defaultModel: 'MiniMax-M2.7',
@@ -212,65 +252,50 @@ describe('App startup API Key guidance & Claw 2.0 Workstation Shell', () => {
 
     render(<App />);
 
-    await waitFor(() =>
-      expect(screen.getByTestId('settings-workspace')).toHaveAttribute(
-        'data-active-section',
-        'providers',
-      ),
-    );
-    expect(screen.queryByTestId('sidebar')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '打开设置' })).toHaveAttribute(
-      'aria-current',
-      'page',
-    );
+    expect(await screen.findByTestId('onboarding-wizard')).toBeInTheDocument();
+    expect(screen.queryByTestId('settings-workspace')).not.toBeInTheDocument();
     expect(setDefaultModel).not.toHaveBeenCalled();
+
+    // 点击跳过 -> 标记 onboardingCompleted=true 并留在主工作台
+    fireEvent.click(screen.getByRole('button', { name: '稍后再配，先逛工作台' }));
+    await waitFor(() =>
+      expect(screen.queryByTestId('onboarding-wizard')).not.toBeInTheDocument(),
+    );
+    expect(useSettingsStore.getState().onboardingCompleted).toBe(true);
+    expect(screen.getByTestId('chat-layout')).toBeInTheDocument();
   });
 
-  it('自动打开全页设置后配置非默认 Provider 会 fallback 并返回主工作台', async () => {
-    let settingsState = {
+  it('已完成引导（onboardingCompleted=true）时即使 0 服务商也绝不再弹出 OnboardingWizard，且引导中点备份恢复直达数据设置页', async () => {
+    mockedUseSettings.mockReturnValue({
       settings: {
         defaultModel: 'MiniMax-M2.7',
         setDefaultModel,
       },
       keys: makeKeys([]),
       configuredProviders: new Set<ProviderId>(),
-    };
-    mockedUseSettings.mockImplementation(() => settingsState as never);
+    } as never);
 
-    const { rerender } = render(<App />);
+    useSettingsStore.setState({ onboardingCompleted: true });
+    const { unmount } = render(<App />);
 
-    await waitFor(() =>
-      expect(screen.getByTestId('settings-workspace')).toBeInTheDocument(),
-    );
-
-    settingsState = {
-      settings: {
-        defaultModel: 'MiniMax-M2.7',
-        setDefaultModel,
-      },
-      keys: makeKeys(['anthropic']),
-      configuredProviders: new Set<ProviderId>(['anthropic']),
-    };
-    rerender(<App />);
-
-    await waitFor(() =>
-      expect(setDefaultModel).toHaveBeenCalledWith('claude-opus-4-6'),
-    );
-
-    settingsState = {
-      settings: {
-        defaultModel: 'claude-opus-4-6',
-        setDefaultModel,
-      },
-      keys: makeKeys(['anthropic']),
-      configuredProviders: new Set<ProviderId>(['anthropic']),
-    };
-    rerender(<App />);
-
-    await waitFor(() =>
-      expect(screen.queryByTestId('settings-workspace')).not.toBeInTheDocument(),
-    );
+    expect(screen.queryByTestId('onboarding-wizard')).not.toBeInTheDocument();
     expect(screen.getByTestId('chat-layout')).toBeInTheDocument();
+    unmount();
+
+    // 未完成引导时点击「从备份 JSON 恢复配置」-> 关闭引导并打开 SettingsWorkspace(data)
+    useSettingsStore.setState({ onboardingCompleted: false });
+    render(<App />);
+    expect(await screen.findByTestId('onboarding-wizard')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '从备份 JSON 恢复配置' }));
+
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-workspace')).toHaveAttribute(
+        'data-active-section',
+        'data',
+      ),
+    );
+    expect(screen.queryByTestId('onboarding-wizard')).not.toBeInTheDocument();
+    expect(useSettingsStore.getState().onboardingCompleted).toBe(true);
   });
 
   it('?mode=spotlight 时直接渲染独立 SpotlightApp 窗口', () => {

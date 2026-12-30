@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { MediaGeneration, MediaKind } from '@/types/media';
-import { enrichMediaPromptWithLlm } from '@/lib/media';
+import { enrichMediaPromptWithLlm, type MediaPolishStyle } from '@/lib/media';
 import {
   useCustomProvidersStore,
   type CustomProvider,
@@ -16,7 +16,11 @@ import { useWorkstationStore } from '@/stores/workstation';
 import { isStaticProviderId, makeCustomModelId } from '@/types/providers';
 
 import { MediaArtboardStage } from './MediaArtboardStage';
-import { MediaCapsuleComposer } from './MediaCapsuleComposer';
+import {
+  MediaCapsuleComposer,
+  type GalleryImageOption,
+  type MediaPolishSuggestion,
+} from './MediaCapsuleComposer';
 import { MediaHistoryRail } from './MediaHistoryRail';
 import { MediaLightbox } from './MediaLightbox';
 import {
@@ -93,17 +97,19 @@ function resolveInitialMediaTarget(
 /**
  * Claw 2.0 视觉与媒体创作工作台（现代双栏桌面架构，对齐 Chat Workstation & Cherry Studio Paintings）：
  * - 左侧（248px 可收起侧栏）：生图/生视频分段切换、`+ 新建创作`、三态筛选与 48×48 微缩图横向历史列表
- * - 右侧（flex-1 纯净画布）：52px 静谧顶栏 + 100% 原比例无裁剪展台 + 底部居中 max-w-3xl 胶囊创作器与 Popover 参数栏
+ * - 右侧（flex-1 纯净画布）：52px 静谧顶栏 + 100% 原比例无裁剪展台 + 底部居中 max-w-3xl 智能剪贴板胶囊创作器
  */
 export function MediaStudioView() {
   const items = useMediaStore((s) => s.items);
   const activeTab = useMediaStore((s) => s.activeTab);
   const selectedItemId = useMediaStore((s) => s.selectedItemId);
   const handoffFirstFrame = useMediaStore((s) => s.handoffFirstFrame);
+  const handoffImageReference = useMediaStore((s) => s.handoffImageReference);
   const storeError = useMediaStore((s) => s.error);
   const setActiveTab = useMediaStore((s) => s.setActiveTab);
   const setSelectedItemId = useMediaStore((s) => s.setSelectedItemId);
   const clearHandoff = useMediaStore((s) => s.clearHandoff);
+  const clearImageHandoff = useMediaStore((s) => s.clearImageHandoff);
   const handoffImageToVideo = useMediaStore((s) => s.handoffImageToVideo);
   const createImage = useMediaStore((s) => s.createImage);
   const createVideo = useMediaStore((s) => s.createVideo);
@@ -200,6 +206,15 @@ export function MediaStudioView() {
   const [videoDurationSecs, setVideoDurationSecs] = useState<number>(5);
   const [videoResolution, setVideoResolution] = useState<string>('1080p');
 
+  // Non-destructive AI Polish state
+  const [polishStyle, setPolishStyle] = useState<MediaPolishStyle>('auto');
+  const [polishSuggestion, setPolishSuggestion] =
+    useState<MediaPolishSuggestion | null>(null);
+  const [undoPolishState, setUndoPolishState] = useState<{
+    kind: MediaKind;
+    prompt: string;
+  } | null>(null);
+
   // Layout & shared UI state
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [railMounted, setRailMounted] = useState(true);
@@ -216,12 +231,24 @@ export function MediaStudioView() {
   const [lightboxItemId, setLightboxItemId] = useState<string | null>(null);
 
   const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const focusRafRef = useRef<number | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const pollingInFlightRef = useRef<Set<string>>(new Set());
   const pollStartedAtRef = useRef<Map<string, number>>(new Map());
 
   const focusPromptTextarea = useCallback(() => {
-    window.requestAnimationFrame(() => {
+    if (focusRafRef.current !== null) {
+      window.cancelAnimationFrame(focusRafRef.current);
+    }
+    focusRafRef.current = window.requestAnimationFrame(() => {
+      focusRafRef.current = null;
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        active.closest('[data-slot="popover-content"], [role="dialog"]')
+      ) {
+        return;
+      }
       promptTextareaRef.current?.focus();
     });
   }, []);
@@ -239,6 +266,9 @@ export function MediaStudioView() {
 
   useEffect(() => {
     return () => {
+      if (focusRafRef.current !== null) {
+        window.cancelAnimationFrame(focusRafRef.current);
+      }
       if (noticeTimerRef.current !== null) {
         window.clearTimeout(noticeTimerRef.current);
       }
@@ -450,6 +480,29 @@ export function MediaStudioView() {
     focusPromptTextarea();
   }, [handoffFirstFrame, clearHandoff, focusPromptTextarea, setSelectedItemId]);
 
+  // 接收来自对话等入口的「转去 AI 图生图」参考图数据
+  useEffect(() => {
+    if (!handoffImageReference?.url) return;
+    setActiveTab('image');
+    setSourceImageDataUrl(handoffImageReference.url);
+    if (handoffImageReference.prompt) {
+      setImagePrompt(handoffImageReference.prompt);
+    }
+    setIsDraftBlank(true);
+    setSelectedItemId(null);
+    setFormError(null);
+    clearImageHandoff();
+    showNotice('已载入参考图，进入 AI 图生图工作台');
+    focusPromptTextarea();
+  }, [
+    handoffImageReference,
+    clearImageHandoff,
+    focusPromptTextarea,
+    setActiveTab,
+    setSelectedItemId,
+    showNotice,
+  ]);
+
   // 监听排队/渲染中的视频任务，每 2 秒自动轮询（支持手动暂停与超时自动暂停提醒）
   const activeVideoIdsKey = useMemo(
     () =>
@@ -530,6 +583,25 @@ export function MediaStudioView() {
     () => items.filter((item) => item.kind === 'video'),
     [items],
   );
+
+  const recentGalleryImages = useMemo<GalleryImageOption[]>(() => {
+    const result: GalleryImageOption[] = [];
+    for (const item of imageItems) {
+      if (item.status !== 'succeeded') continue;
+      const url = item.outputUrls[0] ?? item.thumbnailUrl;
+      if (!url) continue;
+      result.push({
+        id: item.id,
+        url,
+        prompt: item.prompt,
+        model: item.model,
+        aspectRatio: item.aspectRatio,
+      });
+      if (result.length >= 12) break;
+    }
+    return result;
+  }, [imageItems]);
+
   const filteredImages = useMemo(
     () => imageItems.filter((item) => matchesFilter(item, statusFilter)),
     [imageItems, statusFilter],
@@ -623,6 +695,7 @@ export function MediaStudioView() {
     setIsDraftBlank(true);
     setSelectedItemId(null);
     setFormError(null);
+    setUndoPolishState(null);
     promptTextareaRef.current?.focus();
     focusPromptTextarea();
   }, [focusPromptTextarea, setSelectedItemId]);
@@ -636,6 +709,8 @@ export function MediaStudioView() {
   );
 
   const handleSubmit = useCallback(async () => {
+    setPolishSuggestion(null);
+    setUndoPolishState(null);
     if (activeTab === 'image') {
       const trimmedPrompt = imagePrompt.trim();
       if (!trimmedPrompt) {
@@ -788,6 +863,20 @@ export function MediaStudioView() {
     [focusPromptTextarea, setActiveTab, showNotice],
   );
 
+  const handleFillPromptToComposer = useCallback(
+    (promptText: string) => {
+      if (activeTab === 'image') {
+        setImagePrompt(promptText);
+      } else {
+        setVideoPrompt(promptText);
+      }
+      setFormError(null);
+      showNotice('已将提示词填入编辑框');
+      focusPromptTextarea();
+    },
+    [activeTab, focusPromptTextarea, showNotice],
+  );
+
   const handleHandoffToVideo = useCallback(
     (url: string, promptText: string) => {
       handoffImageToVideo(url, promptText);
@@ -795,6 +884,21 @@ export function MediaStudioView() {
     },
     [handoffImageToVideo, showNotice],
   );
+
+  const handleHandoffToVideoFrame = useCallback(
+    (dataUrl: string) => {
+      handoffImageToVideo(dataUrl, imagePrompt.trim() || undefined);
+      showNotice('已载入首帧参考图，进入 AI 视频工作台');
+    },
+    [handoffImageToVideo, imagePrompt, showNotice],
+  );
+
+  const handleSwapVideoFrames = useCallback(() => {
+    setFirstFrameDataUrl(lastFrameDataUrl);
+    setLastFrameDataUrl(firstFrameDataUrl);
+    setFirstFrameFromImageStudio(false);
+    showNotice('已互换首帧与尾帧参考图');
+  }, [firstFrameDataUrl, lastFrameDataUrl, showNotice]);
 
   const handleUseAsReference = useCallback(
     (url: string) => {
@@ -955,40 +1059,116 @@ export function MediaStudioView() {
     [pollVideo, showNotice],
   );
 
-  const handlePolish = useCallback(async () => {
-    if (polishingKind !== null) return;
-    const targetTab = activeTab;
-    const rawPrompt = targetTab === 'image' ? imagePrompt : videoPrompt;
-    setFormError(null);
-    setPolishingKind(targetTab);
-    try {
-      const result = await enrichMediaPromptWithLlm(rawPrompt, targetTab);
-      if (targetTab === 'image') {
-        setImagePrompt(result.prompt);
-      } else {
-        setVideoPrompt(result.prompt);
+  const handlePolish = useCallback(
+    async (styleOverride?: MediaPolishStyle) => {
+      if (polishingKind !== null) return;
+      const targetTab = activeTab;
+      const chosenStyle = styleOverride ?? polishStyle;
+      const rawPrompt = targetTab === 'image' ? imagePrompt : videoPrompt;
+      setFormError(null);
+      setPolishingKind(targetTab);
+      try {
+        const result = await enrichMediaPromptWithLlm(
+          rawPrompt,
+          targetTab,
+          chosenStyle,
+        );
+        setPolishSuggestion({
+          kind: targetTab,
+          style: chosenStyle,
+          prompt: result.prompt,
+          usedLlm: result.usedLlm,
+          originalPrompt: rawPrompt,
+        });
+      } catch {
+        const fallbackPrompt =
+          targetTab === 'image'
+            ? enrichImagePrompt(rawPrompt)
+            : enrichVideoPrompt(rawPrompt);
+        setPolishSuggestion({
+          kind: targetTab,
+          style: chosenStyle,
+          prompt: fallbackPrompt,
+          usedLlm: false,
+          originalPrompt: rawPrompt,
+        });
+      } finally {
+        setPolishingKind((prev) => (prev === targetTab ? null : prev));
       }
-      showNotice(
-        result.usedLlm
-          ? '已由模型润色提示词'
-          : '未检测到可用文本模型，已使用本地规则润色提示词',
-      );
-    } catch {
-      const fallbackPrompt =
-        targetTab === 'image'
-          ? enrichImagePrompt(rawPrompt)
-          : enrichVideoPrompt(rawPrompt);
-      if (targetTab === 'image') {
-        setImagePrompt(fallbackPrompt);
-      } else {
-        setVideoPrompt(fallbackPrompt);
-      }
-      showNotice('模型润色暂不可用，已使用本地规则润色提示词');
-    } finally {
-      setPolishingKind((prev) => (prev === targetTab ? null : prev));
-      focusPromptTextarea();
+    },
+    [activeTab, imagePrompt, polishStyle, polishingKind, videoPrompt],
+  );
+
+  const handleAcceptPolish = useCallback(() => {
+    if (!polishSuggestion || polishSuggestion.kind !== activeTab) return;
+    const currentPrompt = activeTab === 'image' ? imagePrompt : videoPrompt;
+    setUndoPolishState({ kind: activeTab, prompt: currentPrompt });
+    if (activeTab === 'image') {
+      setImagePrompt(polishSuggestion.prompt);
+    } else {
+      setVideoPrompt(polishSuggestion.prompt);
     }
-  }, [activeTab, focusPromptTextarea, imagePrompt, polishingKind, showNotice, videoPrompt]);
+    const usedLlm = polishSuggestion.usedLlm;
+    setPolishSuggestion(null);
+    showNotice(usedLlm ? '已由模型润色提示词' : '已采用本地规则润色提示词');
+    focusPromptTextarea();
+  }, [
+    activeTab,
+    focusPromptTextarea,
+    imagePrompt,
+    polishSuggestion,
+    showNotice,
+    videoPrompt,
+  ]);
+
+  const handleAppendPolish = useCallback(() => {
+    if (!polishSuggestion || polishSuggestion.kind !== activeTab) return;
+    const currentPrompt = activeTab === 'image' ? imagePrompt : videoPrompt;
+    setUndoPolishState({ kind: activeTab, prompt: currentPrompt });
+    const base = currentPrompt.trim();
+    const merged = base
+      ? base.includes('\n')
+        ? `${base}\n${polishSuggestion.prompt}`
+        : `${base.replace(/[，,。.!！]+$/, '')}，${polishSuggestion.prompt}`
+      : polishSuggestion.prompt;
+    if (activeTab === 'image') {
+      setImagePrompt(merged);
+    } else {
+      setVideoPrompt(merged);
+    }
+    setPolishSuggestion(null);
+    showNotice('已追加润色细节到提示词');
+    focusPromptTextarea();
+  }, [
+    activeTab,
+    focusPromptTextarea,
+    imagePrompt,
+    polishSuggestion,
+    showNotice,
+    videoPrompt,
+  ]);
+
+  const handleRetryPolish = useCallback(() => {
+    if (!polishSuggestion) return;
+    void handlePolish(polishSuggestion.style);
+  }, [handlePolish, polishSuggestion]);
+
+  const handleDismissPolish = useCallback(() => {
+    setPolishSuggestion(null);
+    focusPromptTextarea();
+  }, [focusPromptTextarea]);
+
+  const handleUndoPolish = useCallback(() => {
+    if (!undoPolishState || undoPolishState.kind !== activeTab) return;
+    if (activeTab === 'image') {
+      setImagePrompt(undoPolishState.prompt);
+    } else {
+      setVideoPrompt(undoPolishState.prompt);
+    }
+    setUndoPolishState(null);
+    showNotice('已撤销润色并恢复原提示词');
+    focusPromptTextarea();
+  }, [activeTab, focusPromptTextarea, showNotice, undoPolishState]);
 
   const handleToggleCameraMotion = useCallback(
     (motion: string) => {
@@ -1066,6 +1246,7 @@ export function MediaStudioView() {
           onHandoffToVideo={handleHandoffToVideo}
           onUseAsReference={handleUseAsReference}
           onReuseParams={handleReuseParams}
+          onFillPromptToComposer={handleFillPromptToComposer}
           onRetryItem={handleRetryFailedItem}
           onPollVideo={async (id) => {
             await pollVideo(id);
@@ -1085,6 +1266,7 @@ export function MediaStudioView() {
           enabledCustomProviders={enabledCustomProviders}
           providerCustomModels={providerCustomModels}
           providerHiddenModels={providerHiddenModels}
+          recentGalleryImages={recentGalleryImages}
           visibleError={visibleError}
           formError={formError}
           notice={notice}
@@ -1093,13 +1275,25 @@ export function MediaStudioView() {
           }}
           onDismissFormError={() => setFormError(null)}
           onFormError={setFormError}
+          onNotice={showNotice}
           prompt={activeTab === 'image' ? imagePrompt : videoPrompt}
           onChangePrompt={(val) => {
             if (activeTab === 'image') setImagePrompt(val);
             else setVideoPrompt(val);
             if (formError) setFormError(null);
           }}
+          polishStyle={polishStyle}
+          onChangePolishStyle={setPolishStyle}
           onPolish={handlePolish}
+          polishSuggestion={polishSuggestion}
+          onAcceptPolish={handleAcceptPolish}
+          onAppendPolish={handleAppendPolish}
+          onRetryPolish={handleRetryPolish}
+          onDismissPolish={handleDismissPolish}
+          canUndoPolish={
+            Boolean(undoPolishState && undoPolishState.kind === activeTab)
+          }
+          onUndoPolish={handleUndoPolish}
           onSubmit={handleSubmit}
           imageProvider={imageProvider}
           imageModel={imageModel}
@@ -1150,6 +1344,7 @@ export function MediaStudioView() {
           onChangeNegativePrompt={setNegativePrompt}
           onChangeSourceImage={setSourceImageDataUrl}
           onChangeStrength={setStrength}
+          onHandoffToVideoFrame={handleHandoffToVideoFrame}
           videoProvider={videoProvider}
           videoModel={videoModel}
           videoAspectRatio={videoAspectRatio}
@@ -1203,6 +1398,7 @@ export function MediaStudioView() {
             setFirstFrameFromImageStudio(false);
           }}
           onChangeLastFrame={setLastFrameDataUrl}
+          onSwapVideoFrames={handleSwapVideoFrames}
         />
       </main>
 

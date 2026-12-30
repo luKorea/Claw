@@ -7,10 +7,14 @@ import {
   Minimize2Icon,
   PanelLeftOpenIcon,
   PanelRightIcon,
+  PlusIcon,
   SearchIcon,
+  Share2Icon,
   ShieldAlertIcon,
   ShieldCheckIcon,
   ShieldIcon,
+  TagIcon,
+  XIcon,
   ZapIcon,
 } from 'lucide-react';
 
@@ -26,11 +30,26 @@ import { useSettingsStore } from '@/stores/settings';
 import { useWorkspacesStore } from '@/stores/workspaces';
 import { useWorkstationStore } from '@/stores/workstation';
 import { formatCompactTokens, getContextUsageSummary } from '@/lib/compaction';
+import {
+  OPEN_EXPORT_DIALOG_EVENT,
+  type ConversationExportFormat,
+  type OpenExportDialogDetail,
+} from '@/lib/conversation-export';
+import {
+  MAX_TAGS_PER_CONVERSATION,
+  PRESET_CONVERSATION_TAGS,
+  addConversationTag,
+  getTagToneClass,
+  parseConversationTags,
+  serializeConversationTags,
+  toggleConversationTag,
+} from '@/lib/conversation-tags';
 import { formatModelDisplayLabel } from '@/lib/model-routing';
 import { cn } from '@/lib/utils';
 import { isCustomProviderId, type ModelInfo } from '@/types/providers';
 import type { ApprovalMode } from '@/types/workstation';
 
+import { ExportShareDialog } from '@/components/chat/ExportShareDialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
@@ -199,11 +218,71 @@ export function ChatHeader({
   const [agentOpen, setAgentOpen] = useState(false);
   const [approvalOpen, setApprovalOpen] = useState(false);
   const [contextOpen, setContextOpen] = useState(false);
+  const [tagsOpen, setTagsOpen] = useState(false);
+  const [customTagInput, setCustomTagInput] = useState('');
+  const [tagHint, setTagHint] = useState<string | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportFocusMessageId, setExportFocusMessageId] = useState<string | null>(null);
+  const [exportDefaultFormat, setExportDefaultFormat] =
+    useState<ConversationExportFormat>('image');
   const [compacting, setCompacting] = useState(false);
+
+  const currentTags = useMemo(
+    () => parseConversationTags(current?.tags),
+    [current?.tags],
+  );
+  const customOnlyTags = useMemo(() => {
+    const presetSet = new Set<string>(PRESET_CONVERSATION_TAGS);
+    return currentTags.filter((tag) => !presetSet.has(tag));
+  }, [currentTags]);
+
+  // 监听来自 MessageItem / ConversationList 的跨组件导出弹窗触发事件
+  useEffect(() => {
+    const handleOpenExportEvent = (event: Event) => {
+      const detail = (event as CustomEvent<OpenExportDialogDetail | undefined>).detail;
+      setExportFocusMessageId(detail?.messageId ?? null);
+      setExportDefaultFormat(detail?.defaultFormat ?? 'image');
+      setExportOpen(true);
+    };
+    window.addEventListener(OPEN_EXPORT_DIALOG_EVENT, handleOpenExportEvent);
+    return () => {
+      window.removeEventListener(OPEN_EXPORT_DIALOG_EVENT, handleOpenExportEvent);
+    };
+  }, []);
 
   const update = async (patch: Parameters<typeof conv.update>[0]) => {
     if (!current) return;
     await conv.update(patch);
+  };
+
+  const handleToggleTag = async (tag: string) => {
+    if (!current) return;
+    const isAlreadySelected = currentTags.some(
+      (item) => item.toLocaleLowerCase() === tag.toLocaleLowerCase(),
+    );
+    if (!isAlreadySelected && currentTags.length >= MAX_TAGS_PER_CONVERSATION) {
+      setTagHint(`每个会话最多添加 ${MAX_TAGS_PER_CONVERSATION} 个标签`);
+      return;
+    }
+    setTagHint(null);
+    const nextTags = toggleConversationTag(currentTags, tag);
+    await update({ id: current.id, tags: serializeConversationTags(nextTags) });
+  };
+
+  const handleAddCustomTag = async () => {
+    if (!current) return;
+    const res = addConversationTag(currentTags, customTagInput);
+    if (!res.added) {
+      if (res.reason === 'duplicate') {
+        setTagHint('该标签已存在');
+      } else if (res.reason === 'limit') {
+        setTagHint(`每个会话最多添加 ${MAX_TAGS_PER_CONVERSATION} 个标签`);
+      }
+      return;
+    }
+    setCustomTagInput('');
+    setTagHint(null);
+    await update({ id: current.id, tags: serializeConversationTags(res.tags) });
   };
 
   const contextUsage = useMemo(
@@ -267,6 +346,7 @@ export function ChatHeader({
   const isWarn = !isDanger && contextUsage.usageRatio >= 0.65;
 
   return (
+    <>
     <header className="@container flex h-[52px] min-w-0 shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-background/90 px-3 backdrop-blur-sm @[520px]:gap-3 @[520px]:px-4">
       {/* 左侧：内联模型切换 + 极细分割线 + Agent 角色 + 静默会话标题 */}
       <div className="flex min-w-0 flex-1 items-center gap-1.5 @[520px]:gap-2">
@@ -429,8 +509,170 @@ export function ChatHeader({
         )}
       </div>
 
-      {/* 右侧：静默审批模式 + 上下文占比 Popover + 右侧工作画布开关 */}
+      {/* 右侧：静默审批模式 + 会话标签 + 导出分享 + 上下文占比 Popover + 右侧工作画布开关 */}
       <div className="flex shrink-0 items-center gap-1 @[520px]:gap-1.5">
+        {/* 会话标签 Popover */}
+        <Popover
+          open={tagsOpen}
+          onOpenChange={(nextOpen) => {
+            setTagsOpen(nextOpen);
+            if (!nextOpen) {
+              setCustomTagInput('');
+              setTagHint(null);
+            }
+          }}
+        >
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              data-testid="chat-tags-trigger"
+              aria-label="管理会话标签"
+              title={
+                currentTags.length > 0
+                  ? `会话标签：${currentTags.join('、')}`
+                  : '管理会话标签'
+              }
+              disabled={!current}
+              className={cn(
+                'claw-press inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border px-1.5 text-xs font-medium transition-all duration-180 ease-[cubic-bezier(0.16,1,0.3,1)] disabled:pointer-events-none disabled:opacity-45 @[520px]:px-2',
+                tagsOpen || currentTags.length > 0
+                  ? 'border-border bg-muted/65 text-foreground'
+                  : 'border-border/80 bg-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+              )}
+            >
+              <TagIcon className="size-3 shrink-0" />
+              <span className="hidden whitespace-nowrap @[680px]:inline">标签</span>
+              {currentTags.length > 0 && (
+                <span className="tabular-nums inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary/15 px-1 text-[10px] font-semibold text-accent-foreground">
+                  {currentTags.length}
+                </span>
+              )}
+            </button>
+          </PopoverTrigger>
+          <PopoverContent align="end" className="w-72 space-y-2.5 p-3">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-foreground">会话标签</span>
+              <span className="tabular-nums text-[11px] text-muted-foreground">
+                {currentTags.length} / {MAX_TAGS_PER_CONVERSATION}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {PRESET_CONVERSATION_TAGS.map((tag) => {
+                const active = currentTags.includes(tag);
+                return (
+                  <button
+                    key={tag}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => void handleToggleTag(tag)}
+                    className={cn(
+                      'claw-press inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-all',
+                      active
+                        ? getTagToneClass(tag)
+                        : 'border-border/75 bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+                    )}
+                  >
+                    {active && <CheckIcon className="size-2.5 shrink-0" />}
+                    <span>{tag}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {customOnlyTags.length > 0 && (
+              <div className="space-y-1 border-t border-border/60 pt-2">
+                <div className="text-[10px] font-medium text-muted-foreground">
+                  自定义标签
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {customOnlyTags.map((tag) => (
+                    <span
+                      key={tag}
+                      className={cn(
+                        'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium',
+                        getTagToneClass(tag),
+                      )}
+                    >
+                      <span>{tag}</span>
+                      <button
+                        type="button"
+                        aria-label={`移除标签 ${tag}`}
+                        onClick={() => void handleToggleTag(tag)}
+                        className="rounded-sm opacity-75 transition-opacity hover:opacity-100"
+                      >
+                        <XIcon className="size-2.5" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center gap-1.5 border-t border-border/60 pt-2">
+              <Input
+                value={customTagInput}
+                onChange={(e) => {
+                  setCustomTagInput(e.target.value);
+                  if (tagHint) setTagHint(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void handleAddCustomTag();
+                  }
+                }}
+                placeholder="输入自定义标签，回车添加"
+                aria-label="输入自定义标签"
+                maxLength={24}
+                className="h-7 flex-1 text-xs"
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                aria-label="添加自定义标签"
+                disabled={!customTagInput.trim()}
+                onClick={() => void handleAddCustomTag()}
+                className="h-7 px-2 text-xs"
+              >
+                <PlusIcon className="size-3.5" />
+              </Button>
+            </div>
+
+            {tagHint && (
+              <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                {tagHint}
+              </p>
+            )}
+          </PopoverContent>
+        </Popover>
+
+        {/* 导出 / 分享当前会话按钮 */}
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              data-testid="chat-export-trigger"
+              aria-label="导出或分享当前会话"
+              onClick={() => {
+                setExportFocusMessageId(null);
+                setExportDefaultFormat('image');
+                setExportOpen(true);
+              }}
+              className="claw-press h-7 shrink-0 gap-1 rounded-lg border border-border/80 px-1.5 text-xs text-muted-foreground transition-all duration-180 ease-[cubic-bezier(0.16,1,0.3,1)] hover:bg-muted/60 hover:text-foreground @[520px]:px-2"
+            >
+              <Share2Icon className="size-3 shrink-0" />
+              <span className="hidden whitespace-nowrap @[680px]:inline">
+                导出
+              </span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>导出或分享当前会话（长图 / MD / HTML）</TooltipContent>
+        </Tooltip>
+
         {/* 审批策略 Pill（仅全自动显示温和琥珀提醒，其余保持静默中性） */}
         <Popover open={approvalOpen} onOpenChange={setApprovalOpen}>
           <PopoverTrigger asChild>
@@ -628,6 +870,17 @@ export function ChatHeader({
         </Tooltip>
       </div>
     </header>
+
+    <ExportShareDialog
+      open={exportOpen}
+      onOpenChange={setExportOpen}
+      title={current?.title || '未命名会话'}
+      model={model}
+      messages={messages}
+      focusMessageId={exportFocusMessageId}
+      defaultFormat={exportDefaultFormat}
+    />
+    </>
   );
 }
 

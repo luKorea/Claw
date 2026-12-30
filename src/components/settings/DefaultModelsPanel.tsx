@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import {
   ArrowRightIcon,
   BotIcon,
@@ -6,6 +6,10 @@ import {
   FilmIcon,
   ImageIcon,
   LanguagesIcon,
+  Loader2Icon,
+  MicIcon,
+  Volume2Icon,
+  VolumeXIcon,
   ZapIcon,
 } from 'lucide-react';
 
@@ -15,12 +19,29 @@ import {
   useSettingsStore,
 } from '@/stores/settings';
 import { useCustomProvidersStore } from '@/stores/customProviders';
+import { useModelsStore } from '@/stores/models';
+import { useProviderKeysStore } from '@/stores/providerKeys';
 import { inferModelModality } from '@/components/settings/providerCatalog';
 import { useConversations } from '@/hooks/useConversations';
 import {
   resolveAvailableModelId,
   useAvailableModels,
 } from '@/hooks/useAvailableModels';
+import {
+  clampVoiceSpeed,
+  DEFAULT_VOICE_TTS_MODEL,
+  discoverVoiceSttModels,
+  getTtsState,
+  MAX_VOICE_TTS_SPEED,
+  MIN_VOICE_TTS_SPEED,
+  resolveVoiceSttTarget,
+  speakMessageText,
+  stopSpeaking,
+  subscribeTtsState,
+  VOICE_STT_MODEL_PRESETS,
+  VOICE_TTS_MODEL_PRESETS,
+  VOICE_TTS_VOICES,
+} from '@/lib/voice';
 import { DEFAULT_THINKING_BUDGET } from '@/types/claude';
 import {
   PRESET_IMAGE_MODELS,
@@ -53,6 +74,11 @@ const THINKING_BUDGET_PRESETS = [
   { label: '16k', value: 16384, hint: '深度分析' },
   { label: '32k', value: 32768, hint: '复杂架构' },
 ] as const;
+
+const VOICE_PREVIEW_MESSAGE_ID = 'settings-voice-preview';
+const VOICE_PREVIEW_SAMPLE_TEXT =
+  '你好，我是 Claw 智能助手。当前语音朗读清晰自然，你可以随时调整语速或切换音色。';
+const VOICE_SPEED_PRESETS = [0.75, 1, 1.25, 1.5, 1.75] as const;
 
 interface CustomRelayMediaModel {
   id: string;
@@ -287,8 +313,121 @@ export function DefaultModelsPanel({
   const setDefaultThinkingBudget = useSettingsStore(
     (s) => s.setDefaultThinkingBudget,
   );
+  const voiceSttModel = useSettingsStore((s) => s.voiceSttModel);
+  const setVoiceSttModel = useSettingsStore((s) => s.setVoiceSttModel);
+  const voiceTtsEngine = useSettingsStore((s) => s.voiceTtsEngine);
+  const setVoiceTtsEngine = useSettingsStore((s) => s.setVoiceTtsEngine);
+  const voiceTtsModel = useSettingsStore((s) => s.voiceTtsModel);
+  const setVoiceTtsModel = useSettingsStore((s) => s.setVoiceTtsModel);
+  const voiceTtsVoice = useSettingsStore((s) => s.voiceTtsVoice);
+  const setVoiceTtsVoice = useSettingsStore((s) => s.setVoiceTtsVoice);
+  const voiceTtsSpeed = useSettingsStore((s) => s.voiceTtsSpeed);
+  const setVoiceTtsSpeed = useSettingsStore((s) => s.setVoiceTtsSpeed);
   const disabledProviders = useSettingsStore((s) => s.disabledProviders);
+  const providerCustomModels = useSettingsStore((s) => s.providerCustomModels);
   const customProviders = useCustomProvidersStore((s) => s.providers);
+  const providerKeys = useProviderKeysStore((s) => s.keys);
+  const dynamicModelsByProvider = useModelsStore((s) => s.byProvider);
+
+  const ttsState = useSyncExternalStore(
+    subscribeTtsState,
+    getTtsState,
+    getTtsState,
+  );
+  const isVoicePreviewActive =
+    ttsState.messageId === VOICE_PREVIEW_MESSAGE_ID &&
+    (ttsState.status === 'speaking' || ttsState.status === 'loading');
+  const isVoicePreviewLoading =
+    ttsState.messageId === VOICE_PREVIEW_MESSAGE_ID &&
+    ttsState.status === 'loading';
+  const voicePreviewFeedback =
+    ttsState.messageId === VOICE_PREVIEW_MESSAGE_ID
+      ? ttsState.error || ttsState.notice
+      : null;
+
+  const [sttDraft, setSttDraft] = useState(voiceSttModel);
+  const [ttsModelDraft, setTtsModelDraft] = useState(voiceTtsModel);
+
+  useEffect(() => {
+    setSttDraft(voiceSttModel);
+  }, [voiceSttModel]);
+
+  useEffect(() => {
+    setTtsModelDraft(voiceTtsModel);
+  }, [voiceTtsModel]);
+
+  const discoveredSttModels = useMemo(() => {
+    void disabledProviders;
+    void providerCustomModels;
+    void customProviders;
+    void providerKeys;
+    void dynamicModelsByProvider;
+    return discoverVoiceSttModels();
+  }, [
+    customProviders,
+    disabledProviders,
+    dynamicModelsByProvider,
+    providerCustomModels,
+    providerKeys,
+  ]);
+
+  const resolvedSttTarget = useMemo(() => {
+    void voiceSttModel;
+    void disabledProviders;
+    void providerCustomModels;
+    void customProviders;
+    void providerKeys;
+    void dynamicModelsByProvider;
+    return resolveVoiceSttTarget();
+  }, [
+    customProviders,
+    disabledProviders,
+    dynamicModelsByProvider,
+    providerCustomModels,
+    providerKeys,
+    voiceSttModel,
+  ]);
+
+  const sttQuickOptions = useMemo(() => {
+    const merged: string[] = [...VOICE_STT_MODEL_PRESETS];
+    for (const item of discoveredSttModels) {
+      if (!merged.includes(item.modelId)) {
+        merged.push(item.modelId);
+      }
+    }
+    return merged.slice(0, 6);
+  }, [discoveredSttModels]);
+
+  const commitSttDraft = () => {
+    const trimmed = sttDraft.trim();
+    setSttDraft(trimmed);
+    if (trimmed !== voiceSttModel) {
+      setVoiceSttModel(trimmed);
+    }
+  };
+
+  const commitTtsModelDraft = () => {
+    const trimmed = ttsModelDraft.trim() || DEFAULT_VOICE_TTS_MODEL;
+    setTtsModelDraft(trimmed);
+    if (trimmed !== voiceTtsModel) {
+      setVoiceTtsModel(trimmed);
+    }
+  };
+
+  const effectiveVoiceSpeed = clampVoiceSpeed(voiceTtsSpeed);
+
+  const handleToggleVoicePreview = () => {
+    if (isVoicePreviewActive) {
+      stopSpeaking();
+      return;
+    }
+    void speakMessageText(VOICE_PREVIEW_MESSAGE_ID, VOICE_PREVIEW_SAMPLE_TEXT, {
+      engine: voiceTtsEngine,
+      model: ttsModelDraft.trim() || voiceTtsModel || DEFAULT_VOICE_TTS_MODEL,
+      voice: voiceTtsVoice,
+      speed: effectiveVoiceSpeed,
+    });
+  };
 
   const conv = useConversations();
   const {
@@ -628,6 +767,309 @@ export function DefaultModelsPanel({
           <p className="text-[11px] text-muted-foreground">
             较大的思考预算允许模型进行更深入的链路推演；Anthropic 接口会自动将 max_tokens 放大至至少 2× 预算。
           </p>
+        </div>
+      </section>
+
+      {/* Voice Input (STT) & Speech Playback (TTS) Settings */}
+      <section
+        data-testid="voice-settings-section"
+        className="space-y-4 rounded-xl border bg-card p-5 shadow-2xs transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] hover:border-primary/30 hover:shadow-xs"
+      >
+        <div className="flex items-start justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
+              <MicIcon className="size-4" />
+            </div>
+            <div className="space-y-0.5">
+              <h4 className="text-sm font-semibold">语音输入与朗读</h4>
+              <p className="text-xs text-muted-foreground">
+                配置麦克风转写模型与消息朗读引擎；未配置云端语音时自动无缝降级为系统语音能力。
+              </p>
+            </div>
+          </div>
+          <Button
+            type="button"
+            variant={isVoicePreviewActive ? 'secondary' : 'outline'}
+            size="sm"
+            data-testid="voice-preview-button"
+            className="claw-press shrink-0 gap-1.5"
+            onClick={handleToggleVoicePreview}
+          >
+            {isVoicePreviewLoading ? (
+              <Loader2Icon className="size-3.5 animate-spin" />
+            ) : isVoicePreviewActive ? (
+              <VolumeXIcon className="size-3.5" />
+            ) : (
+              <Volume2Icon className="size-3.5" />
+            )}
+            <span>
+              {isVoicePreviewLoading
+                ? '合成中…'
+                : isVoicePreviewActive
+                  ? '停止试听'
+                  : '试听效果'}
+            </span>
+          </Button>
+        </div>
+
+        {/* STT 模型配置 */}
+        <div className="space-y-2 border-t pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Label htmlFor="voice-stt-model-input" className="text-xs font-medium">
+              语音转写模型 (STT)
+            </Label>
+            <span className="text-[11px] text-muted-foreground">
+              {resolvedSttTarget
+                ? `当前匹配：${resolvedSttTarget.providerLabel} · ${resolvedSttTarget.model}`
+                : '当前将使用系统语音识别'}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Input
+              id="voice-stt-model-input"
+              aria-label="语音转写模型 (STT)"
+              value={sttDraft}
+              placeholder="留空自动匹配 whisper-1 / 中转站语音模型"
+              onChange={(e) => setSttDraft(e.target.value)}
+              onBlur={commitSttDraft}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  commitSttDraft();
+                }
+              }}
+              className="h-8 flex-1 font-mono text-xs"
+            />
+            {sttDraft.trim() !== voiceSttModel && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                className="h-8 shrink-0 px-2.5 text-xs"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={commitSttDraft}
+              >
+                应用
+              </Button>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              aria-pressed={!voiceSttModel}
+              onClick={() => {
+                setSttDraft('');
+                setVoiceSttModel('');
+              }}
+              className={cn(
+                'claw-press rounded-md border px-2 py-1 text-[11px] font-medium transition-colors',
+                !voiceSttModel
+                  ? 'border-primary bg-primary/10 text-primary'
+                  : 'border-border bg-background text-muted-foreground hover:border-primary/35 hover:text-foreground',
+              )}
+            >
+              自动匹配
+            </button>
+            {sttQuickOptions.map((modelId) => {
+              const active = voiceSttModel === modelId;
+              return (
+                <button
+                  key={modelId}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => {
+                    setSttDraft(modelId);
+                    setVoiceSttModel(modelId);
+                  }}
+                  className={cn(
+                    'claw-press rounded-md border px-2 py-1 font-mono text-[11px] transition-colors',
+                    active
+                      ? 'border-primary bg-primary/10 text-primary'
+                      : 'border-border bg-background text-muted-foreground hover:border-primary/35 hover:text-foreground',
+                  )}
+                >
+                  {modelId}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* TTS 引擎切换 */}
+        <div className="space-y-2.5 border-t pt-4">
+          <Label className="text-xs font-medium">消息朗读引擎 (TTS)</Label>
+          <div className="grid grid-cols-1 gap-2 @[500px]:grid-cols-2">
+            <button
+              type="button"
+              aria-pressed={voiceTtsEngine === 'system'}
+              onClick={() => setVoiceTtsEngine('system')}
+              className={cn(
+                'claw-press flex flex-col items-start gap-0.5 rounded-xl border p-3 text-left transition-all',
+                voiceTtsEngine === 'system'
+                  ? 'border-primary bg-primary/8 text-foreground ring-1 ring-primary/20'
+                  : 'border-border bg-background text-muted-foreground hover:border-primary/35 hover:text-foreground',
+              )}
+            >
+              <span className="text-xs font-semibold text-foreground">
+                系统免费语音
+              </span>
+              <span className="text-[11px] text-muted-foreground">
+                零成本离线朗读，自动选择系统自然中文语音包
+              </span>
+            </button>
+
+            <button
+              type="button"
+              aria-pressed={voiceTtsEngine === 'api'}
+              onClick={() => setVoiceTtsEngine('api')}
+              className={cn(
+                'claw-press flex flex-col items-start gap-0.5 rounded-xl border p-3 text-left transition-all',
+                voiceTtsEngine === 'api'
+                  ? 'border-primary bg-primary/8 text-foreground ring-1 ring-primary/20'
+                  : 'border-border bg-background text-muted-foreground hover:border-primary/35 hover:text-foreground',
+              )}
+            >
+              <span className="text-xs font-semibold text-foreground">
+                AI 高清语音
+              </span>
+              <span className="text-[11px] text-muted-foreground">
+                调用 OpenAI / 中转站 TTS 模型，接口不可用时自动降级系统语音
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {/* AI 高清语音模型与音色 */}
+        {voiceTtsEngine === 'api' && (
+          <div className="space-y-3 rounded-xl border border-border/80 bg-surface-subtle/60 p-3.5">
+            <div className="space-y-1.5">
+              <Label htmlFor="voice-tts-model-input" className="text-xs font-medium">
+                TTS 模型
+              </Label>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {VOICE_TTS_MODEL_PRESETS.map((preset) => {
+                  const active = voiceTtsModel === preset;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => {
+                        setTtsModelDraft(preset);
+                        setVoiceTtsModel(preset);
+                      }}
+                      className={cn(
+                        'claw-press rounded-md border px-2 py-1 font-mono text-[11px] transition-colors',
+                        active
+                          ? 'border-primary bg-primary/10 text-primary'
+                          : 'border-border bg-background text-muted-foreground hover:border-primary/35 hover:text-foreground',
+                      )}
+                    >
+                      {preset}
+                    </button>
+                  );
+                })}
+                <Input
+                  id="voice-tts-model-input"
+                  aria-label="TTS 模型"
+                  value={ttsModelDraft}
+                  placeholder="tts-1"
+                  onChange={(e) => setTtsModelDraft(e.target.value)}
+                  onBlur={commitTtsModelDraft}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      commitTtsModelDraft();
+                    }
+                  }}
+                  className="h-7.5 min-w-36 flex-1 font-mono text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs font-medium">音色选择</Label>
+              <div className="grid grid-cols-2 gap-1.5 @[480px]:grid-cols-3">
+                {VOICE_TTS_VOICES.map((voiceOption) => {
+                  const active = voiceTtsVoice === voiceOption.id;
+                  return (
+                    <button
+                      key={voiceOption.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setVoiceTtsVoice(voiceOption.id)}
+                      className={cn(
+                        'claw-press flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors',
+                        active
+                          ? 'border-primary bg-primary/10 text-primary ring-1 ring-primary/20'
+                          : 'border-border bg-background text-foreground hover:border-primary/35 hover:bg-muted/50',
+                      )}
+                    >
+                      <span className="font-mono font-medium">{voiceOption.id}</span>
+                      <span className="text-[10.5px] text-muted-foreground">
+                        {voiceOption.hint}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 语速滑块 */}
+        <div className="space-y-2 border-t pt-4">
+          <div className="flex items-center justify-between gap-2">
+            <Label htmlFor="voice-tts-speed-slider" className="text-xs font-medium">
+              朗读语速
+            </Label>
+            <span className="font-mono text-xs font-medium text-foreground tabular-nums">
+              {effectiveVoiceSpeed.toFixed(2)}x
+            </span>
+          </div>
+          <input
+            id="voice-tts-speed-slider"
+            type="range"
+            aria-label="朗读语速"
+            min={MIN_VOICE_TTS_SPEED}
+            max={MAX_VOICE_TTS_SPEED}
+            step={0.05}
+            value={Math.min(
+              MAX_VOICE_TTS_SPEED,
+              Math.max(MIN_VOICE_TTS_SPEED, effectiveVoiceSpeed),
+            )}
+            onChange={(e) => setVoiceTtsSpeed(clampVoiceSpeed(Number(e.target.value)))}
+            className="h-1.5 w-full cursor-pointer accent-primary"
+          />
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            {VOICE_SPEED_PRESETS.map((speedVal) => {
+              const active = Math.abs(effectiveVoiceSpeed - speedVal) < 0.01;
+              return (
+                <button
+                  key={speedVal}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setVoiceTtsSpeed(speedVal)}
+                  className={cn(
+                    'claw-press rounded-md border px-2 py-0.5 font-mono text-[11px] tabular-nums transition-colors',
+                    active
+                      ? 'border-primary bg-primary/10 text-primary'
+                      : 'border-border bg-background text-muted-foreground hover:border-primary/35 hover:text-foreground',
+                  )}
+                >
+                  {speedVal}x
+                </button>
+              );
+            })}
+          </div>
+          {voicePreviewFeedback && (
+            <p
+              data-testid="voice-preview-feedback"
+              className="rounded-lg bg-muted/70 px-2.5 py-1.5 text-[11px] text-muted-foreground"
+            >
+              {voicePreviewFeedback}
+            </p>
+          )}
         </div>
       </section>
 

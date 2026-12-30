@@ -565,7 +565,7 @@ fn sanitize_error(message: &str, api_key: &str) -> String {
 }
 
 fn build_http_client() -> AppResult<reqwest::Client> {
-    reqwest::Client::builder()
+    crate::util::apply_configured_proxy(reqwest::Client::builder())
         .timeout(Duration::from_secs(MEDIA_REQUEST_TIMEOUT_SECS))
         .user_agent(MEDIA_USER_AGENT)
         .build()

@@ -6,21 +6,40 @@ import {
   PencilIcon,
   PinIcon,
   PinOffIcon,
+  PlusIcon,
   SearchIcon,
+  Share2Icon,
   SquareIcon,
+  TagIcon,
   Trash2Icon,
   XIcon,
 } from 'lucide-react';
 
 import { cancelActiveChatStream } from '@/hooks/useChat';
 import { useConversations } from '@/hooks/useConversations';
+import { dispatchOpenExportDialog } from '@/lib/conversation-export';
+import {
+  PRESET_CONVERSATION_TAGS,
+  addConversationTag,
+  collectConversationTagStats,
+  getTagDotClass,
+  getTagToneClass,
+  parseConversationTags,
+  serializeConversationTags,
+  toggleConversationTag,
+} from '@/lib/conversation-tags';
 import { useChatStore } from '@/stores/chat';
 import type { Conversation } from '@/types/conversation';
 
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Button } from '@/components/ui/button';
@@ -38,6 +57,7 @@ interface DateGroupSection {
 }
 
 const MS_PER_DAY = 86_400_000;
+const MAX_COLLAPSED_FILTER_TAGS = 8;
 
 function groupRegularConversationsByDate(
   conversations: readonly Conversation[],
@@ -87,6 +107,7 @@ function groupRegularConversationsByDate(
 interface ItemProps {
   id: string;
   title: string;
+  tags: string[];
   pinned: boolean;
   active: boolean;
   selectionMode: boolean;
@@ -96,11 +117,14 @@ interface ItemProps {
   onToggleSelected: () => void;
   onTogglePin: () => void;
   onRename: (newTitle: string) => void;
+  onUpdateTags: (nextTags: string[]) => void;
+  onExport: () => void;
   onDelete: () => void;
 }
 
 function ConversationItem({
   title,
+  tags,
   pinned,
   active,
   selectionMode,
@@ -110,19 +134,36 @@ function ConversationItem({
   onToggleSelected,
   onTogglePin,
   onRename,
+  onUpdateTags,
+  onExport,
   onDelete,
 }: ItemProps) {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(title);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [customTagDraft, setCustomTagDraft] = useState('');
+
+  const availableTagChoices = useMemo(() => {
+    const presetSet = new Set<string>(PRESET_CONVERSATION_TAGS);
+    const customTags = tags.filter((tag) => !presetSet.has(tag));
+    return [...PRESET_CONVERSATION_TAGS, ...customTags];
+  }, [tags]);
+
+  const handleAddInlineCustomTag = () => {
+    const res = addConversationTag(tags, customTagDraft);
+    if (!res.added) return;
+    setCustomTagDraft('');
+    onUpdateTags(res.tags);
+  };
 
   return (
     <div
       className={cn(
-        'group/item relative flex h-8.5 w-full min-w-0 items-center gap-1 overflow-hidden rounded-lg px-2 text-sm transition-all duration-180 ease-[cubic-bezier(0.16,1,0.3,1)]',
+        'group/item relative flex w-full min-w-0 items-center gap-1 overflow-hidden rounded-lg border px-2 text-sm transition-all duration-180 ease-[cubic-bezier(0.16,1,0.3,1)]',
+        tags.length > 0 ? 'min-h-[46px] py-1.5' : 'h-8.5',
         active
-          ? 'bg-background font-medium text-foreground shadow-2xs ring-1 ring-border/80 dark:bg-surface-elevated dark:ring-white/10'
-          : 'text-foreground/85 hover:bg-background/75 hover:text-foreground dark:hover:bg-white/[0.05]',
+          ? 'border-border/80 bg-background font-medium text-foreground shadow-2xs dark:border-white/10 dark:bg-surface-elevated'
+          : 'border-transparent text-foreground/85 hover:bg-background/75 hover:text-foreground dark:hover:bg-white/[0.05]',
       )}
     >
       <div
@@ -175,29 +216,52 @@ function ConversationItem({
           type="button"
           onClick={selectionMode ? onToggleSelected : onSelect}
           title={title}
-          className="claw-press flex min-w-0 flex-1 items-center overflow-hidden pr-1 text-left"
+          className="claw-press flex min-w-0 flex-1 flex-col justify-center overflow-hidden pr-1 text-left"
         >
-          {pinned ? (
-            <PinIcon
-              className={cn(
-                'mr-1.5 size-3 shrink-0 transition-colors duration-180',
-                active ? 'text-primary' : 'text-primary/70',
+          <div className="flex w-full min-w-0 items-center">
+            {pinned ? (
+              <PinIcon
+                className={cn(
+                  'mr-1.5 size-3 shrink-0 transition-colors duration-180',
+                  active ? 'text-primary' : 'text-primary/70',
+                )}
+              />
+            ) : (
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'shrink-0 rounded-full bg-primary transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]',
+                  active
+                    ? 'mr-1.5 size-1.5 scale-100 opacity-100'
+                    : 'mr-0 size-0 scale-0 opacity-0',
+                )}
+              />
+            )}
+            <span className="block min-w-0 flex-1 truncate text-[13px] leading-snug">
+              {title}
+            </span>
+          </div>
+          {tags.length > 0 && (
+            <div className="mt-0.5 flex min-w-0 items-center gap-1 overflow-hidden">
+              {tags.slice(0, 2).map((tag) => (
+                <span
+                  key={tag}
+                  data-testid="conversation-row-tag"
+                  className={cn(
+                    'inline-flex max-w-[78px] shrink-0 items-center truncate rounded border px-1 py-0 text-[10px] leading-[15px] font-medium',
+                    getTagToneClass(tag),
+                  )}
+                >
+                  {tag}
+                </span>
+              ))}
+              {tags.length > 2 && (
+                <span className="shrink-0 text-[10px] leading-[15px] text-muted-foreground/75">
+                  +{tags.length - 2}
+                </span>
               )}
-            />
-          ) : (
-            <span
-              aria-hidden="true"
-              className={cn(
-                'shrink-0 rounded-full bg-primary transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]',
-                active
-                  ? 'mr-1.5 size-1.5 scale-100 opacity-100'
-                  : 'mr-0 size-0 scale-0 opacity-0',
-              )}
-            />
+            </div>
           )}
-          <span className="block min-w-0 flex-1 truncate text-[13px] leading-snug">
-            {title}
-          </span>
         </button>
       )}
 
@@ -263,6 +327,71 @@ function ConversationItem({
                 <PencilIcon className="size-3.5" />
                 重命名
               </DropdownMenuItem>
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger className="gap-2">
+                  <TagIcon className="size-3.5" />
+                  管理标签
+                </DropdownMenuSubTrigger>
+                <DropdownMenuSubContent className="w-48 p-1">
+                  {availableTagChoices.map((tag) => {
+                    const checked = tags.includes(tag);
+                    return (
+                      <DropdownMenuCheckboxItem
+                        key={tag}
+                        checked={checked}
+                        onSelect={(event) => {
+                          event.preventDefault();
+                          onUpdateTags(toggleConversationTag(tags, tag));
+                        }}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={cn(
+                            'mr-1.5 inline-block size-1.5 shrink-0 rounded-full',
+                            getTagDotClass(tag),
+                          )}
+                        />
+                        <span className="truncate text-xs">{tag}</span>
+                      </DropdownMenuCheckboxItem>
+                    );
+                  })}
+                  <DropdownMenuSeparator />
+                  <div
+                    className="flex items-center gap-1 p-1"
+                    onKeyDown={(e) => e.stopPropagation()}
+                  >
+                    <input
+                      type="text"
+                      value={customTagDraft}
+                      onChange={(e) => setCustomTagDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        e.stopPropagation();
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          handleAddInlineCustomTag();
+                        }
+                      }}
+                      placeholder="自定义标签…"
+                      aria-label="添加会话自定义标签"
+                      className="h-6 min-w-0 flex-1 rounded border border-border/80 bg-background px-1.5 text-[11px] outline-none focus:border-primary"
+                    />
+                    <button
+                      type="button"
+                      aria-label="确认添加标签"
+                      disabled={!customTagDraft.trim()}
+                      onClick={handleAddInlineCustomTag}
+                      className="flex size-6 shrink-0 items-center justify-center rounded border border-border/80 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
+                    >
+                      <PlusIcon className="size-3" />
+                    </button>
+                  </div>
+                </DropdownMenuSubContent>
+              </DropdownMenuSub>
+              <DropdownMenuItem onSelect={onExport}>
+                <Share2Icon className="size-3.5" />
+                导出 / 分享
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
               <DropdownMenuItem
                 className="text-destructive focus:text-destructive"
                 onSelect={() => setConfirmDeleteOpen(true)}
@@ -296,20 +425,65 @@ export function ConversationList() {
   const isStreaming = useChatStore((s) => s.isStreaming);
   const [confirmSwitchOpen, setConfirmSwitchOpen] = useState(false);
   const [pendingSelect, setPendingSelect] = useState<string | null>(null);
+  const [pendingExportAfterSwitch, setPendingExportAfterSwitch] = useState(false);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [confirmBulkDeleteOpen, setConfirmBulkDeleteOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [selectedTag, setSelectedTag] = useState<string | null>(null);
+  const [tagFilterExpanded, setTagFilterExpanded] = useState(false);
+
+  const tagStats = useMemo(
+    () => collectConversationTagStats(conv.list),
+    [conv.list],
+  );
+
+  const hasOverflowTags = tagStats.length > MAX_COLLAPSED_FILTER_TAGS;
+  const visibleTagStats = useMemo(() => {
+    if (!hasOverflowTags || tagFilterExpanded) return tagStats;
+    const head = tagStats.slice(0, MAX_COLLAPSED_FILTER_TAGS);
+    if (!selectedTag) return head;
+    const selectedKey = selectedTag.toLocaleLowerCase();
+    if (head.some((item) => item.tag.toLocaleLowerCase() === selectedKey)) {
+      return head;
+    }
+    const activeItem = tagStats.find(
+      (item) => item.tag.toLocaleLowerCase() === selectedKey,
+    );
+    return activeItem ? [...head.slice(0, MAX_COLLAPSED_FILTER_TAGS - 1), activeItem] : head;
+  }, [hasOverflowTags, selectedTag, tagFilterExpanded, tagStats]);
+
+  useEffect(() => {
+    if (!selectedTag) return;
+    const stillExists = tagStats.some(
+      (item) => item.tag.toLocaleLowerCase() === selectedTag.toLocaleLowerCase(),
+    );
+    if (!stillExists) {
+      setSelectedTag(null);
+    }
+  }, [selectedTag, tagStats]);
 
   const filteredList = useMemo(() => {
     const q = searchQuery.trim().toLocaleLowerCase();
-    if (!q) return conv.list;
-    return conv.list.filter(
-      (item) =>
+    const targetTagKey = selectedTag?.toLocaleLowerCase() ?? null;
+    if (!q && !targetTagKey) return conv.list;
+
+    return conv.list.filter((item) => {
+      const tags = parseConversationTags(item.tags);
+      if (
+        targetTagKey &&
+        !tags.some((tag) => tag.toLocaleLowerCase() === targetTagKey)
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         item.title.toLocaleLowerCase().includes(q) ||
-        item.model.toLocaleLowerCase().includes(q),
-    );
-  }, [conv.list, searchQuery]);
+        item.model.toLocaleLowerCase().includes(q) ||
+        tags.some((tag) => tag.toLocaleLowerCase().includes(q))
+      );
+    });
+  }, [conv.list, searchQuery, selectedTag]);
 
   const { pinnedList, dateGroups } = useMemo(() => {
     const pinned: Conversation[] = [];
@@ -355,10 +529,26 @@ export function ConversationList() {
   const requestSelect = (id: string) => {
     if (isStreaming) {
       setPendingSelect(id);
+      setPendingExportAfterSwitch(false);
       setConfirmSwitchOpen(true);
       return;
     }
     void conv.selectConversation(id);
+  };
+
+  const requestExport = async (id: string) => {
+    if (conv.currentId === id) {
+      dispatchOpenExportDialog({ defaultFormat: 'image' });
+      return;
+    }
+    if (isStreaming) {
+      setPendingSelect(id);
+      setPendingExportAfterSwitch(true);
+      setConfirmSwitchOpen(true);
+      return;
+    }
+    await conv.selectConversation(id);
+    dispatchOpenExportDialog({ defaultFormat: 'image' });
   };
 
   const toggleSelected = (id: string) => {
@@ -385,6 +575,7 @@ export function ConversationList() {
       key={c.id}
       id={c.id}
       title={c.title}
+      tags={parseConversationTags(c.tags)}
       pinned={c.pinned === 1}
       active={conv.currentId === c.id}
       selectionMode={selectionMode}
@@ -394,6 +585,10 @@ export function ConversationList() {
       onToggleSelected={() => toggleSelected(c.id)}
       onTogglePin={() => void conv.update({ id: c.id, pinned: !(c.pinned === 1) })}
       onRename={(newTitle) => void conv.update({ id: c.id, title: newTitle })}
+      onUpdateTags={(nextTags) =>
+        void conv.update({ id: c.id, tags: serializeConversationTags(nextTags) })
+      }
+      onExport={() => void requestExport(c.id)}
       onDelete={() => void conv.remove(c.id)}
     />
   );
@@ -422,6 +617,71 @@ export function ConversationList() {
             </button>
           )}
         </div>
+
+        {tagStats.length > 0 && (
+          <div
+            data-testid="sidebar-tag-filter"
+            role="group"
+            aria-label="按标签筛选会话"
+            className="flex flex-wrap items-center gap-1"
+          >
+            <button
+              type="button"
+              aria-pressed={selectedTag === null}
+              onClick={() => setSelectedTag(null)}
+              className={cn(
+                'claw-press inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] leading-tight font-medium transition-colors',
+                selectedTag === null
+                  ? 'border-primary/30 bg-primary/12 text-accent-foreground'
+                  : 'border-border/70 bg-background/60 text-muted-foreground hover:bg-background hover:text-foreground',
+              )}
+            >
+              <span>全部</span>
+              <span className="tabular-nums text-[10px] opacity-75">
+                {conv.list.length}
+              </span>
+            </button>
+            {visibleTagStats.map(({ tag, count }) => {
+              const active =
+                selectedTag !== null &&
+                selectedTag.toLocaleLowerCase() === tag.toLocaleLowerCase();
+              return (
+                <button
+                  key={tag}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setSelectedTag(active ? null : tag)}
+                  className={cn(
+                    'claw-press inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] leading-tight font-medium transition-colors',
+                    active
+                      ? getTagToneClass(tag)
+                      : 'border-border/70 bg-background/60 text-muted-foreground hover:bg-background hover:text-foreground',
+                  )}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={cn('size-1.5 shrink-0 rounded-full', getTagDotClass(tag))}
+                  />
+                  <span>{tag}</span>
+                  <span className="tabular-nums text-[10px] opacity-75">{count}</span>
+                </button>
+              );
+            })}
+            {hasOverflowTags && (
+              <button
+                type="button"
+                data-testid="sidebar-tag-filter-toggle"
+                aria-expanded={tagFilterExpanded}
+                onClick={() => setTagFilterExpanded((v) => !v)}
+                className="claw-press inline-flex shrink-0 items-center rounded-full border border-dashed border-border/80 bg-transparent px-2 py-0.5 text-[11px] leading-tight font-medium text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
+              >
+                {tagFilterExpanded
+                  ? '收起'
+                  : `+${tagStats.length - visibleTagStats.length} 更多`}
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="flex items-center gap-1 px-0.5">
           <Button
@@ -468,7 +728,7 @@ export function ConversationList() {
 
       {/* 按时间分组的会话列表（显式覆写 Radix viewport 内层 display:table，保证长标题稳健显示省略号） */}
       <ScrollArea className="min-w-0 flex-1 [&_[data-radix-scroll-area-viewport]>div]:!block [&_[data-radix-scroll-area-viewport]>div]:!min-w-0 [&_[data-radix-scroll-area-viewport]>div]:!w-full">
-        <div className="min-w-0 space-y-3 px-2.5 pb-4">
+        <div className="min-w-0 space-y-3 px-2.5 pt-1 pb-4">
           {filteredList.length === 0 ? (
             <div className="px-2 py-10 text-center text-xs text-muted-foreground">
               没有匹配的会话
@@ -506,15 +766,23 @@ export function ConversationList() {
         open={confirmSwitchOpen}
         onOpenChange={(o) => {
           setConfirmSwitchOpen(o);
-          if (!o) setPendingSelect(null);
+          if (!o) {
+            setPendingSelect(null);
+            setPendingExportAfterSwitch(false);
+          }
         }}
         title="中断当前回复?"
         description="正在生成回复中，切换会话会中断当前回复。继续?"
         confirmText="继续"
         onConfirm={async () => {
           cancelActiveChatStream();
+          const shouldOpenExport = pendingExportAfterSwitch;
           if (pendingSelect) await conv.selectConversation(pendingSelect);
           setPendingSelect(null);
+          setPendingExportAfterSwitch(false);
+          if (shouldOpenExport) {
+            dispatchOpenExportDialog({ defaultFormat: 'image' });
+          }
         }}
       />
 

@@ -57,6 +57,15 @@ export type MessageDensity = 'compact' | 'comfortable';
 /** 发送消息快捷键模式 */
 export type SendShortcutMode = 'enter' | 'mod+enter';
 
+/** 全局网络代理模式 */
+export type NetworkProxyMode = 'system' | 'custom' | 'direct';
+
+/** 语音合成（TTS）引擎 */
+export type VoiceTtsEngine = 'system' | 'api';
+
+/** 云端同步存储提供商 */
+export type CloudSyncProvider = 'webdav' | 's3';
+
 /** 右侧工作画布标签页 */
 export type RightCanvasTab =
   | 'files'

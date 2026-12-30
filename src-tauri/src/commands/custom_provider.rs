@@ -1802,7 +1802,7 @@ async fn stream_custom_inner(
 
     let base_url = validate_custom_base_url(&input.base_url)?;
     // 不设置总时长 timeout（避免推理模型长输出 >120s 被中途掐断），改为建连超时 + 逐块空闲超时
-    let client = reqwest::Client::builder()
+    let client = crate::util::apply_configured_proxy(reqwest::Client::builder())
         .connect_timeout(CUSTOM_PROVIDER_CONNECT_TIMEOUT)
         .build()
         .map_err(|e| AppError::Other(format!("Custom provider client build failed: {e}")))?;
@@ -1988,7 +1988,7 @@ async fn test_custom_provider_chat_protocol(
 ) -> AppResult<CustomProviderChatTestResult> {
     let base_url = validate_custom_base_url(&input.base_url)?;
     let endpoint = chat_endpoint(protocol, &base_url);
-    let client = reqwest::Client::builder()
+    let client = crate::util::apply_configured_proxy(reqwest::Client::builder())
         .timeout(Duration::from_secs(45))
         .build()
         .map_err(|e| AppError::Other(format!("Custom provider client build failed: {e}")))?;
@@ -2126,7 +2126,7 @@ async fn list_custom_provider_models_inner(
 
     let base_url = validate_custom_base_url(&input.base_url)?;
     let urls = models_endpoints(input.protocol, &base_url);
-    let client = reqwest::Client::builder()
+    let client = crate::util::apply_configured_proxy(reqwest::Client::builder())
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| AppError::Other(format!("Custom provider client build failed: {e}")))?;

@@ -62,7 +62,7 @@ pub async fn list_provider_models(provider: String, api_key: String) -> AppResul
     let normalized_key = normalize_openai_api_key(&api_key);
     log::info!("[models] GET {}", url);
 
-    let client = reqwest::Client::builder()
+    let client = crate::util::apply_configured_proxy(reqwest::Client::builder())
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .map_err(|e| AppError::Other(format!("reqwest client build: {e}")))?;

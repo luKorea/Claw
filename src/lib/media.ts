@@ -1225,6 +1225,9 @@ export async function saveMediaToDisk(urlOrData: string, suggestedName: string):
   return tauriInvoke<string>('save_media_to_disk', { urlOrData, suggestedName });
 }
 
+/** 媒体提示词 AI 润色风格档位。 */
+export type MediaPolishStyle = 'auto' | 'cinematic' | 'commercial' | 'concept' | 'concise';
+
 const LOCAL_IMAGE_POLISH_SUFFIX =
   '，电影级柔光棚拍布光，精致材质纹理细节，黄金分割克制构图，85mm 光学景深，高动态范围色彩分级，8K 锐利画质';
 const LOCAL_VIDEO_POLISH_SUFFIX =
@@ -1234,21 +1237,143 @@ const DEFAULT_IMAGE_INSPIRATION =
 const DEFAULT_VIDEO_INSPIRATION =
   '黄昏时刻东京涩谷高层玻璃幕墙反射落日余晖，云层与城市车流缓慢流动，电影级 35mm 镜头，冷暖光影对比';
 
-function fallbackLocalEnrichPrompt(raw: string, kind: 'image' | 'video'): string {
+const STYLE_LOCAL_SUFFIXES: Record<
+  Exclude<MediaPolishStyle, 'auto' | 'concise'>,
+  { image: string; video: string }
+> = {
+  cinematic: {
+    image:
+      '，35mm 变形宽银幕电影质感，戏剧性体积光与冷暖光影对比，细腻胶片颗粒，浅景深层次，大师级电影调色',
+    video:
+      '，35mm 变形宽银幕电影运镜，缓慢推进伴随自然物理动态与大气体积光，胶片质感与高动态范围电影调色，24fps 电影节奏',
+  },
+  commercial: {
+    image:
+      '，高端商业广告棚拍柔光，精准材质微距高光与表面肌理，干净克制留白构图，85mm 商业摄影景深，8K 超清锐度',
+    video:
+      '，高端商业广告级微距平顺滑轨运镜，柔和轮廓光掠过产品精致材质，干净极简背景与丝滑高帧率动态呈现',
+  },
+  concept: {
+    image:
+      '，电影级概念原画设计，史诗级宏大空间比例与大气透视，丰富环境叙事细节，极具张力的光影与艺术笔触质感',
+    video:
+      '，史诗级概念艺术动态场景，广角航拍穿越宏伟奇观世界，云雾与光束流动伴随丰富环境动态，强烈视觉张力',
+  },
+};
+
+const STYLE_DEFAULT_INSPIRATIONS: Record<
+  MediaPolishStyle,
+  { image: string; video: string }
+> = {
+  auto: {
+    image: DEFAULT_IMAGE_INSPIRATION,
+    video: DEFAULT_VIDEO_INSPIRATION,
+  },
+  cinematic: {
+    image:
+      '雨夜霓虹街角咖啡馆橱窗，暖钨丝室内灯光穿透潮湿玻璃，35mm 变形宽银幕电影摄影，细腻胶片颗粒与深邃暗部层次',
+    video:
+      '雨夜东京高架桥车流穿梭，镜头沿湿润路面低角度缓慢推进，暖色尾灯与冷青雨雾形成电影级光影反差，35mm 胶片质感',
+  },
+  commercial: {
+    image:
+      '极简哑光黑石台面上的透明磨砂玻璃香水瓶，斜射高光勾勒折射轮廓，高端商业静物棚拍，85mm 浅景深，纯净构图',
+    video:
+      '高端磨砂金属与水晶质感耳机悬浮在极简暗灰棚拍空间，柔和光带沿曲面缓缓扫过，平滑微距环绕运镜，广告级质感',
+  },
+  concept: {
+    image:
+      '悬浮于云海之上的巨型几何生态方舟，晨光穿透多层透明穹顶与瀑布花园，宏大科幻建筑概念原画，大气透视与史诗比例',
+    video:
+      '镜头穿破翻涌云海俯瞰悬浮生态遗迹，瀑布从巨型石环倾泻而下，晨光云影流动，史诗级奇幻概念艺术航拍运镜',
+  },
+  concise: {
+    image: '极简清水混凝土美术馆中庭，斜射晨光，中画幅建筑摄影，冷灰高质感',
+    video: '黄昏城市玻璃幕墙倒映落日与流云，平稳推镜，35mm 电影质感',
+  },
+};
+
+function compactConcisePrompt(raw: string): string {
+  const cleaned = raw
+    .replace(/\r\n|\r|\n/g, '，')
+    .replace(/\s+/g, ' ')
+    .replace(/[，,、;；]+/g, '，')
+    .replace(/^，+|，+$/g, '')
+    .trim();
+  const seen = new Set<string>();
+  const parts: string[] = [];
+  for (const seg of cleaned.split('，')) {
+    const piece = seg.trim();
+    if (!piece) continue;
+    const key = piece.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    parts.push(piece);
+  }
+  const joined = parts.join('，');
+  if (joined.length <= 100) return joined;
+  return joined.slice(0, 100).replace(/[，,、\s]+$/, '');
+}
+
+function fallbackLocalEnrichPrompt(
+  raw: string,
+  kind: 'image' | 'video',
+  style: MediaPolishStyle = 'auto',
+): string {
   const trimmed = raw.trim();
   if (!trimmed) {
-    return kind === 'image' ? DEFAULT_IMAGE_INSPIRATION : DEFAULT_VIDEO_INSPIRATION;
+    return STYLE_DEFAULT_INSPIRATIONS[style][kind];
   }
-  if (kind === 'image') {
-    if (trimmed.includes('电影级柔光棚拍布光') || trimmed.includes('8K 锐利画质')) {
+  if (style === 'concise') {
+    return compactConcisePrompt(trimmed);
+  }
+  if (style === 'auto') {
+    if (kind === 'image') {
+      if (trimmed.includes('电影级柔光棚拍布光') || trimmed.includes('8K 锐利画质')) {
+        return trimmed;
+      }
+      return `${trimmed.replace(/[，,。.!！]+$/, '')}${LOCAL_IMAGE_POLISH_SUFFIX}`;
+    }
+    if (trimmed.includes('35mm 变形宽银幕镜头') || trimmed.includes('稳定 24fps')) {
       return trimmed;
     }
-    return `${trimmed.replace(/[，,。.!！]+$/, '')}${LOCAL_IMAGE_POLISH_SUFFIX}`;
+    return `${trimmed.replace(/[，,。.!！]+$/, '')}${LOCAL_VIDEO_POLISH_SUFFIX}`;
   }
-  if (trimmed.includes('35mm 变形宽银幕镜头') || trimmed.includes('稳定 24fps')) {
+  const suffix = STYLE_LOCAL_SUFFIXES[style][kind];
+  const probe = suffix.slice(1, 10);
+  if (probe && trimmed.includes(probe)) {
     return trimmed;
   }
-  return `${trimmed.replace(/[，,。.!！]+$/, '')}${LOCAL_VIDEO_POLISH_SUFFIX}`;
+  return `${trimmed.replace(/[，,。.!！]+$/, '')}${suffix}`;
+}
+
+function buildMediaPolishSystemPrompt(
+  kind: 'image' | 'video',
+  style: MediaPolishStyle,
+): string {
+  if (style === 'concise') {
+    return kind === 'image'
+      ? '你是 AI 生图提示词精炼专家。请去除用户输入中的冗余口语与重复修饰，保留核心主体、场景、构图、光影与视觉风格关键词，提炼为一段紧凑高效的中文生图提示词。只输出最终提示词正文，不要解释、不加标题或引号，长度控制在 30-80 字。'
+      : '你是 AI 生视频提示词精炼专家。请去除用户输入中的冗余描述，保留核心主体、动作变化、镜头运动与氛围关键词，提炼为一段紧凑高效的中文视频分镜提示词。只输出最终提示词正文，不要解释、不加标题或引号，长度控制在 30-80 字。';
+  }
+  if (style === 'cinematic') {
+    return kind === 'image'
+      ? '你是资深电影摄影指导与 AI 生图提示词专家。请以「电影写实」风格重写用户输入：保留核心主体与意图，强化 35mm/变形宽银幕电影构图、戏剧性体积光影、胶片颗粒、浅景深层次与电影级调色。只输出最终提示词正文，不要解释、不加标题或引号，长度控制在 60-180 字。'
+      : '你是资深电影导演与 AI 生视频分镜专家。请以「电影写实」风格重写用户输入：明确电影机运镜（推/拉/摇/移/环绕）、真实物理动态连续性、戏剧性光影变化与 35mm 胶片质感。只输出最终提示词正文，不要解释、不加标题或引号，长度控制在 60-180 字。';
+  }
+  if (style === 'commercial') {
+    return kind === 'image'
+      ? '你是资深商业广告摄影师与 AI 生图提示词专家。请以「商业摄影」风格重写用户输入：突出高端棚拍布光、精准材质与微距肌理高光、干净高级的背景留白、85mm 光学景深与商业成片质感。只输出最终提示词正文，不要解释、不加标题或引号，长度控制在 60-180 字。'
+      : '你是资深商业广告导演与 AI 生视频提示词专家。请以「商业摄影」风格重写用户输入：强调平滑微距或滑轨运镜、柔和轮廓光对产品材质的勾勒、极简高级场景与丝滑广告级动态节奏。只输出最终提示词正文，不要解释、不加标题或引号，长度控制在 60-180 字。';
+  }
+  if (style === 'concept') {
+    return kind === 'image'
+      ? '你是资深影视游戏概念美术指导与 AI 生图提示词专家。请以「概念原画」风格重写用户输入：强化宏大世界观空间比例、大气透视、叙事性环境细节与极具张力的艺术光影质感。只输出最终提示词正文，不要解释、不加标题或引号，长度控制在 60-180 字。'
+      : '你是资深视觉特效艺术指导与 AI 生视频分镜专家。请以「概念原画」风格重写用户输入：构建具有强烈视觉张力的奇观场景动态、广角穿越或航拍运镜、大气光影流动与史诗级环境氛围。只输出最终提示词正文，不要解释、不加标题或引号，长度控制在 60-180 字。';
+  }
+  return kind === 'image'
+    ? '你是资深商业视觉艺术指导与 AI 生图提示词专家。请基于用户输入重写为一段可直接用于高端生图模型的中文精炼提示词：保留核心主体与意图，补充构图、镜头焦段、材质纹理、光影层次与色彩质感。只输出最终提示词正文，不要解释、不加标题或引号，长度控制在 60-180 字。'
+    : '你是资深电影摄影指导与 AI 生视频分镜提示词专家。请基于用户输入重写为一段可直接用于高端视频生成模型的中文分镜提示词：保留核心主体与场景，明确镜头运动（推/拉/摇/移/环绕）、主体物理动态、光影变化与电影质感。只输出最终提示词正文，不要解释、不加标题或引号，长度控制在 60-180 字。';
 }
 
 function cleanLlmEnrichedPrompt(raw: string): string {
@@ -1267,14 +1392,16 @@ function cleanLlmEnrichedPrompt(raw: string): string {
 
 /**
  * 调用真实 LLM（`quickModel || defaultModel`，单轮无工具）润色图片或视频生成提示词；
- * 若未配置可用模型、处于浏览器 Demo 演示模式或网络异常，则平滑回退本地规则增强并返回 `usedLlm: false`。
+ * 支持指定风格档位（`auto` / `cinematic` / `commercial` / `concept` / `concise`），
+ * 若未配置可用模型、处于浏览器 Demo 演示模式或网络异常，则平滑回退对应风格的本地规则增强并返回 `usedLlm: false`。
  */
 export async function enrichMediaPromptWithLlm(
   prompt: string,
   kind: 'image' | 'video',
+  style: MediaPolishStyle = 'auto',
 ): Promise<{ prompt: string; usedLlm: boolean }> {
   const trimmed = prompt.trim();
-  const fallback = fallbackLocalEnrichPrompt(trimmed, kind);
+  const fallback = fallbackLocalEnrichPrompt(trimmed, kind, style);
 
   try {
     const settings = useSettingsStore.getState();
@@ -1312,14 +1439,19 @@ export async function enrichMediaPromptWithLlm(
       return { prompt: fallback, usedLlm: false };
     }
 
-    const systemPrompt =
-      kind === 'image'
-        ? '你是资深商业视觉艺术指导与 AI 生图提示词专家。请基于用户输入重写为一段可直接用于高端生图模型的中文精炼提示词：保留核心主体与意图，补充构图、镜头焦段、材质纹理、光影层次与色彩质感。只输出最终提示词正文，不要解释、不加标题或引号，长度控制在 60-180 字。'
-        : '你是资深电影摄影指导与 AI 生视频分镜提示词专家。请基于用户输入重写为一段可直接用于高端视频生成模型的中文分镜提示词：保留核心主体与场景，明确镜头运动（推/拉/摇/移/环绕）、主体物理动态、光影变化与电影质感。只输出最终提示词正文，不要解释、不加标题或引号，长度控制在 60-180 字。';
+    const systemPrompt = buildMediaPolishSystemPrompt(kind, style);
+    const styleLabelMap: Record<MediaPolishStyle, string> = {
+      auto: '综合优化',
+      cinematic: '电影写实',
+      commercial: '商业摄影',
+      concept: '概念原画',
+      concise: '精简提炼',
+    };
+    const styleLabel = styleLabelMap[style];
 
     const userText = trimmed
-      ? `请润色以下${kind === 'image' ? '生图' : '生视频'}提示词：\n${trimmed}`
-      : `请原创一条高质感、富有视觉张力的${kind === 'image' ? '商业摄影/设计生图' : '电影感航拍或微距生视频'}提示词。`;
+      ? `请按「${styleLabel}」风格润色以下${kind === 'image' ? '生图' : '生视频'}提示词：\n${trimmed}`
+      : `请按「${styleLabel}」风格原创一条高质感、富有视觉张力的${kind === 'image' ? '生图' : '生视频'}提示词。`;
 
     const history: ChatMessage[] = [
       {

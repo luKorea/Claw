@@ -7,6 +7,7 @@ import {
   EyeOffIcon,
   PlayIcon,
   PlusIcon,
+  Share2Icon,
 } from 'lucide-react';
 
 import {
@@ -15,12 +16,17 @@ import {
   validateCustomProviderInput,
   type CustomProviderInput,
   type CustomProviderProtocol,
+  type CustomProviderStreamMode,
 } from '@/stores/customProviders';
 import { useProviderKeysStore } from '@/stores/providerKeys';
 import { useSettingsStore } from '@/stores/settings';
 import { testCustomProviderChat } from '@/lib/customProviders';
 import { listCustomProviderModels, setApiKey } from '@/lib/keyring';
 import { isProviderDisabled } from '@/lib/model-routing';
+import {
+  decodeProviderShareCode,
+  isProviderShareCode,
+} from '@/lib/provider-share';
 import {
   ALL_PROVIDER_IDS,
   getProviderOfModel,
@@ -175,10 +181,12 @@ export function AddProviderModal({
 
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const baseUrlInputRef = useRef<HTMLInputElement | null>(null);
+  const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
 
   const [selectedPresetId, setSelectedPresetId] = useState<string>('openrouter');
   const [name, setName] = useState('OpenRouter');
   const [protocol, setProtocol] = useState<CustomProviderProtocol>('openai-compatible');
+  const [streamMode, setStreamMode] = useState<CustomProviderStreamMode>('auto');
   const [baseUrl, setBaseUrl] = useState('https://openrouter.ai/api/v1');
   const [apiKey, setApiKeyInput] = useState('');
   const [showApiKey, setShowApiKey] = useState(false);
@@ -188,6 +196,11 @@ export function AddProviderModal({
   const [supportsThinking, setSupportsThinking] = useState(true);
   const [supportsTools, setSupportsTools] = useState(true);
   const [verifiedModelId, setVerifiedModelId] = useState<string | null>(null);
+  const [shareCodeInput, setShareCodeInput] = useState('');
+  const [shareFeedback, setShareFeedback] = useState<{
+    kind: 'idle' | 'ok' | 'error';
+    message: string;
+  }>({ kind: 'idle', message: '' });
   const [touchedName, setTouchedName] = useState(false);
   const [touchedBaseUrl, setTouchedBaseUrl] = useState(false);
   const [attemptedSubmit, setAttemptedSubmit] = useState(false);
@@ -199,16 +212,49 @@ export function AddProviderModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const applyShareCode = (rawInput?: string) => {
+    const candidate = (rawInput ?? shareCodeInput).trim();
+    try {
+      const template = decodeProviderShareCode(candidate);
+      setSelectedPresetId('share-code');
+      setName(template.name);
+      setProtocol(template.protocol);
+      setStreamMode(template.streamMode);
+      setBaseUrl(template.baseUrl);
+      setModelsText(template.modelIds.join(', '));
+      setSupportsThinking(template.supportsThinking);
+      setSupportsTools(template.supportsTools);
+      setVerifiedModelId(template.selectedModelId);
+      setTouchedName(false);
+      setTouchedBaseUrl(false);
+      setAttemptedSubmit(false);
+      setTestFeedback({ kind: 'idle', message: '' });
+      setError(null);
+      setShareFeedback({
+        kind: 'ok',
+        message: `已一键填充「${template.name}」（${template.modelIds.length} 个模型，不含密钥），请粘贴你自己的 API 密钥`,
+      });
+      window.setTimeout(() => apiKeyInputRef.current?.focus(), 0);
+    } catch (err) {
+      setShareFeedback({
+        kind: 'error',
+        message: err instanceof Error ? err.message : '分享码解析失败',
+      });
+    }
+  };
+
   const applyPreset = (preset: QuickProviderPreset) => {
     setSelectedPresetId(preset.id);
     setName(preset.id === 'custom' ? '' : preset.name);
     setProtocol(preset.protocol);
+    setStreamMode('auto');
     setBaseUrl(preset.baseUrl);
     setModelsText(preset.defaultModels.join(', '));
     // 通用自定义服务商默认同样开启深度思考与工具调用，用户可随时手动关闭
     setSupportsThinking(preset.id === 'custom' ? true : preset.supportsThinking);
     setSupportsTools(preset.supportsTools ?? true);
     setVerifiedModelId(null);
+    setShareFeedback({ kind: 'idle', message: '' });
     setTouchedName(false);
     setTouchedBaseUrl(false);
     setAttemptedSubmit(false);
@@ -222,6 +268,7 @@ export function AddProviderModal({
     setSelectedPresetId(firstPreset.id);
     setName(firstPreset.name);
     setProtocol(firstPreset.protocol);
+    setStreamMode('auto');
     setBaseUrl(firstPreset.baseUrl);
     setApiKeyInput('');
     setShowApiKey(false);
@@ -229,6 +276,8 @@ export function AddProviderModal({
     setSupportsThinking(firstPreset.supportsThinking);
     setSupportsTools(firstPreset.supportsTools);
     setVerifiedModelId(null);
+    setShareCodeInput('');
+    setShareFeedback({ kind: 'idle', message: '' });
     setTouchedName(false);
     setTouchedBaseUrl(false);
     setAttemptedSubmit(false);
@@ -280,13 +329,14 @@ export function AddProviderModal({
       selectedModelId: preferredSelected,
       supportsThinking,
       supportsTools,
-      streamMode: 'auto',
+      streamMode,
     };
   }, [
     baseUrl,
     name,
     parsedModels,
     protocol,
+    streamMode,
     supportsThinking,
     supportsTools,
     verifiedModelId,
@@ -502,7 +552,72 @@ export function AddProviderModal({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-1 pt-1 pr-1.5 pb-1">
+          {/* Keyless Share Code Quick Fill */}
+          <div className="space-y-2 rounded-lg border border-primary/20 bg-primary/4 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <Label
+                htmlFor="add-provider-share-code"
+                className="flex items-center gap-1.5 text-xs font-semibold text-foreground"
+              >
+                <Share2Icon className="size-3.5 text-primary" />
+                粘贴中转站分享码一键填充
+              </Label>
+              <span className="text-[10px] text-muted-foreground">
+                不含任何密钥，安全复用模板
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <Input
+                id="add-provider-share-code"
+                value={shareCodeInput}
+                placeholder="粘贴 claw-provider://v1/... 分享码"
+                autoComplete="off"
+                spellCheck={false}
+                className="h-8 bg-background font-mono text-xs"
+                onChange={(e) => {
+                  const nextVal = e.target.value;
+                  setShareCodeInput(nextVal);
+                  if (shareFeedback.kind !== 'idle') {
+                    setShareFeedback({ kind: 'idle', message: '' });
+                  }
+                  if (isProviderShareCode(nextVal) && nextVal.trim().length > 24) {
+                    applyShareCode(nextVal);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    applyShareCode();
+                  }
+                }}
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 shrink-0 whitespace-nowrap text-xs"
+                disabled={!shareCodeInput.trim()}
+                onClick={() => applyShareCode()}
+              >
+                一键填充
+              </Button>
+            </div>
+            {shareFeedback.kind !== 'idle' && (
+              <p
+                role={shareFeedback.kind === 'error' ? 'alert' : 'status'}
+                className={cn(
+                  'text-[11px]',
+                  shareFeedback.kind === 'ok'
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-destructive',
+                )}
+              >
+                {shareFeedback.message}
+              </p>
+            )}
+          </div>
+
           {/* Quick Presets */}
           <div className="space-y-2">
             <Label className="text-xs font-medium text-muted-foreground">
@@ -644,6 +759,7 @@ export function AddProviderModal({
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative min-w-48 flex-1">
                   <Input
+                    ref={apiKeyInputRef}
                     id="add-provider-api-key"
                     type={showApiKey ? 'text' : 'password'}
                     value={apiKey}

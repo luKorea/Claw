@@ -833,4 +833,67 @@ describe('ModelProvidersPanel', () => {
     fireEvent.click(within(leaveDialog).getByRole('button', { name: '放弃修改并切换' }));
     expect(await screen.findByRole('heading', { name: 'OpenAI' })).toBeInTheDocument();
   });
+
+  it('选中自定义服务商不会触发 getApiKeyStatus 无限重渲染循环（调用次数 <= 2），且点击「分享模板」展示无 Key 分享提示', async () => {
+    const demoRelay = makeCustomProvider(
+      {
+        name: 'DemoRelay',
+        protocol: 'openai-compatible',
+        baseUrl: 'https://demo-relay.example.com/v1',
+        modelIds: ['gpt-4o', 'deepseek-v4-pro'],
+        selectedModelId: 'gpt-4o',
+        supportsThinking: true,
+        supportsTools: true,
+        streamMode: 'auto',
+      },
+      'custom:demo_relay',
+    );
+
+    let keyStatusCallsForDemo = 0;
+    const prevImpl = mockedInvoke.getMockImplementation();
+    mockedInvoke.mockImplementation(async (command, args) => {
+      if (command === 'list_custom_providers') {
+        return [demoRelay];
+      }
+      if (command === 'get_api_key_status') {
+        const provider = (args as { provider: string }).provider;
+        if (provider === 'custom:demo_relay') {
+          keyStatusCallsForDemo += 1;
+          return { configured: true, preview: 'sk-…demo', metadataKnown: true };
+        }
+      }
+      return prevImpl ? prevImpl(command, args) : undefined;
+    });
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    render(<ModelProvidersPanel />);
+
+    // 点击选中自定义服务商 DemoRelay
+    const sidebar = screen.getByTestId('model-providers-panel').querySelector('aside')!;
+    fireEvent.click(await within(sidebar).findByRole('button', { name: /DemoRelay/ }));
+    expect(
+      await screen.findByRole('heading', { name: 'DemoRelay' }),
+    ).toBeInTheDocument();
+
+    // 充分刷新多个微任务与事件循环周期，确保无无限重渲染循环
+    for (let i = 0; i < 6; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    expect(keyStatusCallsForDemo).toBeGreaterThanOrEqual(1);
+    expect(keyStatusCallsForDemo).toBeLessThanOrEqual(2);
+
+    // 点击「分享模板」展示无 Key 分享提示且复制无密钥分享码
+    fireEvent.click(screen.getByRole('button', { name: '分享模板' }));
+    expect(await screen.findByTestId('provider-share-toast')).toHaveTextContent(
+      '已复制无 Key 分享码，好友粘贴后仅需填写自己的密钥',
+    );
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(String(writeText.mock.calls[0]?.[0])).toMatch(/^claw-provider:\/\/v1\//);
+    expect(keyStatusCallsForDemo).toBeLessThanOrEqual(2);
+  });
 });

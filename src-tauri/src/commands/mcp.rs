@@ -1280,7 +1280,7 @@ async fn streamable_http_rpc_request(
         .url
         .as_deref()
         .ok_or_else(|| "Missing Streamable HTTP URL.".to_string())?;
-    let client = reqwest::Client::builder()
+    let client = crate::util::apply_configured_proxy(reqwest::Client::builder())
         .timeout(effective_timeout(server))
         .build()
         .map_err(|e| format!("Failed to construct HTTP client: {e}"))?;
@@ -1444,7 +1444,7 @@ async fn sse_rpc_request(
         .url
         .as_deref()
         .ok_or_else(|| "Missing SSE URL.".to_string())?;
-    let client = reqwest::Client::builder()
+    let client = crate::util::apply_configured_proxy(reqwest::Client::builder())
         .timeout(effective_timeout(server))
         .build()
         .map_err(|e| format!("Failed to construct HTTP client: {e}"))?;

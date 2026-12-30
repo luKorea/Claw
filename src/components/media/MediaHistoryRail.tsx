@@ -219,7 +219,7 @@ export function MediaHistoryRail({
       </div>
 
       {/* Compact Horizontal History List */}
-      <div className="min-h-0 flex-1 space-y-1 overflow-y-auto px-2 pb-3">
+      <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto px-2.5 pt-1.5 pb-3">
         {ordered.length === 0 ? (
           <div
             key={`${activeTab}-${statusFilter}-empty`}
@@ -246,10 +246,10 @@ export function MediaHistoryRail({
               <article
                 key={item.id}
                 className={cn(
-                  'claw-press group relative flex items-center gap-2.5 rounded-xl p-2 transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]',
+                  'claw-press group relative flex items-center gap-2.5 rounded-xl border p-2 transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]',
                   selected
-                    ? 'bg-background text-foreground shadow-xs ring-1 ring-primary/30 dark:bg-surface-elevated dark:ring-primary/35'
-                    : 'text-sidebar-foreground/90 ring-1 ring-transparent hover:bg-background/65 hover:shadow-2xs dark:hover:bg-white/[0.04]',
+                    ? 'border-primary/40 bg-background text-foreground shadow-xs dark:border-primary/45 dark:bg-surface-elevated'
+                    : 'border-transparent text-sidebar-foreground/90 hover:border-border/60 hover:bg-background/65 hover:shadow-2xs dark:hover:border-white/[0.06] dark:hover:bg-white/[0.04]',
                 )}
               >
                 <button
@@ -260,10 +260,10 @@ export function MediaHistoryRail({
                   {/* 48x48 Preview Tile */}
                   <div
                     className={cn(
-                      'relative flex size-12 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-muted/60 ring-1 transition-all duration-200 dark:bg-surface-subtle',
+                      'relative flex size-12 shrink-0 items-center justify-center overflow-hidden rounded-lg border bg-muted/60 transition-colors duration-200 dark:bg-surface-subtle',
                       selected
-                        ? 'ring-primary/30'
-                        : 'ring-black/5 dark:ring-white/10',
+                        ? 'border-primary/25 dark:border-primary/30'
+                        : 'border-black/[0.07] dark:border-white/10',
                     )}
                   >
                     {isRunning ? (

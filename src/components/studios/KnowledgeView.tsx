@@ -272,7 +272,7 @@ function IngestPathsDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1 pb-2">
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-1 pt-1 pb-2">
           <div
             role="group"
             aria-label="文档导入方式"
@@ -673,7 +673,7 @@ export function KnowledgeView() {
         </aside>
 
         {/* 右侧文档与混合检索工作区 */}
-        <section className="flex min-h-0 flex-col lg:overflow-y-auto lg:pr-0.5">
+        <section className="flex min-h-0 flex-col p-0.5 lg:overflow-y-auto lg:pr-1">
           <div
             key={selectedKbId ?? 'empty'}
             className="claw-panel-enter flex flex-1 flex-col gap-4"
