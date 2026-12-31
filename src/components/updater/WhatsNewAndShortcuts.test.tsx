@@ -149,7 +149,7 @@ describe('WhatsNewDialog & ShortcutsOverlay', () => {
     setDefaultModel.mockReset();
     mockedUseHotkeys.mockClear();
     mockedGetVersion.mockReset();
-    mockedGetVersion.mockResolvedValue('2.2.0');
+    mockedGetVersion.mockResolvedValue('3.0.0');
     mockedUseSettings.mockReturnValue({
       settings: {
         defaultModel: 'claude-opus-4-6',
@@ -176,7 +176,7 @@ describe('WhatsNewDialog & ShortcutsOverlay', () => {
 
   it('WhatsNewDialog 导出约定常量并在 zh-CN / en-US 下完整渲染 v2.2.0 / GA 1.0 亮点', () => {
     expect(OPEN_WHATS_NEW_EVENT).toBe('claw:open-whats-new');
-    expect(APP_RELEASE_VERSION).toBe('2.2.0');
+    expect(APP_RELEASE_VERSION).toBe('3.0.0');
 
     const onOpenChange = vi.fn();
     const { rerender } = render(
@@ -184,7 +184,10 @@ describe('WhatsNewDialog & ShortcutsOverlay', () => {
     );
 
     const dialog = screen.getByTestId('whats-new-dialog');
-    expect(dialog).toHaveTextContent('Claw v2.2.0 更新亮点');
+    expect(dialog).toHaveTextContent('Claw v3.0.0 更新亮点');
+    expect(dialog).toHaveTextContent('AGI 任务台');
+    expect(dialog).toHaveTextContent('长视频导演台');
+    expect(dialog).toHaveTextContent('Chrome / Edge CDP');
     expect(dialog).toHaveTextContent('GA 1.0');
     expect(dialog).toHaveTextContent('AES-256-GCM');
     expect(dialog).toHaveTextContent('79%');
@@ -203,7 +206,10 @@ describe('WhatsNewDialog & ShortcutsOverlay', () => {
     });
     rerender(<WhatsNewDialog open={true} onOpenChange={onOpenChange} />);
 
-    expect(dialog).toHaveTextContent("What's New in Claw v2.2.0");
+    expect(dialog).toHaveTextContent("What's New in Claw v3.0.0");
+    expect(dialog).toHaveTextContent('Autonomous DAG Mission Engine & 5-Role Swarm');
+    expect(dialog).toHaveTextContent('Last-Frame Continuation, AI Storyboard & FFmpeg Stitch');
+    expect(dialog).toHaveTextContent('Zero-Dep Local Chrome / Edge CDP Agent');
     expect(dialog).toHaveTextContent('AES-256-GCM At-Rest Encryption & Hardened CSP');
     expect(dialog).toHaveTextContent('79% Lighter Bundle & Windowed Long Chats');
     expect(dialog).toHaveTextContent('Pure BYOK 2-Step Onboarding');

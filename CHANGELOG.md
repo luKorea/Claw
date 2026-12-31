@@ -2,6 +2,33 @@
 
 本文件记录 Claw 桌面客户端的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [3.0.0] - 2026-12-31
+
+### AGI 自主工作站 × 全链路长视频导演台
+
+#### Added
+
+- **AGI 任务台与自主长程任务引擎（Modules B & C）**：
+  - 左侧 `ActivityRail` 新增独立 **「AGI 任务台（Missions）」** 一级入口（`React.lazy` 按需懒加载，主入口 JS 体积保持 `506.75 KB` ≤ `550 KB` 预算），并支持在 Chat 中通过 `/mission <目标>` 或消息操作栏一键「升级为自主任务」。
+  - 新增 SQLite v3 幂等迁移 `0005_v3_agi_director.sql`（`missions`、`mission_nodes`、`storyboards`、`storyboard_shots` 与级联触发器）及 12 个 Rust 持久化命令。
+  - 实现 DAG 目标拆解与 Kahn 拓扑环校验、最大并发 2 调度、失败带摘要自动重试、3 档自治审批（`plan_first` / `guard_risky` / `full_auto`）、步数与费用熔断上限以及暂停/恢复/改词/跳过/终止接管。
+  - 内置 5 角色 Swarm 协同编队（`architect` / `researcher` / `coder` / `reviewer` / `director`，支持按角色覆写模型）、3 套高价值任务模板（全栈功能开发、竞品深度调研、30 秒品牌宣传长视频）、交互式 `MissionDagGraph` 流程图与横向 `SwarmSwimlane` 泳道看板。
+- **全链路长视频导演台（Module A）**：
+  - 单段视频时长放宽至 `5s / 8s / 10s / 15s`（MiniMax Hailuo 安全映射 `6/10s`，Wan/Kling/Seedance/Sora-2/Veo-3/自定义中转 `clamp(3, 30)`）。
+  - 新增零依赖前端 `<video>` + `<canvas>` 尾帧提取（CORS 失败自动回退 Rust FFmpeg 抽帧），在 Media Studio 视频画板新增一键 **「续写下一段」**。
+  - 新增 **「长视频导演台（StoryboardDirectorView）」**：支持 AI 一键拆镜（15s–60s）、角色/画风定妆锚点图、尾帧接力队列、逐镜 `synthesize_speech` TTS 旁白合成与本地 `ffmpeg_stitch.rs` 合成引擎（异构分辨率/30fps/yuv420p 规整、硬切与 `0.35s xfade` 转场、`libass` 硬烧或原生 `mov_text` 软字幕轨自动降级 + `.srt` 伴随文件）；无 FFmpeg 环境内置双 `<video>` 无缝连播与素材包导出。
+- **零重型依赖本机 CDP Browser Agent（Module D）**：
+  - 新增 `src-tauri/src/commands/browser_cdp.rs`，自动探测三端 Chrome / Edge / Chromium 并支持设置页路径覆写；独立临时 Profile 隔离、空闲端口 `127.0.0.1:0`、`CREATE_NO_WINDOW`、退出自动回收与 SSRF / `localhost` 白名单安全守卫。
+  - 统一注册 8 项浏览器工具进入 Chat Agent 与 AGI Swarm（内置自主工具总数升级为 21 项），并在任务台右栏提供 `BrowserLivePane` 实时截屏视窗。
+- **主动记忆与 `SKILL.md` 自我进化（Module E）**：
+  - 新增 `reflection.ts` 与 `EvolutionDrawer` 进化审阅抽屉，任务结案或长对话复盘可结构化提炼候选长期记忆与标准 YAML frontmatter `SKILL.md`，用户勾选/编辑后一键落盘复用。
+
+#### Changed
+
+- 补齐 `package.json` 显式开发依赖 `@eslint/js` 以兼容 pnpm 严格提升；升级中英双语 i18n、Playwright E2E（新增 v3.0 端到端用例）及真机 Rust E2E（SQLite v3 + FFmpeg + Chrome CDP + 真实网关尾帧接力成片）。
+
+---
+
 ## [2.2.2] - 2026-12-31
 
 ### Fixed

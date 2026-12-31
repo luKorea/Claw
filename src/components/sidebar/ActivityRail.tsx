@@ -9,6 +9,7 @@ import {
   ImagePlayIcon,
   MessageSquareIcon,
   MoonIcon,
+  OrbitIcon,
   PanelLeftIcon,
   SearchIcon,
   SettingsIcon,
@@ -63,6 +64,12 @@ const NAV_ITEMS: readonly NavItem[] = [
     icon: Columns3Icon,
   },
   {
+    id: 'missions',
+    labelKey: 'rail.missions',
+    tooltipKey: 'rail.missionsTooltip',
+    icon: OrbitIcon,
+  },
+  {
     id: 'agents',
     labelKey: 'rail.agents',
     icon: BotIcon,
@@ -111,9 +118,31 @@ export function ActivityRail({
   const spotlightPreviewOpen = useWorkstationStore((s) => s.spotlightPreviewOpen);
   const setSpotlightPreviewOpen = useWorkstationStore((s) => s.setSpotlightPreviewOpen);
   const pendingApprovalCount = useApprovalsStore((s) => s.pending.length);
+  const [runningMissionCount, setRunningMissionCount] = useState<number>(() => {
+    if (typeof window === 'undefined') return 0;
+    const raw = (window as unknown as { __CLAW_RUNNING_MISSIONS__?: unknown })
+      .__CLAW_RUNNING_MISSIONS__;
+    return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0;
+  });
   const theme = useSettingsStore((s) => s.theme);
   const setTheme = useSettingsStore((s) => s.setTheme);
   const { t } = useI18n();
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const handleRunningCount = (event: Event) => {
+      const detail = (event as CustomEvent<{ count?: unknown }>).detail;
+      const count =
+        typeof detail?.count === 'number' && Number.isFinite(detail.count)
+          ? Math.max(0, Math.floor(detail.count))
+          : 0;
+      setRunningMissionCount(count);
+    };
+    window.addEventListener('claw:missions-running-count', handleRunningCount);
+    return () => {
+      window.removeEventListener('claw:missions-running-count', handleRunningCount);
+    };
+  }, []);
   const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() => {
     if (typeof document !== 'undefined' && document.documentElement.classList.contains('dark')) {
       return true;
@@ -298,6 +327,8 @@ export function ActivityRail({
               ? item.match(activeNavView)
               : activeNavView === item.id;
             const showPendingDot = item.id === 'chat' && pendingApprovalCount > 0;
+            const showRunningMissionDot =
+              item.id === 'missions' && runningMissionCount > 0;
             const label = t(item.labelKey);
             const tooltipText = t(item.tooltipKey ?? item.labelKey);
 
@@ -327,6 +358,15 @@ export function ActivityRail({
                           count: pendingApprovalCount,
                         })}
                         className="absolute top-1.5 right-1.5 size-2 rounded-full bg-amber-500 ring-2 ring-rail"
+                      />
+                    )}
+                    {showRunningMissionDot && (
+                      <span
+                        data-testid="missions-running-dot"
+                        aria-label={t('rail.runningMissions', {
+                          count: runningMissionCount,
+                        })}
+                        className="absolute top-1.5 right-1.5 size-2 animate-pulse rounded-full bg-emerald-500 ring-2 ring-rail"
                       />
                     )}
                   </button>

@@ -17,12 +17,11 @@ import {
   PRESET_IMAGE_MODELS,
   PRESET_VIDEO_MODELS,
   VIDEO_CAMERA_MOTIONS,
-  VIDEO_DURATIONS,
   VIDEO_RESOLUTIONS,
 } from '@/types/media';
 
 import { type AspectRatioPreset, IMAGE_COUNTS, IMAGE_RESOLUTIONS } from '../media-studio-helpers';
-import { PILL_ACTIVE_CLASS, PILL_BASE_CLASS } from './helpers';
+import { PILL_ACTIVE_CLASS, PILL_BASE_CLASS, VIDEO_DURATIONS } from './helpers';
 
 export interface ModelProviderPopoverProps {
   isImage: boolean;
@@ -415,13 +414,13 @@ export function QualityDurationPopover({
           <>
             <div className="space-y-1.5">
               <span className="text-foreground/90 text-xs font-semibold">视频时长</span>
-              <div className="bg-muted/55 relative isolate grid grid-cols-3 rounded-lg p-0.5">
+              <div className="bg-muted/55 relative isolate grid grid-cols-4 rounded-lg p-0.5">
                 <span
                   aria-hidden="true"
                   style={{
                     transform: `translate3d(${videoDurationIdx * 100}%, 0, 0)`,
                   }}
-                  className="bg-background dark:bg-surface-elevated pointer-events-none absolute inset-y-0.5 left-0.5 w-[calc((100%-4px)/3)] rounded-md shadow-2xs transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]"
+                  className="bg-background dark:bg-surface-elevated pointer-events-none absolute inset-y-0.5 left-0.5 w-[calc((100%-4px)/4)] rounded-md shadow-2xs transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]"
                 />
                 {VIDEO_DURATIONS.map((sec) => {
                   const active = videoDurationSecs === sec;

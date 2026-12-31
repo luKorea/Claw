@@ -1,7 +1,7 @@
 {
   "name": "claw-client",
   "private": true,
-  "version": "2.2.2",
+  "version": "3.0.0",
   "type": "module",
   "description": "多 Provider AI 桌面客户端 (Tauri 2 + React 19)",
   "scripts": {
@@ -65,6 +65,7 @@
     "zustand": "^5.0.2"
   },
   "devDependencies": {
+    "@eslint/js": "^9.17.0",
     "@playwright/test": "1.60.0",
     "@tailwindcss/vite": "^4.3.0",
     "@tauri-apps/cli": "~2.12.6",

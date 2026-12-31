@@ -2,6 +2,9 @@ import type { MediaPolishStyle } from '@/lib/media';
 
 import type { PolishStyleOption } from './types';
 
+/** 生视频单段可选时长（秒）：按上游模型族智能映射或透传。 */
+export const VIDEO_DURATIONS = [5, 8, 10, 15] as const;
+
 /** AI 润色可选风格列表。 */
 export const POLISH_STYLE_OPTIONS: readonly PolishStyleOption[] = [
   { value: 'auto', label: '智能优化', description: '综合构图、光影与材质层次' },

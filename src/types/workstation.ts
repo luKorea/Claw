@@ -12,6 +12,7 @@ export type WorkstationNavView =
   | 'chat'
   | 'media'
   | 'arena'
+  | 'missions'
   | 'agents'
   | 'skills'
   | 'knowledge'

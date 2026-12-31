@@ -519,3 +519,583 @@ async fn full_claw_2_backend_live_e2e() {
     assert_eq!(all_media.len(), 3);
     println!("PASS [Media DB Persistence]: {} media records persisted cleanly", all_media.len());
 }
+
+#[tokio::test]
+#[ignore = "native v3 runtime E2E; requires local ffmpeg and Chrome/Edge"]
+async fn full_claw_3_native_runtime_e2e() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::commands::browser_cdp::{
+        browser_click, browser_close, browser_detect_runtime, browser_extract, browser_navigate,
+        browser_scroll, browser_snapshot, browser_type, BrowserClickInput, BrowserExtractInput,
+        BrowserNavigateInput, BrowserScrollInput, BrowserSessionInput, BrowserTypeInput,
+    };
+    use crate::commands::media::{
+        decode_data_url, detect_ffmpeg_status, extract_video_last_frame, stitch_storyboard_video,
+        StitchShotInput, StitchStoryboardInput,
+    };
+    use crate::commands::mission::{
+        create_mission, delete_mission, delete_storyboard, get_mission_detail,
+        get_storyboard_detail, list_missions, list_storyboards, update_mission,
+        update_mission_node, upsert_mission_nodes, upsert_storyboard, upsert_storyboard_shots,
+        CreateMissionInput, MissionNodeInput, StoryboardInput, StoryboardShotInput,
+        UpdateMissionInput, UpdateMissionNodeInput,
+    };
+
+    let _db_dir = init_isolated_db().await;
+    let work_dir = tempfile::tempdir().expect("tempdir for v3 native artifacts");
+
+    println!("=== [V3 NATIVE E2E 1] SQLite Missions & Storyboards Real CRUD + Cascade ===");
+    let mission_in: CreateMissionInput = serde_json::from_value(json!({
+        "title": "Claw v3 Native E2E Mission",
+        "goal": "Validate real FFmpeg stitching and Chrome CDP browser automation",
+        "approvalMode": "guard_risky",
+        "maxSteps": 20,
+        "maxCostUsd": 2.5
+    }))
+    .unwrap();
+    let created_m = create_mission(mission_in).await.expect("create_mission");
+    let nodes_in: Vec<MissionNodeInput> = serde_json::from_value(json!([
+        { "id": "n1", "seq": 1, "title": "Plan", "description": "Decompose", "role": "architect", "deps": [] },
+        { "id": "n2", "seq": 2, "title": "Direct", "description": "Stitch MP4", "role": "director", "deps": ["n1"] }
+    ]))
+    .unwrap();
+    let upserted_nodes = upsert_mission_nodes(created_m.id.clone(), nodes_in, Some(true))
+        .await
+        .expect("upsert_mission_nodes");
+    assert_eq!(upserted_nodes.len(), 2);
+
+    let update_node_in: UpdateMissionNodeInput = serde_json::from_value(json!({
+        "id": "n1",
+        "status": "completed",
+        "outputMarkdown": "Plan approved"
+    }))
+    .unwrap();
+    let updated_node = update_mission_node(update_node_in)
+        .await
+        .expect("update_mission_node");
+    assert_eq!(updated_node.status, "completed");
+
+    let update_m_in: UpdateMissionInput = serde_json::from_value(json!({
+        "id": created_m.id,
+        "status": "completed",
+        "stepsUsed": 2,
+        "summary": "All native checks green"
+    }))
+    .unwrap();
+    let updated_m = update_mission(update_m_in).await.expect("update_mission");
+    assert_eq!(updated_m.status, "completed");
+    let detail = get_mission_detail(created_m.id.clone())
+        .await
+        .expect("get_mission_detail");
+    assert_eq!(detail.nodes.len(), 2);
+    assert_eq!(list_missions(None).await.expect("list_missions").len(), 1);
+
+    let sb_in: StoryboardInput = serde_json::from_value(json!({
+        "title": "Native FFmpeg Demo",
+        "concept": "Two heterogeneous clips stitched with xfade + SRT",
+        "targetDurationSecs": 10,
+        "aspectRatio": "16:9",
+        "resolution": "720p",
+        "videoProvider": "custom",
+        "videoModel": "wan3.0-video",
+        "subtitleEnabled": true,
+        "transition": "fade"
+    }))
+    .unwrap();
+    let sb = upsert_storyboard(sb_in).await.expect("upsert_storyboard");
+    let shots_in: Vec<StoryboardShotInput> = serde_json::from_value(json!([
+        { "seq": 1, "prompt": "Opening sunrise", "narrationText": "第一镜：破晓微光", "durationSecs": 2 },
+        { "seq": 2, "prompt": "City skyline", "narrationText": "第二镜：城市苏醒", "durationSecs": 2 }
+    ]))
+    .unwrap();
+    let shots = upsert_storyboard_shots(sb.id.clone(), shots_in, Some(true))
+        .await
+        .expect("upsert_storyboard_shots");
+    assert_eq!(shots.len(), 2);
+    assert_eq!(
+        get_storyboard_detail(sb.id.clone())
+            .await
+            .expect("get_storyboard_detail")
+            .shots
+            .len(),
+        2
+    );
+    delete_mission(created_m.id.clone())
+        .await
+        .expect("delete_mission");
+    delete_storyboard(sb.id.clone())
+        .await
+        .expect("delete_storyboard");
+    assert!(list_missions(None).await.unwrap().is_empty());
+    assert!(list_storyboards().await.unwrap().is_empty());
+    println!("PASS [SQLite v3]: Missions & Storyboards CRUD + cascade delete verified");
+
+    println!("\n=== [V3 NATIVE E2E 2] Real FFmpeg 9.1 Detect, Last-Frame Extract & xfade+SRT Stitch ===");
+    let ff_status = detect_ffmpeg_status()
+        .await
+        .expect("detect_ffmpeg_status");
+    assert!(
+        ff_status.available,
+        "expected real ffmpeg installed: {ff_status:?}"
+    );
+    let ffmpeg_bin = ff_status.ffmpeg_path.clone().expect("ffmpeg_path");
+    let ffprobe_bin = ff_status.ffprobe_path.clone().expect("ffprobe_path");
+    println!(
+        "PASS [FFmpeg Detect]: {:?} ({:?})",
+        ff_status.version, ffmpeg_bin
+    );
+
+    // Synthesize 2 heterogeneous clips (640x360 @ 24fps and 480x270 @ 30fps) with audio
+    let clip1 = work_dir.path().join("shot1.mp4");
+    let clip2 = work_dir.path().join("shot2.mp4");
+    for (path, size, fps, freq) in [
+        (&clip1, "640x360", "24", "440"),
+        (&clip2, "480x270", "30", "554"),
+    ] {
+        let out = tokio::process::Command::new(&ffmpeg_bin)
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc2=size={size}:rate={fps}:duration=2"),
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency={freq}:duration=2"),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+                path.to_str().unwrap(),
+            ])
+            .output()
+            .await
+            .expect("spawn ffmpeg synth clip");
+        assert!(
+            out.status.success(),
+            "synth clip failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let last_frame_data_url = extract_video_last_frame(clip1.to_string_lossy().to_string())
+        .await
+        .expect("extract_video_last_frame");
+    assert!(last_frame_data_url.starts_with("data:image/png;base64,"));
+    let (png_bytes, mime) = decode_data_url(&last_frame_data_url).expect("decode last frame png");
+    assert_eq!(mime, "image/png");
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    println!(
+        "PASS [Extract Last Frame]: PNG {} bytes verified",
+        png_bytes.len()
+    );
+
+    let stitch_out_dir = work_dir.path().join("stitched");
+    std::fs::create_dir_all(&stitch_out_dir).unwrap();
+    let stitched = stitch_storyboard_video(StitchStoryboardInput {
+        title: "Claw v3 Native Stitch".to_string(),
+        shots: vec![
+            StitchShotInput {
+                video_source: clip1.to_string_lossy().to_string(),
+                duration_secs: 2.0,
+                narration_text: Some("第一镜：破晓微光".to_string()),
+                audio_source: None,
+            },
+            StitchShotInput {
+                video_source: clip2.to_string_lossy().to_string(),
+                duration_secs: 2.0,
+                narration_text: Some("第二镜：城市苏醒".to_string()),
+                audio_source: None,
+            },
+        ],
+        aspect_ratio: "16:9".to_string(),
+        resolution: "720p".to_string(),
+        transition: "fade".to_string(),
+        burn_subtitles: true,
+        output_dir: Some(stitch_out_dir.to_string_lossy().to_string()),
+    })
+    .await
+    .expect("stitch_storyboard_video");
+
+    assert!(stitched.file_size_bytes > 5_000);
+    assert_eq!(stitched.shot_count, 2);
+    assert_eq!(stitched.width, 1280);
+    assert_eq!(stitched.height, 720);
+    assert!(stitched.srt_path.is_some());
+    assert!(std::path::Path::new(&stitched.output_path).exists());
+
+    let probe = tokio::process::Command::new(&ffprobe_bin)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,width,height,pix_fmt",
+            "-of",
+            "csv=p=0",
+            &stitched.output_path,
+        ])
+        .output()
+        .await
+        .expect("ffprobe stitched mp4");
+    assert!(probe.status.success());
+    let probe_line = String::from_utf8_lossy(&probe.stdout).trim().to_string();
+    assert!(
+        probe_line.contains("h264") && probe_line.contains("1280,720") && probe_line.contains("yuv420p"),
+        "unexpected ffprobe output: {probe_line}"
+    );
+    println!(
+        "PASS [FFmpeg Stitch xfade+SRT]: {} ({} bytes, ffprobe: {}, hasSubtitles={})",
+        stitched.output_path, stitched.file_size_bytes, probe_line, stitched.has_subtitles
+    );
+
+    println!("\n=== [V3 NATIVE E2E 3] Real Chrome CDP WebSocket Automation + SSRF Guard ===");
+    let runtime = browser_detect_runtime(None)
+        .await
+        .expect("browser_detect_runtime");
+    assert!(
+        runtime.available,
+        "expected local Chrome/Edge detected: {runtime:?}"
+    );
+    println!(
+        "PASS [Browser Detect]: {:?} at {:?}",
+        runtime.browser_name, runtime.executable_path
+    );
+
+    // Spin up local HTTP test page on 127.0.0.1:0
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind local http");
+    let addr = listener.local_addr().unwrap();
+    let html_body = r#"<!doctype html><html><head><meta charset="utf-8"><title>Claw CDP Native Test</title></head><body style="height:2000px"><h1>Claw v3 Native CDP</h1><input id="q" placeholder="Enter query" /><button id="go" onclick="document.getElementById('result').textContent='Submitted: ' + document.getElementById('q').value">Run Check</button><div id="result">Idle</div></body></html>"#;
+    let server_task = tokio::spawn(async move {
+        for _ in 0..8 {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html_body.len(),
+                    html_body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let test_url = format!("http://127.0.0.1:{}/", addr.port());
+
+    // SSRF guard must block localhost when allow_localhost=false
+    let blocked_local = browser_navigate(BrowserNavigateInput {
+        url: test_url.clone(),
+        session_id: Some("e2e-ssrf".to_string()),
+        headless: true,
+        allow_localhost: false,
+        executable_path: None,
+        wait_ms: Some(100),
+    })
+    .await;
+    assert!(blocked_local.is_err(), "localhost must be blocked when allow_localhost=false");
+
+    // SSRF guard must ALWAYS block cloud metadata even when allow_localhost=true
+    let blocked_meta = browser_navigate(BrowserNavigateInput {
+        url: "http://169.254.169.254/latest/meta-data/".to_string(),
+        session_id: Some("e2e-ssrf".to_string()),
+        headless: true,
+        allow_localhost: true,
+        executable_path: None,
+        wait_ms: Some(100),
+    })
+    .await;
+    assert!(blocked_meta.is_err(), "cloud metadata must always be blocked");
+    println!("PASS [CDP SSRF Guard]: localhost (disabled) & cloud metadata blocked");
+
+    // Real headless Chrome CDP session
+    let sid = "e2e-cdp-live".to_string();
+    let nav = browser_navigate(BrowserNavigateInput {
+        url: test_url.clone(),
+        session_id: Some(sid.clone()),
+        headless: true,
+        allow_localhost: true,
+        executable_path: None,
+        wait_ms: Some(300),
+    })
+    .await
+    .expect("browser_navigate");
+    assert_eq!(nav.title, "Claw CDP Native Test");
+
+    let snap = browser_snapshot(Some(BrowserSessionInput {
+        session_id: Some(sid.clone()),
+        max_elements: Some(20),
+        max_chars: Some(2000),
+    }))
+    .await
+    .expect("browser_snapshot");
+    let input_ref = snap
+        .elements
+        .iter()
+        .find(|el| el.tag == "input")
+        .expect("expected input element in snapshot")
+        .ref_id
+        .clone();
+    let btn_ref = snap
+        .elements
+        .iter()
+        .find(|el| el.tag == "button")
+        .expect("expected button element in snapshot")
+        .ref_id
+        .clone();
+
+    let typed = browser_type(BrowserTypeInput {
+        session_id: Some(sid.clone()),
+        target: input_ref.clone(),
+        text: "Claw v3.0 Native E2E".to_string(),
+        clear: Some(true),
+        submit: Some(false),
+        wait_ms: Some(100),
+    })
+    .await
+    .expect("browser_type");
+    assert!(typed.ok);
+
+    let clicked = browser_click(BrowserClickInput {
+        session_id: Some(sid.clone()),
+        target: btn_ref.clone(),
+        wait_ms: Some(150),
+    })
+    .await
+    .expect("browser_click");
+    assert!(clicked.ok);
+
+    let extracted = browser_extract(Some(BrowserExtractInput {
+        session_id: Some(sid.clone()),
+        selector: Some("#result".to_string()),
+        max_chars: Some(500),
+    }))
+    .await
+    .expect("browser_extract");
+    assert_eq!(extracted.text.trim(), "Submitted: Claw v3.0 Native E2E");
+
+    let scrolled = browser_scroll(BrowserScrollInput {
+        session_id: Some(sid.clone()),
+        direction: "down".to_string(),
+        amount: Some(400),
+    })
+    .await
+    .expect("browser_scroll");
+    assert!(scrolled.ok);
+
+    let closed = browser_close(Some(BrowserSessionInput {
+        session_id: Some(sid),
+        max_elements: None,
+        max_chars: None,
+    }))
+    .await
+    .expect("browser_close");
+    assert!(closed);
+
+    server_task.abort();
+    println!("PASS [Chrome CDP Live E2E]: navigate -> snapshot ({input_ref}/{btn_ref}) -> type -> click -> extract ('{}') -> scroll -> close", extracted.text.trim());
+}
+
+#[tokio::test]
+#[ignore = "live Claw v3.0 director relay E2E; set CLAW_E2E_BASE_URL and CLAW_E2E_API_KEY"]
+async fn full_claw_3_live_director_relay_e2e() {
+    use crate::commands::media::{
+        decode_data_url, extract_video_last_frame, stitch_storyboard_video, StitchShotInput,
+        StitchStoryboardInput,
+    };
+    use crate::commands::mission::{
+        get_storyboard_detail, upsert_storyboard, upsert_storyboard_shots, StoryboardInput,
+        StoryboardShotInput,
+    };
+
+    let (base_url, api_key) = require_live_env();
+    let _db_dir = init_isolated_db().await;
+    let out_dir = std::env::var("CLAW_E2E_ARTIFACT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir().join("claw-e2e-out"));
+    std::fs::create_dir_all(&out_dir).expect("create artifact output dir");
+
+    let provider_id = "custom:quwork_v3_director_e2e";
+    let pool = db::pool().expect("test pool initialized");
+    let create_input: CustomProviderConfigInput = serde_json::from_value(json!({
+        "id": provider_id,
+        "name": "Quwork v3 Director E2E",
+        "protocol": "openai-compatible",
+        "baseUrl": base_url,
+        "modelIds": ["qwen-image-2.0", "wan3.0-video"],
+        "selectedModelId": "wan3.0-video",
+        "supportsThinking": true,
+        "supportsTools": true,
+        "streamMode": "auto"
+    }))
+    .unwrap();
+    create_custom_provider(create_input)
+        .await
+        .expect("create_custom_provider");
+    sqlx::query(
+        "INSERT OR REPLACE INTO api_keys (provider, api_key, storage, preview, updated_at)
+         VALUES (?1, ?2, 'plain', 'sk-***v3e2e', ?3)",
+    )
+    .bind(provider_id)
+    .bind(&api_key)
+    .bind(chrono::Utc::now().timestamp_millis())
+    .execute(&pool)
+    .await
+    .expect("save api key into temp sqlite");
+
+    // 1. Reuse existing real Shot 1 MP4 from out_dir if already generated, else generate via wan3.0-video
+    let shot1_path = out_dir.join("e2e-wan3-i2v.mp4");
+    assert!(
+        shot1_path.is_file(),
+        "expected real Shot 1 MP4 at {} (run full_claw_2_backend_live_e2e first)",
+        shot1_path.display()
+    );
+
+    println!("=== [V3 LIVE DIRECTOR 1] Real Last-Frame Extraction from AI MP4 ===");
+    let last_frame_data_url = extract_video_last_frame(shot1_path.to_string_lossy().to_string())
+        .await
+        .expect("extract_video_last_frame on real AI MP4");
+    let (png_bytes, mime) = decode_data_url(&last_frame_data_url).expect("decode last frame png");
+    assert_eq!(mime, "image/png");
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let last_frame_file = out_dir.join("v3-shot1-last-frame.png");
+    std::fs::write(&last_frame_file, &png_bytes).expect("save shot1 last frame");
+    println!(
+        "PASS [Shot 1 Last Frame]: saved {} ({} bytes PNG)",
+        last_frame_file.display(),
+        png_bytes.len()
+    );
+
+    println!("\n=== [V3 LIVE DIRECTOR 2] Real Shot 2 Continuation (wan3.0-video I2V from Last Frame) ===");
+    let t_shot2 = Instant::now();
+    let mut shot2_gen = generate_video(GenerateVideoInput {
+        provider: provider_id.to_string(),
+        model: "wan3.0-video".to_string(),
+        prompt: "Seamless continuation from the last frame: the camera slowly pulls back to reveal glowing amber lanterns drifting upward across the misty night sky, cinematic film look".to_string(),
+        mode: "image-to-video".to_string(),
+        aspect_ratio: "16:9".to_string(),
+        duration_secs: 5,
+        resolution: "720p".to_string(),
+        camera_motion: None,
+        first_frame_data_url: Some(last_frame_data_url.clone()),
+        last_frame_data_url: None,
+        base_url_override: None,
+    })
+    .await
+    .expect("generate_video shot 2 continuation");
+    println!(
+        "SUBMITTED [Shot 2 Relay]: {}ms, id={}, task_id={:?}, status={}",
+        t_shot2.elapsed().as_millis(),
+        shot2_gen.id,
+        shot2_gen.remote_task_id,
+        shot2_gen.status
+    );
+
+    let poll_start = Instant::now();
+    while shot2_gen.status != "succeeded"
+        && shot2_gen.status != "failed"
+        && poll_start.elapsed() < Duration::from_secs(240)
+    {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        shot2_gen = poll_video_generation(shot2_gen.id.clone())
+            .await
+            .expect("poll_video_generation shot 2");
+        println!(
+            "  POLL [Shot 2 Relay] +{}s -> status={}, progress={}%, urls={}",
+            poll_start.elapsed().as_secs(),
+            shot2_gen.status,
+            shot2_gen.progress,
+            shot2_gen.output_urls.len()
+        );
+    }
+    assert_eq!(
+        shot2_gen.status, "succeeded",
+        "Shot 2 continuation did not succeed: status={}, err={:?}",
+        shot2_gen.status, shot2_gen.error_message
+    );
+    let shot2_saved = save_media_to_dir(&out_dir, &shot2_gen.output_urls[0], "v3-shot2-relay.mp4")
+        .await
+        .expect("save shot 2 mp4");
+    println!(
+        "PASS [Shot 2 Relay Complete]: {}s -> {}",
+        t_shot2.elapsed().as_secs(),
+        shot2_saved
+    );
+
+    println!("\n=== [V3 LIVE DIRECTOR 3] Real FFmpeg Multi-Shot Stitch (xfade 0.35s + SRT) ===");
+    let stitched = stitch_storyboard_video(StitchStoryboardInput {
+        title: "claw-v3-director-live-film".to_string(),
+        shots: vec![
+            StitchShotInput {
+                video_source: shot1_path.to_string_lossy().to_string(),
+                duration_secs: 5.0,
+                narration_text: Some("第一镜：微光初现，镜头缓推进入场景。".to_string()),
+                audio_source: None,
+            },
+            StitchShotInput {
+                video_source: shot2_saved.clone(),
+                duration_secs: 5.0,
+                narration_text: Some("第二镜：尾帧无缝接力，暖光灯笼升入夜空。".to_string()),
+                audio_source: None,
+            },
+        ],
+        aspect_ratio: "16:9".to_string(),
+        resolution: "720p".to_string(),
+        transition: "fade".to_string(),
+        burn_subtitles: true,
+        output_dir: Some(out_dir.to_string_lossy().to_string()),
+    })
+    .await
+    .expect("stitch_storyboard_video live AI shots");
+
+    assert!(stitched.file_size_bytes > 100_000);
+    assert_eq!(stitched.shot_count, 2);
+    assert!(stitched.duration_secs >= 8.0);
+    assert!(stitched.srt_path.is_some());
+
+    // Persist storyboard + shots into SQLite v3
+    let sb = upsert_storyboard(
+        serde_json::from_value::<StoryboardInput>(json!({
+            "title": "Claw v3.0 Live Relay Film",
+            "concept": "Two-shot AI last-frame relay film",
+            "targetDurationSecs": 10,
+            "aspectRatio": "16:9",
+            "resolution": "720p",
+            "videoProvider": provider_id,
+            "videoModel": "wan3.0-video",
+            "subtitleEnabled": true,
+            "transition": "fade",
+            "finalVideoPath": stitched.output_path,
+            "status": "completed"
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("upsert_storyboard");
+    upsert_storyboard_shots(
+        sb.id.clone(),
+        serde_json::from_value::<Vec<StoryboardShotInput>>(json!([
+            { "seq": 1, "prompt": "Shot 1", "durationSecs": 5, "videoUrl": shot1_path.to_string_lossy(), "lastFrameUrl": last_frame_file.to_string_lossy(), "status": "succeeded" },
+            { "seq": 2, "prompt": "Shot 2 continuation", "durationSecs": 5, "firstFrameUrl": last_frame_file.to_string_lossy(), "videoUrl": shot2_saved, "status": "succeeded" }
+        ]))
+        .unwrap(),
+        Some(true),
+    )
+    .await
+    .expect("upsert_storyboard_shots");
+    let detail = get_storyboard_detail(sb.id).await.expect("get_storyboard_detail");
+    assert_eq!(detail.storyboard.status, "completed");
+    assert_eq!(detail.shots.len(), 2);
+
+    println!(
+        "PASS [V3 LIVE DIRECTOR FILM]: {} ({} bytes, {:.2}s, srt={:?})",
+        stitched.output_path, stitched.file_size_bytes, stitched.duration_secs, stitched.srt_path
+    );
+}

@@ -109,6 +109,9 @@ dependencies:
     version: 5.0.2(@types/react@19.0.2)(react@19.0.0)
 
 devDependencies:
+  '@eslint/js':
+    specifier: ^9.17.0
+    version: 9.17.0
   '@playwright/test':
     specifier: 1.60.0
     version: 1.60.0

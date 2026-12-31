@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
-import { BUILTIN_TOOLS, filterEnabled } from '@/lib/tools/builtin';
+import {
+  BUILTIN_TOOLS,
+  filterEnabled,
+  getToolRisk,
+  isReadOnlyTool,
+  isWriteOrShellTool,
+} from '@/lib/tools/builtin';
+import { BROWSER_TOOL_NAMES } from '@/lib/agi/browser-tools';
 import type { ToolDefinition } from '@/types/tool';
 
 describe('lib/tools/builtin', () => {
@@ -19,8 +26,22 @@ describe('lib/tools/builtin', () => {
         expect(t.parameters.type).toBe('object');
         expect(typeof t.parameters.properties).toBe('object');
         expect(Array.isArray(t.parameters.required)).toBe(true);
-        expect((t.parameters.required as string[]).length).toBeGreaterThan(0);
       }
+    });
+
+    it('完整注册 8 个 CDP 浏览器工具且风险等级划分正确', () => {
+      const names = BUILTIN_TOOLS.map((t) => t.name);
+      for (const browserTool of BROWSER_TOOL_NAMES) {
+        expect(names).toContain(browserTool);
+      }
+      expect(isReadOnlyTool('browser_navigate')).toBe(true);
+      expect(isReadOnlyTool('browser_snapshot')).toBe(true);
+      expect(isReadOnlyTool('browser_screenshot')).toBe(true);
+      expect(isReadOnlyTool('browser_click')).toBe(false);
+      expect(isWriteOrShellTool('browser_click')).toBe(true);
+      expect(isWriteOrShellTool('browser_type')).toBe(true);
+      expect(getToolRisk('browser_click')).toBe('medium');
+      expect(getToolRisk('browser_snapshot')).toBe('low');
     });
 
     it('read_file 的 max_bytes 是 integer + minimum: 1', () => {

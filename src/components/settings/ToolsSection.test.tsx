@@ -2,11 +2,14 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { ToolsSection } from '@/components/settings/ToolsSection';
+import { getBrowserAgentSettings } from '@/lib/agi/browser-tools';
+import { BUILTIN_TOOLS } from '@/lib/tools/builtin';
 import { useSettingsStore } from '@/stores/settings';
 import { DEFAULT_DISABLED_TOOLS, useToolsStore } from '@/stores/tools';
 
 describe('ToolsSection', () => {
   beforeEach(() => {
+    localStorage.clear();
     useToolsStore.setState({ disabled: [...DEFAULT_DISABLED_TOOLS] });
     useSettingsStore.setState({ webFetchEnabled: true });
   });
@@ -40,14 +43,19 @@ describe('ToolsSection', () => {
     expect(within(listDir as HTMLElement).queryByText('危险')).not.toBeInTheDocument();
   });
 
-  it('分组展示全部 13 个内置工具及对应风险徽章', () => {
+  it('分组展示全部内置工具（含 Browser Agent）及对应风险徽章', () => {
     render(<ToolsSection />);
 
-    expect(screen.getByText('12 / 13 已启用')).toBeInTheDocument();
+    const expectedEnabled =
+      BUILTIN_TOOLS.length - DEFAULT_DISABLED_TOOLS.length;
+    expect(
+      screen.getByText(`${expectedEnabled} / ${BUILTIN_TOOLS.length} 已启用`),
+    ).toBeInTheDocument();
     expect(screen.getByText('run_shell')).toBeInTheDocument();
     expect(screen.getByText('spawn_subagent')).toBeInTheDocument();
     expect(screen.getByText('kb_search')).toBeInTheDocument();
     expect(screen.getByText('edit_file')).toBeInTheDocument();
+    expect(screen.getByText('browser_navigate')).toBeInTheDocument();
 
     const runShellCard = screen.getByText('run_shell').closest('[data-slot="card"]');
     expect(within(runShellCard as HTMLElement).getByText('终端执行')).toBeInTheDocument();
@@ -57,6 +65,27 @@ describe('ToolsSection', () => {
 
     const grepCard = screen.getByText('grep_search').closest('[data-slot="card"]');
     expect(within(grepCard as HTMLElement).getByText('只读')).toBeInTheDocument();
+  });
+
+  it('支持配置本机 Chrome / Edge 路径覆写与 localhost 访问白名单开关', () => {
+    render(<ToolsSection />);
+
+    const pathInput = screen.getByLabelText('浏览器可执行文件路径覆写（可选）');
+    fireEvent.change(pathInput, {
+      target: { value: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' },
+    });
+    fireEvent.blur(pathInput);
+    expect(getBrowserAgentSettings().executablePath).toBe(
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    );
+
+    const localhostSwitch = screen.getByLabelText(
+      '允许访问本机开发服务 (localhost / 127.0.0.1)',
+    );
+    expect(localhostSwitch).toHaveAttribute('aria-checked', 'false');
+    fireEvent.click(localhostSwitch);
+    expect(localhostSwitch).toHaveAttribute('aria-checked', 'true');
+    expect(getBrowserAgentSettings().allowLocalhost).toBe(true);
   });
 
   it('切换 web_fetch 工具开关时同步联动 settings.webFetchEnabled', () => {

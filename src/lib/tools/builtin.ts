@@ -7,8 +7,15 @@
  * 实际执行通过 Tauri command(路径白名单、UTF-8 文本约束、自动 Checkpoint 回滚、流式终端)。
  */
 
+import {
+  BROWSER_MUTATING_TOOLS,
+  BROWSER_READ_ONLY_TOOLS,
+  BROWSER_TOOLS,
+} from '@/lib/agi/browser-tools';
 import type { ToolDefinition } from '@/types/tool';
 import type { ToolApprovalRisk } from '@/types/workstation';
+
+export { BROWSER_TOOLS };
 
 export const BUILTIN_TOOLS: ToolDefinition[] = [
   {
@@ -287,6 +294,7 @@ export const BUILTIN_TOOLS: ToolDefinition[] = [
       required: ['task'],
     },
   },
+  ...BROWSER_TOOLS,
 ];
 
 /** 无需写入审批即可自动放行的只读/纯展示工具集合 */
@@ -300,13 +308,15 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   'kb_search',
   'create_artifact',
   'spawn_subagent',
+  ...BROWSER_READ_ONLY_TOOLS,
 ]);
 
-/** 文件写入或持久化修改类工具 */
+/** 文件写入、持久化修改或有页面提交副作用的浏览器交互类工具 */
 export const WRITE_TOOLS: ReadonlySet<string> = new Set([
   'write_file',
   'edit_file',
   'memory_save',
+  ...BROWSER_MUTATING_TOOLS,
 ]);
 
 /** Shell 命令执行类高危工具 */

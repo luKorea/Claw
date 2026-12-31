@@ -18,6 +18,7 @@ import {
   ImageIcon,
   LayersIcon,
   Loader2Icon,
+  OrbitIcon,
   PaperclipIcon,
   PencilIcon,
   PlugIcon,
@@ -33,6 +34,7 @@ import {
 
 import { useChat } from '@/hooks/useChat';
 import { formatCompactTokens } from '@/lib/compaction';
+import { useI18n } from '@/lib/i18n';
 import { formatModelDisplayLabel } from '@/lib/model-routing';
 import { calculateMessageUsageCostUsd, formatUsd } from '@/lib/pricing';
 import { splitInlineThinkTags } from '@/lib/think-tag-parser';
@@ -45,6 +47,7 @@ import {
 } from '@/lib/voice';
 import { useArtifactsStore } from '@/stores/artifacts';
 import { getSiblingInfo, useChatStore } from '@/stores/chat';
+import { useWorkspacesStore } from '@/stores/workspaces';
 import { useWorkstationStore } from '@/stores/workstation';
 import type { ChatMessage } from '@/types/claude';
 import type { ArtifactItem, ArtifactKind } from '@/types/workstation';
@@ -140,12 +143,15 @@ function getArtifactIcon(kind: ArtifactKind) {
 export const MessageItem = memo(function MessageItem({ message }: Props) {
   const isUser = message.role === 'user';
   const { editAndFork, regenerate, switchBranch, isStreaming } = useChat();
+  const { t } = useI18n();
 
   const allMessages = useChatStore((s) => s.allMessages);
   const conversationId = useChatStore((s) => s.conversationId);
+  const activeWorkspaceId = useWorkspacesStore((s) => s.activeWorkspaceId);
   const artifactsByConversation = useArtifactsStore((s) => s.byConversation);
   const setActiveArtifact = useArtifactsStore((s) => s.setActiveArtifact);
   const openRightCanvas = useWorkstationStore((s) => s.openRightCanvas);
+  const setActiveNavView = useWorkstationStore((s) => s.setActiveNavView);
 
   const [copied, setCopied] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -309,6 +315,21 @@ export const MessageItem = memo(function MessageItem({ message }: Props) {
         detail: { messageId: message.id, defaultFormat: 'image' },
       }),
     );
+  };
+
+  const handleUpgradeToMission = async () => {
+    const goal = (displayText || rawFullText).trim();
+    if (!goal) return;
+    setActiveNavView('missions');
+    try {
+      const { useMissionsStore } = await import('@/stores/missions');
+      await useMissionsStore.getState().createMissionFromGoal({
+        goal,
+        workspaceId: activeWorkspaceId,
+      });
+    } catch (err) {
+      console.warn('upgrade message to mission failed', err);
+    }
   };
 
   const imageLightbox = (
@@ -509,6 +530,19 @@ export const MessageItem = memo(function MessageItem({ message }: Props) {
               >
                 <PencilIcon className="size-3" />
                 <span>编辑</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="message-upgrade-mission-button"
+                aria-label={t('chat.upgradeToMission')}
+                title={t('chat.upgradeToMissionTooltip')}
+                disabled={!displayText.trim() && !rawFullText.trim()}
+                onClick={() => void handleUpgradeToMission()}
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 hover:bg-muted hover:text-primary disabled:opacity-40"
+              >
+                <OrbitIcon className="size-3" />
+                <span>{t('chat.upgradeToMission')}</span>
               </button>
             </div>
           </div>
@@ -754,6 +788,19 @@ export const MessageItem = memo(function MessageItem({ message }: Props) {
               >
                 <Share2Icon className="size-3" />
                 <span>分享图</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="message-upgrade-mission-button"
+                aria-label={t('chat.upgradeToMission')}
+                title={t('chat.upgradeToMissionTooltip')}
+                disabled={!displayText.trim() && !rawFullText.trim()}
+                onClick={() => void handleUpgradeToMission()}
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 hover:bg-muted hover:text-primary disabled:opacity-40"
+              >
+                <OrbitIcon className="size-3" />
+                <span>{t('chat.upgradeToMission')}</span>
               </button>
             </div>
 

@@ -6,6 +6,7 @@ import {
   CopyIcon,
   CornerDownLeftIcon,
   DownloadIcon,
+  FastForwardIcon,
   FilmIcon,
   ImageIcon,
   ImagePlusIcon,
@@ -39,6 +40,7 @@ export interface MediaArtboardStageProps {
   kind: MediaKind;
   item: MediaGeneration | null;
   submitting: boolean;
+  continuingVideo?: boolean;
   sidebarCollapsed: boolean;
   pollingPaused?: boolean;
   pollingTimedOut?: boolean;
@@ -47,6 +49,7 @@ export interface MediaArtboardStageProps {
   onPickStarterPrompt: (prompt: string) => void;
   onInspect: (id: string) => void;
   onHandoffToVideo: (url: string, prompt: string) => void;
+  onContinueVideo?: (item: MediaGeneration, activeUrl: string) => Promise<void> | void;
   onUseAsReference: (url: string) => void;
   onReuseParams: (item: MediaGeneration) => void;
   onFillPromptToComposer?: (prompt: string) => void;
@@ -159,6 +162,7 @@ export function MediaArtboardStage({
   kind,
   item,
   submitting,
+  continuingVideo = false,
   sidebarCollapsed,
   pollingPaused = false,
   pollingTimedOut = false,
@@ -167,6 +171,7 @@ export function MediaArtboardStage({
   onPickStarterPrompt,
   onInspect,
   onHandoffToVideo,
+  onContinueVideo,
   onUseAsReference,
   onReuseParams,
   onFillPromptToComposer,
@@ -530,6 +535,22 @@ export function MediaArtboardStage({
                     data-testid="artboard-quick-actions"
                     className="pointer-events-auto absolute top-3 right-3 flex items-center gap-0.5 rounded-full border border-white/15 bg-zinc-950/75 px-1.5 py-1 text-white shadow-lg backdrop-blur-md opacity-0 -translate-y-1 transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] group-hover:translate-y-0 group-hover:opacity-100 focus-within:translate-y-0 focus-within:opacity-100"
                   >
+                    {onContinueVideo && (
+                      <button
+                        type="button"
+                        aria-label="续写下一段"
+                        disabled={continuingVideo}
+                        onClick={() => void onContinueVideo(item, activeUrl)}
+                        className="claw-press inline-flex h-7 items-center gap-1 rounded-full bg-primary/90 px-2.5 text-[11.5px] font-medium whitespace-nowrap text-primary-foreground transition-colors hover:bg-primary disabled:opacity-60 cursor-pointer"
+                      >
+                        {continuingVideo ? (
+                          <Spinner className="size-3 shrink-0" />
+                        ) : (
+                          <FastForwardIcon className="size-3.5 shrink-0" />
+                        )}
+                        <span>{continuingVideo ? '抽帧中…' : '续写下一段'}</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       aria-label={`放大检视：${item.prompt}`}
@@ -577,6 +598,22 @@ export function MediaArtboardStage({
                     data-testid="artboard-quick-actions"
                     className="pointer-events-auto absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-0.5 rounded-full border border-white/15 bg-zinc-950/75 px-1.5 py-1 text-white shadow-lg backdrop-blur-md opacity-0 translate-y-1 transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] group-hover:translate-y-0 group-hover:opacity-100 focus-within:translate-y-0 focus-within:opacity-100"
                   >
+                    {onContinueVideo && (
+                      <button
+                        type="button"
+                        aria-label="续写下一段"
+                        disabled={continuingVideo}
+                        onClick={() => void onContinueVideo(item, activeUrl)}
+                        className="claw-press inline-flex h-7 items-center gap-1 rounded-full bg-primary/90 px-2.5 text-[11.5px] font-medium whitespace-nowrap text-primary-foreground transition-colors hover:bg-primary disabled:opacity-60 cursor-pointer"
+                      >
+                        {continuingVideo ? (
+                          <Spinner className="size-3 shrink-0" />
+                        ) : (
+                          <FastForwardIcon className="size-3.5 shrink-0" />
+                        )}
+                        <span>{continuingVideo ? '抽帧中…' : '续写下一段'}</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       aria-label={`放大检视：${item.prompt}`}

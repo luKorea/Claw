@@ -110,11 +110,30 @@ pub fn map_video_aspect_to_size(aspect_ratio: &str, resolution: &str) -> &'stati
     }
 }
 
+pub const MIN_VIDEO_DURATION_SECS: i64 = 3;
+pub const MAX_VIDEO_DURATION_SECS: i64 = 30;
+
 pub fn normalize_minimax_duration(duration_secs: i64) -> i64 {
     if duration_secs >= 8 {
         10
     } else {
         6
+    }
+}
+
+/// 按上游视频模型族映射单段时长（前端已放宽为 5/8/10/15s）：
+/// - MiniMax Hailuo 原生端点安全映射为 6s / 10s（避免 400 参数拒绝）；
+/// - Wan / Kling / Seedance / Sora-2 / Veo-3 / 自定义中转站透传用户所选秒数并钳制在 3..=30。
+pub fn normalize_video_duration_for_target(
+    provider: &str,
+    model: &str,
+    duration_secs: i64,
+) -> i64 {
+    let clamped = duration_secs.clamp(MIN_VIDEO_DURATION_SECS, MAX_VIDEO_DURATION_SECS);
+    if is_minimax_video_target(provider, model) {
+        normalize_minimax_duration(clamped)
+    } else {
+        clamped
     }
 }
 

@@ -17,8 +17,9 @@ use super::types::{
 };
 use super::video_protocol::{
     is_minimax_video_target, is_wan3_video_model, map_video_size_for_model,
-    normalize_minimax_duration, normalize_minimax_resolution, parse_video_poll_response,
+    normalize_minimax_resolution, normalize_video_duration_for_target, parse_video_poll_response,
     parse_video_submit_response, record_video_route_error, should_try_next_video_endpoint,
+    MAX_VIDEO_DURATION_SECS, MIN_VIDEO_DURATION_SECS,
 };
 
 static VIDEO_TASK_BASE_URL_OVERRIDES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
@@ -57,7 +58,9 @@ pub(super) async fn generate_video_exec(input: GenerateVideoInput) -> AppResult<
         "i2v" => "i2v".to_string(),
         _ => "t2v".to_string(),
     };
-    let duration_secs = input.duration_secs.clamp(3, 30);
+    let duration_secs = input
+        .duration_secs
+        .clamp(MIN_VIDEO_DURATION_SECS, MAX_VIDEO_DURATION_SECS);
     let now = now_ms();
     let id = format!("media_{}", Uuid::new_v4());
     let pool = db::pool()?;
@@ -177,16 +180,15 @@ async fn submit_video_api(
     last_frame: Option<&str>,
 ) -> AppResult<VideoSubmitOutcome> {
     let client = build_http_client()?;
+    let effective_duration =
+        normalize_video_duration_for_target(&resolved.provider_id, &record.model, duration_secs);
 
     if is_minimax {
         let url = format!("{}/video_generation", resolved.base_url);
         let mut payload = Map::new();
         payload.insert("model".to_string(), json!(record.model));
         payload.insert("prompt".to_string(), json!(effective_prompt));
-        payload.insert(
-            "duration".to_string(),
-            json!(normalize_minimax_duration(duration_secs)),
-        );
+        payload.insert("duration".to_string(), json!(effective_duration));
         payload.insert(
             "resolution".to_string(),
             json!(normalize_minimax_resolution(&record.resolution)),
@@ -243,7 +245,7 @@ async fn submit_video_api(
         payload.insert("model".to_string(), json!(record.model));
         payload.insert("prompt".to_string(), json!(effective_prompt));
         payload.insert("aspect_ratio".to_string(), json!(record.aspect_ratio));
-        payload.insert("duration".to_string(), json!(duration_secs));
+        payload.insert("duration".to_string(), json!(effective_duration));
         payload.insert("resolution".to_string(), json!(record.resolution));
         payload.insert(
             "size".to_string(),
@@ -254,7 +256,10 @@ async fn submit_video_api(
             )),
         );
         if route == "videos" {
-            payload.insert("seconds".to_string(), json!(duration_secs.to_string()));
+            payload.insert(
+                "seconds".to_string(),
+                json!(effective_duration.to_string()),
+            );
         }
         let first_opt = first_frame.map(str::trim).filter(|s| !s.is_empty());
         let last_opt = last_frame.map(str::trim).filter(|s| !s.is_empty());

@@ -368,9 +368,54 @@ fn maps_aspect_ratio_and_resolution_to_standard_sizes() {
     assert_eq!(normalize_minimax_aspect_ratio("21:9"), "21:9");
     assert_eq!(normalize_minimax_aspect_ratio("weird"), "1:1");
     assert_eq!(normalize_minimax_duration(5), 6);
+    assert_eq!(normalize_minimax_duration(8), 10);
     assert_eq!(normalize_minimax_duration(10), 10);
+    assert_eq!(normalize_minimax_duration(15), 10);
     assert_eq!(normalize_minimax_resolution("1080p"), "1080P");
     assert_eq!(normalize_minimax_resolution("720p"), "768P");
+}
+
+#[test]
+fn normalizes_relaxed_video_durations_per_model_family() {
+    // MiniMax Hailuo native target safely maps to 6s / 10s
+    assert_eq!(
+        normalize_video_duration_for_target("minimaxi", "MiniMax-Hailuo-02", 5),
+        6
+    );
+    assert_eq!(
+        normalize_video_duration_for_target("minimaxi", "MiniMax-Hailuo-02", 8),
+        10
+    );
+    assert_eq!(
+        normalize_video_duration_for_target("minimaxi", "MiniMax-Hailuo-02", 10),
+        10
+    );
+    assert_eq!(
+        normalize_video_duration_for_target("minimaxi", "MiniMax-Hailuo-02", 15),
+        10
+    );
+    assert_eq!(
+        normalize_video_duration_for_target("openai", "minimax-hailuo-2.3", 15),
+        10
+    );
+
+    // Wan / Kling / Seedance / Sora-2 / Veo-3 / custom relays pass through 5/8/10/15s and clamp 3..=30
+    for (provider, model) in [
+        ("openai", "wan3.0-video"),
+        ("openai", "kling-v2-master"),
+        ("openai", "seedance-1.0-pro"),
+        ("openai", "sora-2"),
+        ("openai", "veo-3"),
+        ("custom:relay_1", "MiniMax-Hailuo-02"),
+        ("custom:relay_1", "sora-2"),
+    ] {
+        assert_eq!(normalize_video_duration_for_target(provider, model, 1), 3);
+        assert_eq!(normalize_video_duration_for_target(provider, model, 5), 5);
+        assert_eq!(normalize_video_duration_for_target(provider, model, 8), 8);
+        assert_eq!(normalize_video_duration_for_target(provider, model, 10), 10);
+        assert_eq!(normalize_video_duration_for_target(provider, model, 15), 15);
+        assert_eq!(normalize_video_duration_for_target(provider, model, 45), 30);
+    }
 }
 
 #[test]

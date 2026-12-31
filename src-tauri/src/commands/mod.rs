@@ -1,9 +1,11 @@
+pub mod browser_cdp;
 pub mod conversation;
 pub mod custom_provider;
 pub mod desktop;
 pub mod mcp;
 pub mod media;
 pub mod minimax;
+pub mod mission;
 pub mod models;
 pub mod prompt;
 pub mod settings;

@@ -1,4 +1,5 @@
 import { tauriInvoke } from '@/lib/tauri-bridge';
+import { executeBrowserTool, isBrowserToolName } from '@/lib/agi/browser-tools';
 import { getApiKey } from '@/lib/keyring';
 import { callMcpTool } from '@/lib/mcp';
 import { buildArtifactFromToolInput } from '@/lib/artifacts';
@@ -457,8 +458,12 @@ export async function executeBuiltinTool(
           content: 'spawn_subagent 必须由 chat-engine 运行时调度执行',
         };
       }
-      default:
+      default: {
+        if (isBrowserToolName(name)) {
+          return executeBrowserTool(name, input);
+        }
         return { ok: false, content: `未知工具: ${name}` };
+      }
     }
   } catch (err) {
     return {

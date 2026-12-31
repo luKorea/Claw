@@ -1,9 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from 'react';
+import { OrbitIcon } from 'lucide-react';
 
 import { useChat } from '@/hooks/useChat';
 import { useConversations } from '@/hooks/useConversations';
 import { usePrompts } from '@/hooks/usePrompts';
 import { useTimeoutMessage } from '@/hooks/useTimeoutMessage';
+import { useI18n } from '@/lib/i18n';
 import { resolveModelSupportsThinking } from '@/lib/model-routing';
 import { cn, uuid } from '@/lib/utils';
 import { useKnowledgeStore } from '@/stores/knowledge';
@@ -30,6 +39,7 @@ import {
   MAX_ROWS,
   type MessageInputProps,
   type PendingPreset,
+  type SlashOption,
 } from './composer/types';
 import { useAttachmentsAndPaste } from './composer/useAttachmentsAndPaste';
 import { useComposerActions } from './composer/useComposerActions';
@@ -59,6 +69,7 @@ export function MessageInput({ onSend, className }: MessageInputProps) {
   const [budgetOpen, setBudgetOpen] = useState(false);
 
   const [toast, showToast] = useTimeoutMessage(2600);
+  const { t } = useI18n();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -266,7 +277,38 @@ export function MessageInput({ onSend, className }: MessageInputProps) {
 
   const openUrlInput = useCallback(() => setUrlInputOpen(true), []);
 
-  const popovers = useComposerPopovers({
+  const launchMissionFromSlash = useCallback(
+    async (rawGoal: string) => {
+      const goal = rawGoal.trim();
+      resetTextareaHeight();
+      clearDraft();
+      setActiveNavView('missions');
+      if (!goal) {
+        showToast(t('chat.missionOpenedToast'));
+        return;
+      }
+      try {
+        const { useMissionsStore } = await import('@/stores/missions');
+        await useMissionsStore.getState().createMissionFromGoal({
+          goal,
+          workspaceId: activeWorkspaceId,
+        });
+        showToast(t('chat.missionCreatedToast'));
+      } catch (err) {
+        console.warn('create mission from /mission failed', err);
+      }
+    },
+    [
+      activeWorkspaceId,
+      clearDraft,
+      resetTextareaHeight,
+      setActiveNavView,
+      showToast,
+      t,
+    ],
+  );
+
+  const rawPopovers = useComposerPopovers({
     text,
     setText,
     activeWorkspace,
@@ -288,6 +330,36 @@ export function MessageInput({ onSend, className }: MessageInputProps) {
     onOpenUrlInput: openUrlInput,
     onClearDraft: clearDraft,
   });
+
+  const popovers = useMemo(() => {
+    if (!rawPopovers.isSlashOpen) return rawPopovers;
+    const raw = text.slice(1).trim();
+    const cmdToken = raw.split(/\s+/)[0]?.toLocaleLowerCase() ?? '';
+    const desc = t('chat.slashMissionDesc');
+    const matchesMission =
+      !cmdToken ||
+      'mission'.includes(cmdToken) ||
+      desc.toLocaleLowerCase().includes(cmdToken) ||
+      '任务'.includes(cmdToken);
+
+    if (!matchesMission) return rawPopovers;
+
+    const missionOption: SlashOption = {
+      id: 'slash-mission',
+      command: '/mission',
+      label: '/mission',
+      description: desc,
+      badge: 'AGI',
+      icon: OrbitIcon,
+      onExecute: (rest) => launchMissionFromSlash(rest),
+    };
+    const slashOptions = [missionOption, ...rawPopovers.slashOptions];
+    return {
+      ...rawPopovers,
+      slashOptions,
+      activePopoverCount: slashOptions.length,
+    };
+  }, [launchMissionFromSlash, rawPopovers, t, text]);
 
   const voice = useVoiceInput({ insertTextIntoComposer, showToast });
 
@@ -335,6 +407,40 @@ export function MessageInput({ onSend, className }: MessageInputProps) {
     showToast,
     onSend,
   });
+
+  const handleSubmit = useCallback(async () => {
+    const trimmed = text.trim();
+    if (trimmed.toLocaleLowerCase() === '/mission' || /^\/mission\s+/i.test(trimmed)) {
+      const goal = trimmed.replace(/^\/mission\b/i, '').trim();
+      await launchMissionFromSlash(goal);
+      return;
+    }
+    await actions.submit();
+  }, [actions, launchMissionFromSlash, text]);
+
+  const handleTextareaKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLTextAreaElement>) => {
+      if (
+        sendShortcut === 'enter' &&
+        e.key === 'Enter' &&
+        !e.shiftKey &&
+        !e.nativeEvent.isComposing
+      ) {
+        const trimmed = text.trim();
+        if (
+          trimmed.toLocaleLowerCase() === '/mission' ||
+          /^\/mission\s+/i.test(trimmed)
+        ) {
+          e.preventDefault();
+          const goal = trimmed.replace(/^\/mission\b/i, '').trim();
+          void launchMissionFromSlash(goal);
+          return;
+        }
+      }
+      actions.handleKeyDown(e);
+    },
+    [actions, launchMissionFromSlash, sendShortcut, text],
+  );
 
   const triggerAtMention = useCallback(() => {
     setText((prev) =>
@@ -466,7 +572,7 @@ export function MessageInput({ onSend, className }: MessageInputProps) {
                 setText(e.target.value);
                 adjustHeight();
               }}
-              onKeyDown={actions.handleKeyDown}
+              onKeyDown={handleTextareaKeyDown}
               onPaste={attachState.handlePaste}
               placeholder={
                 isStreaming
@@ -551,7 +657,7 @@ export function MessageInput({ onSend, className }: MessageInputProps) {
             voiceSeconds={voice.voiceSeconds}
             onToggleVoice={() => void voice.handleVoiceToggle()}
             onCancel={cancel}
-            onSubmit={() => void actions.submit()}
+            onSubmit={() => void handleSubmit()}
           />
         </div>
       </div>

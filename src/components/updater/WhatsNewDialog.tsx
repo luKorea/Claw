@@ -27,7 +27,7 @@ import { resolveLocale, type ResolvedLocale } from '@/lib/i18n';
 import { useSettingsStore } from '@/stores/settings';
 
 export const OPEN_WHATS_NEW_EVENT = 'claw:open-whats-new';
-export const APP_RELEASE_VERSION = '2.2.0';
+export const APP_RELEASE_VERSION = '3.0.0';
 
 const BRAND_ICON_SRC = '/brand/final/claw-ui-mark.svg';
 
@@ -45,6 +45,51 @@ interface HighlightItem {
 }
 
 const RELEASE_HIGHLIGHTS: readonly HighlightItem[] = [
+  {
+    id: 'agi-missions-swarm',
+    icon: RocketIcon,
+    category: { 'zh-CN': 'AGI 任务台', 'en-US': 'AGI Missions' },
+    title: {
+      'zh-CN': 'DAG 自主长程引擎与 5 角色 Swarm 编队',
+      'en-US': 'Autonomous DAG Mission Engine & 5-Role Swarm',
+    },
+    description: {
+      'zh-CN':
+        '新增独立「AGI 任务台」与 `/mission` 一键升级，支持无环 DAG 规划、并发调度、3 档审批、步数/费用熔断与 5 角色协同泳道。',
+      'en-US':
+        'New Missions workstation and `/mission` upgrade with DAG planning, concurrent execution, 3-tier approvals, cost circuit breakers, and 5-role Swarm lanes.',
+    },
+  },
+  {
+    id: 'long-video-director',
+    icon: SparklesIcon,
+    category: { 'zh-CN': '长视频导演台', 'en-US': 'Video Director' },
+    title: {
+      'zh-CN': '全链路尾帧续写、AI 拆镜与 FFmpeg 合成',
+      'en-US': 'Last-Frame Continuation, AI Storyboard & FFmpeg Stitch',
+    },
+    description: {
+      'zh-CN':
+        '单段时长放宽至 5–15s，支持零依赖秒提尾帧续写、AI 拆镜队列、定妆锚点、TTS 旁白与 FFmpeg xfade/字幕合成（无 FFmpeg 自动优雅连播）。',
+      'en-US':
+        '5–15s clips, zero-dep last-frame continuation, AI shot breakdown, style anchor, TTS voiceover, and FFmpeg xfade/subtitle stitching with seamless fallback playback.',
+    },
+  },
+  {
+    id: 'native-cdp-browser',
+    icon: GlobeIcon,
+    category: { 'zh-CN': '浏览器操控', 'en-US': 'Browser Agent' },
+    title: {
+      'zh-CN': '零重型依赖本机 Chrome / Edge CDP 引擎',
+      'en-US': 'Zero-Dep Local Chrome / Edge CDP Agent',
+    },
+    description: {
+      'zh-CN':
+        '直连本机隔离浏览器实例，提供 8 项自主网页操控工具、实时截屏回传视窗与 SSRF / localhost 白名单安全护栏。',
+      'en-US':
+        'Direct CDP control over isolated local Chrome/Edge with 8 autonomous browser tools, live screenshot viewport, and strict SSRF + localhost guards.',
+    },
+  },
   {
     id: 'at-rest-security',
     icon: ShieldCheckIcon,

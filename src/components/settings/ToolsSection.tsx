@@ -1,13 +1,23 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import {
   CheckCircle2Icon,
   EyeIcon,
   FolderCheckIcon,
+  GlobeIcon,
+  MonitorIcon,
+  RefreshCwIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
   ZapIcon,
 } from 'lucide-react';
 
+import {
+  browserDetectRuntime,
+  getBrowserAgentSettings,
+  saveBrowserAgentSettings,
+} from '@/lib/agi/browser-tools';
+import type { BrowserRuntimeStatus } from '@/lib/agi/types';
+import { useI18n } from '@/lib/i18n';
 import { useToolsStore } from '@/stores/tools';
 import { useSettingsStore } from '@/stores/settings';
 import { useToolEnabled } from '@/hooks/useToolEnabled';
@@ -16,10 +26,12 @@ import { cn } from '@/lib/utils';
 import type { ToolDefinition } from '@/types/tool';
 import type { ApprovalMode } from '@/types/workstation';
 
-import { Card } from '@/components/ui/card';
-import { Switch } from '@/components/ui/switch';
-import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Switch } from '@/components/ui/switch';
 
 interface ApprovalPolicyOption {
   id: ApprovalMode;
@@ -206,12 +218,46 @@ function ToolRow({ tool }: { tool: ToolDefinition }) {
 }
 
 export function ToolsSection() {
+  const { t } = useI18n();
   const disabled = useToolsStore((s) => s.disabled);
   const webFetchEnabled = useSettingsStore((s) => s.webFetchEnabled);
   const defaultApprovalMode = useSettingsStore((s) => s.defaultApprovalMode);
   const setDefaultApprovalMode = useSettingsStore(
     (s) => s.setDefaultApprovalMode,
   );
+
+  const [browserSettings, setBrowserSettings] = useState(() =>
+    getBrowserAgentSettings(),
+  );
+  const [browserPathDraft, setBrowserPathDraft] = useState(
+    () => getBrowserAgentSettings().executablePath,
+  );
+  const [detectingBrowser, setDetectingBrowser] = useState(false);
+  const [detectedRuntime, setDetectedRuntime] =
+    useState<BrowserRuntimeStatus | null>(null);
+
+  const handleCommitBrowserPath = (nextPath: string) => {
+    const updated = saveBrowserAgentSettings({ executablePath: nextPath });
+    setBrowserSettings(updated);
+    setBrowserPathDraft(updated.executablePath);
+  };
+
+  const handleToggleAllowLocalhost = (allowed: boolean) => {
+    const updated = saveBrowserAgentSettings({ allowLocalhost: allowed });
+    setBrowserSettings(updated);
+  };
+
+  const handleDetectBrowser = async () => {
+    setDetectingBrowser(true);
+    try {
+      const status = await browserDetectRuntime(
+        browserPathDraft.trim() || undefined,
+      );
+      setDetectedRuntime(status);
+    } finally {
+      setDetectingBrowser(false);
+    }
+  };
 
   const grouped = useMemo(() => {
     const disabledSet = new Set(disabled);
@@ -290,13 +336,122 @@ export function ToolsSection() {
         </div>
       </section>
 
+      {/* Browser Agent (Local Chrome / Edge CDP) Settings */}
+      <section
+        data-testid="browser-agent-settings"
+        className="space-y-3 border-t pt-5"
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <MonitorIcon className="size-4 text-primary" />
+            <div>
+              <h3 className="text-sm font-semibold">
+                {t('settings.browser.title')}
+              </h3>
+              <p className="text-xs text-muted-foreground">
+                {t('settings.browser.desc')}
+              </p>
+            </div>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={detectingBrowser}
+            onClick={() => void handleDetectBrowser()}
+            className="h-7.5 shrink-0 gap-1.5 text-xs"
+          >
+            <RefreshCwIcon
+              className={cn('size-3', detectingBrowser && 'animate-spin')}
+            />
+            {t('settings.browser.detectBtn')}
+          </Button>
+        </div>
+
+        <Card className="space-y-4 p-4 shadow-2xs">
+          <div className="space-y-1.5">
+            <Label
+              htmlFor="browser-executable-path"
+              className="text-xs font-medium"
+            >
+              {t('settings.browser.pathLabel')}
+            </Label>
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                id="browser-executable-path"
+                aria-label={t('settings.browser.pathLabel')}
+                value={browserPathDraft}
+                onChange={(e) => setBrowserPathDraft(e.target.value)}
+                onBlur={() => handleCommitBrowserPath(browserPathDraft)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleCommitBrowserPath(browserPathDraft);
+                  }
+                }}
+                placeholder={t('settings.browser.pathPlaceholder')}
+                className="h-8 min-w-[220px] flex-1 font-mono text-xs"
+              />
+              {browserPathDraft && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => handleCommitBrowserPath('')}
+                  className="h-8 px-2.5 text-xs"
+                >
+                  {t('settings.browser.clearBtn')}
+                </Button>
+              )}
+            </div>
+            {detectedRuntime && (
+              <p
+                data-testid="browser-detect-status"
+                className={cn(
+                  'text-[11px]',
+                  detectedRuntime.available
+                    ? 'text-emerald-700 dark:text-emerald-300'
+                    : 'text-amber-700 dark:text-amber-300',
+                )}
+              >
+                {detectedRuntime.available
+                  ? t('settings.browser.detected', {
+                      path:
+                        detectedRuntime.executablePath ??
+                        detectedRuntime.browserName ??
+                        'Chrome',
+                    })
+                  : detectedRuntime.error ?? t('settings.browser.notFound')}
+              </p>
+            )}
+          </div>
+
+          <div className="flex items-start justify-between gap-4 border-t border-border/70 pt-3">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                <GlobeIcon className="size-3.5 text-primary" />
+                <span>{t('settings.browser.localhostLabel')}</span>
+              </div>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                {t('settings.browser.localhostDesc')}
+              </p>
+            </div>
+            <Switch
+              aria-label={t('settings.browser.localhostLabel')}
+              checked={browserSettings.allowLocalhost}
+              onCheckedChange={handleToggleAllowLocalhost}
+            />
+          </div>
+        </Card>
+      </section>
+
       {/* Builtin Tools Categorized Grid */}
       <section className="space-y-4 border-t pt-5">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
             <h3 className="text-sm font-semibold">内置工具</h3>
             <p className="mt-1 text-xs text-muted-foreground">
-              Claw 2.0 内置 13 项自主工具，关闭后模型将不可调用。写文件与终端执行受工作区审批模式保护。
+              Claw 3.0 内置 {BUILTIN_TOOLS.length} 项自主工具（含本机 CDP Browser Agent），关闭后模型将不可调用。写文件与终端执行受工作区审批模式保护。
             </p>
           </div>
           <Badge variant="secondary" className="tabular-nums">

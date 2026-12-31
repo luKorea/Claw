@@ -41,6 +41,11 @@ const ArenaView = lazy(() =>
     default: m.ArenaView,
   })),
 );
+const MissionsView = lazy(() =>
+  import('@/components/missions/MissionsView').then((m) => ({
+    default: m.MissionsView,
+  })),
+);
 const AgentsSkillsView = lazy(() =>
   import('@/components/studios/AgentsSkillsView').then((m) => ({
     default: m.AgentsSkillsView,
@@ -99,7 +104,7 @@ const ShortcutsOverlay = lazy(() =>
 
 // 与 WhatsNewDialog.tsx 保持同值，避免静态导入懒加载弹窗进入主入口分包
 const OPEN_WHATS_NEW_EVENT = 'claw:open-whats-new';
-const APP_RELEASE_VERSION = '2.2.0';
+const APP_RELEASE_VERSION = '3.0.0';
 
 function LazyViewFallback({ transparent = false }: { transparent?: boolean }) {
   return (
@@ -602,6 +607,8 @@ function WorkstationShell() {
                 />
               ) : activeNavView === 'arena' ? (
                 <ArenaView />
+              ) : activeNavView === 'missions' ? (
+                <MissionsView />
               ) : activeNavView === 'agents' || activeNavView === 'skills' ? (
                 <AgentsSkillsView />
               ) : activeNavView === 'knowledge' ? (

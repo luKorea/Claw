@@ -336,7 +336,7 @@ test('4. Settings smoke: RRZ custom provider zero-hang & keyless share, Voice ST
   await expect(page.getByRole('heading', { name: 'RRZ' })).toBeVisible();
 
   // Switch away to Anthropic and immediately back to RRZ to verify zero re-render hang
-  await page.getByRole('button', { name: /Anthropic/ }).click();
+  await page.getByRole('button', { name: /Anthropic/ }).first().click();
   await expect(page.getByRole('heading', { name: 'Anthropic' })).toBeVisible();
 
   const openStartMs = Date.now();
@@ -464,4 +464,35 @@ test('4. Settings smoke: RRZ custom provider zero-hang & keyless share, Voice ST
       page.evaluate(() => document.documentElement.classList.contains('light')),
     )
     .toBe(true);
+});
+
+test('5. Claw v3.0 smoke: AGI Missions DAG/Swarm/Evolution, Long-Video Director & Settings Browser Agent', async ({
+  page,
+}) => {
+  await gotoWorkstation(page);
+
+  // 5a. AGI Missions Workstation: create from template, verify DAG & Swarm views + EvolutionDrawer
+  await page.locator('button[data-nav-view="missions"]').click();
+  await expect(page.getByText('30 秒品牌宣传长视频')).toBeVisible();
+  await page.getByRole('button', { name: /30 秒品牌宣传长视频/ }).click();
+
+  const dagTab = page.getByRole('tab', { name: /DAG/ });
+  const swarmTab = page.getByRole('tab', { name: /Swarm/ });
+  await expect(dagTab).toBeVisible();
+  await expect(swarmTab).toBeVisible();
+
+  await swarmTab.click();
+  await expect(page.getByText('主控架构师').first()).toBeVisible();
+  await expect(page.getByText('视觉导演').first()).toBeVisible();
+
+  // 5b. Long-Video Director Studio inside Media Studio
+  await page.locator('button[data-nav-view="media"]').click();
+  await page.getByRole('button', { name: '长视频导演' }).click();
+  await expect(page.getByText('长视频导演台').first()).toBeVisible();
+
+  // 5c. Settings -> Tools: Browser Agent config + 21 builtin tools copy consistency
+  await page.locator('button[data-nav-view="settings"]').click();
+  await page.getByRole('button', { name: '内置工具与安全' }).click();
+  await expect(page.getByText('设置默认审批策略与 21 项内置自主工具开关')).toBeVisible();
+  await expect(page.getByRole('heading', { name: /Browser Agent/ })).toBeVisible();
 });

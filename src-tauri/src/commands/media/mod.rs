@@ -1,3 +1,4 @@
+pub mod ffmpeg_stitch;
 mod image;
 mod storage;
 mod types;
@@ -29,11 +30,17 @@ pub use types::{
     MediaGeneration, ResolvedMediaProvider, VideoPollOutcome, VideoSubmitOutcome,
 };
 #[allow(unused_imports)]
+pub use ffmpeg_stitch::{
+    detect_ffmpeg_status, extract_video_last_frame, stitch_storyboard_video, FfmpegStatus,
+    StitchShotInput, StitchStoryboardInput, StitchStoryboardResult,
+};
+#[allow(unused_imports)]
 pub use video_protocol::{
     is_minimax_video_target, is_missing_video_route_error, is_wan3_video_model,
     map_video_aspect_to_size, map_video_size_for_model, map_wan3_video_size,
-    normalize_minimax_duration, normalize_minimax_resolution, parse_video_poll_response,
-    parse_video_submit_response, record_video_route_error, should_try_next_video_endpoint,
+    normalize_minimax_duration, normalize_minimax_resolution, normalize_video_duration_for_target,
+    parse_video_poll_response, parse_video_submit_response, record_video_route_error,
+    should_try_next_video_endpoint,
 };
 
 #[tauri::command]

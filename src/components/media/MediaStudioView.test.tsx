@@ -1915,4 +1915,104 @@ describe('MediaStudioView (2-Pane Studio Architecture + Capsule Composer)', () =
     );
     expect(screen.queryByTestId('ratio-suggestion-chip')).not.toBeInTheDocument();
   });
+
+  it('v3.0：支持 15s 单镜时长、已完成视频一键「续写下一段」抽尾帧回填，以及顶栏切换至长视频导演台', async () => {
+    const EXTRACTED_LAST_FRAME = 'data:image/png;base64,CONTINUELASTFRAME';
+    mockedInvoke.mockImplementation(async (command, args) => {
+      if (command === 'list_media_generations') {
+        return [
+          makeVideoItem({
+            id: 'vid-continue-1',
+            prompt: '清晨咖啡馆雨窗缓慢推镜',
+            durationSecs: 10,
+            outputUrls: ['https://cdn.example.com/coffee-rain.mp4'],
+          }),
+        ];
+      }
+      if (command === 'extract_video_last_frame') {
+        expect(args).toEqual({ source: 'https://cdn.example.com/coffee-rain.mp4' });
+        return EXTRACTED_LAST_FRAME;
+      }
+      if (command === 'generate_video') {
+        const input = (args as { input: GenerateVideoInput }).input;
+        return makeVideoItem({
+          id: 'vid-continue-2',
+          mode: input.mode,
+          prompt: input.prompt,
+          durationSecs: input.durationSecs,
+          sourceImageUrl: input.firstFrameDataUrl,
+          status: 'running',
+          progress: 20,
+          outputUrls: [],
+        });
+      }
+      if (command === 'list_storyboards') return [];
+      if (command === 'detect_ffmpeg_status') {
+        return {
+          available: false,
+          ffmpegPath: null,
+          ffprobePath: null,
+          version: null,
+          installHint: 'brew install ffmpeg',
+        };
+      }
+      if (command === 'list_custom_providers') return [];
+      return undefined;
+    });
+
+    // 模拟离屏 <video> 触发 error 以走 Rust extract_video_last_frame 兜底
+    const origCreateElement = document.createElement.bind(document);
+    vi.spyOn(document, 'createElement').mockImplementation(((tag: string) => {
+      if (tag === 'video') {
+        const el = origCreateElement('video');
+        Object.defineProperty(el, 'src', {
+          set() {
+            queueMicrotask(() => {
+              el.dispatchEvent(new Event('error'));
+            });
+          },
+          configurable: true,
+        });
+        return el;
+      }
+      return origCreateElement(tag);
+    }) as typeof document.createElement);
+
+    render(<MediaStudioView />);
+
+    // 切到 AI 生视频，验证 15s 时长选项存在且可选
+    fireEvent.click(screen.getByRole('tab', { name: /AI 生视频/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '续写下一段' })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '时长与清晰度' }));
+    const btn15s = await screen.findByRole('button', { name: '15s' });
+    fireEvent.click(btn15s);
+    expect(screen.getByRole('button', { name: '时长与清晰度' })).toHaveTextContent(
+      '15s',
+    );
+
+    // 点击「续写下一段」：自动抽尾帧并填入首帧，生成承接提示词进入待生成态
+    fireEvent.click(screen.getByRole('button', { name: '续写下一段' }));
+    await waitFor(() => {
+      expect(screen.getByText('已提取视频尾帧并填入首帧，可直接续写下一段')).toBeInTheDocument();
+    });
+
+    const videoPromptInput = screen.getByLabelText('分镜描述') as HTMLTextAreaElement;
+    expect(videoPromptInput.value).toContain('承接上一镜尾帧');
+    expect(videoPromptInput.value).toContain('清晨咖啡馆雨窗缓慢推镜');
+
+    // 点击顶栏「长视频导演」切换至长视频导演台
+    fireEvent.click(screen.getByRole('button', { name: '长视频导演' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('storyboard-director-view')).toBeInTheDocument();
+    });
+
+    // 切回 AI 生图
+    fireEvent.click(screen.getByRole('button', { name: 'AI 生图' }));
+    await waitFor(() => {
+      expect(screen.getByLabelText('生图历史列表')).toBeInTheDocument();
+    });
+  });
 });

@@ -72,7 +72,7 @@ describe('Agent 2.0 runtime: approval gate, subagent, multimodal & toolbelt', ()
   });
 
   describe('needsToolApproval policy matrix', () => {
-    it('默认 MAX_TOOL_ROUNDS 升级为 25 且内置完整 13 工具带', () => {
+    it('默认 MAX_TOOL_ROUNDS 升级为 25 且内置完整 21 工具带（含 8 个 CDP 浏览器工具）', () => {
       expect(MAX_TOOL_ROUNDS).toBe(25);
       expect(BUILTIN_TOOLS.map((t) => t.name)).toEqual([
         'read_file',
@@ -88,6 +88,14 @@ describe('Agent 2.0 runtime: approval gate, subagent, multimodal & toolbelt', ()
         'memory_save',
         'create_artifact',
         'spawn_subagent',
+        'browser_navigate',
+        'browser_snapshot',
+        'browser_click',
+        'browser_type',
+        'browser_scroll',
+        'browser_screenshot',
+        'browser_extract',
+        'browser_close',
       ]);
     });
 

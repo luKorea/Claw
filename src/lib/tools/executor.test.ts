@@ -429,4 +429,48 @@ describe('lib/tools/executor', () => {
       });
     });
   });
+
+  describe('CDP Browser 工具路由', () => {
+    it('executeTool 将 browser_navigate / browser_click / browser_close 路由到 CDP 命令并拦截危险 URL', async () => {
+      mockedInvoke.mockResolvedValueOnce({
+        sessionId: 'cdp_1',
+        url: 'https://example.com/',
+        title: 'Example',
+        headless: true,
+        browserName: 'Chrome',
+      });
+      const navRes = await executeTool('browser_navigate', {
+        url: 'https://example.com',
+      });
+      expect(navRes.ok).toBe(true);
+      expect(mockedInvoke).toHaveBeenLastCalledWith('browser_navigate', {
+        input: expect.objectContaining({ url: 'https://example.com/' }),
+      });
+
+      const ssrfBlocked = await executeTool('browser_navigate', {
+        url: 'file:///etc/passwd',
+      });
+      expect(ssrfBlocked.ok).toBe(false);
+      expect(ssrfBlocked.content).toContain('危险协议');
+
+      mockedInvoke.mockResolvedValueOnce({
+        sessionId: 'cdp_1',
+        ok: true,
+        url: 'https://example.com/',
+        title: 'Example',
+        message: 'clicked',
+      });
+      const clickRes = await executeTool('browser_click', {
+        ref_or_selector: 'e1',
+      });
+      expect(clickRes.ok).toBe(true);
+      expect(mockedInvoke).toHaveBeenLastCalledWith('browser_click', {
+        input: { target: 'e1' },
+      });
+
+      mockedInvoke.mockResolvedValueOnce(true);
+      const closeRes = await executeTool('browser_close', {});
+      expect(closeRes.ok).toBe(true);
+    });
+  });
 });

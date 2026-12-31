@@ -54,6 +54,7 @@ pub(crate) fn tighten_file_permissions(_path: &Path) -> AppResult<()> {
 const INIT_SQL: &str = include_str!("migrations/0001_init.sql");
 const WORKSTATION_SQL: &str = include_str!("migrations/0002_agent_workstation.sql");
 const COMMERCIAL_HARDENING_SQL: &str = include_str!("migrations/0004_commercial_hardening.sql");
+const V3_AGI_DIRECTOR_SQL: &str = include_str!("migrations/0005_v3_agi_director.sql");
 
 async fn table_columns(pool: &SqlitePool, table: &str) -> AppResult<Vec<String>> {
     let pragma = format!("PRAGMA table_info({table})");
@@ -342,7 +343,7 @@ async fn backfill_messages_fts_if_empty(pool: &SqlitePool) -> AppResult<()> {
     Ok(())
 }
 
-/// 执行 0001 + 0002 + 0004 全量幂等迁移（同时供生产 `init_pool` 和单元测试调用）。
+/// 执行 0001 + 0002 + 0004 + 0005 全量幂等迁移（同时供生产 `init_pool` 和单元测试调用）。
 pub async fn apply_migrations(pool: &SqlitePool) -> AppResult<()> {
     sqlx::raw_sql(INIT_SQL).execute(pool).await?;
     ensure_custom_provider_stream_mode(pool).await?;
@@ -353,6 +354,7 @@ pub async fn apply_migrations(pool: &SqlitePool) -> AppResult<()> {
     ensure_message_columns(pool).await?;
     ensure_commercial_hardening_columns(pool).await?;
     sqlx::raw_sql(COMMERCIAL_HARDENING_SQL).execute(pool).await?;
+    sqlx::raw_sql(V3_AGI_DIRECTOR_SQL).execute(pool).await?;
     seed_builtin_agent_profiles(pool).await?;
     backfill_messages_fts_if_empty(pool).await?;
     Ok(())
@@ -370,7 +372,7 @@ pub async fn init_pool(app: &tauri::AppHandle) -> AppResult<()> {
     if let Err(err) = crate::commands::settings::init_runtime_master_key_at(&key_path) {
         log::error!("failed to initialize local api_key master key: {err}");
     }
-    log::info!("db initialized (v2 workstation schema)");
+    log::info!("db initialized (v3 agi director schema)");
     Ok(())
 }
 
@@ -538,6 +540,10 @@ mod tests {
             "automation_runs",
             "messages_fts",
             "media_generations",
+            "missions",
+            "mission_nodes",
+            "storyboards",
+            "storyboard_shots",
         ] {
             let exists: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1",
@@ -547,6 +553,64 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(exists, 1, "missing table {table}");
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_migrations_0005_creates_v3_tables_indexes_and_triggers_idempotently() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        apply_migrations(&pool).await.unwrap();
+        apply_migrations(&pool).await.unwrap();
+
+        for table in [
+            "missions",
+            "mission_nodes",
+            "storyboards",
+            "storyboard_shots",
+        ] {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            )
+            .bind(table)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(exists, 1, "missing v3 table {table}");
+        }
+
+        for index in [
+            "idx_missions_updated_at",
+            "idx_mission_nodes_mission",
+            "idx_storyboards_updated_at",
+            "idx_storyboard_shots_sb",
+        ] {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+            )
+            .bind(index)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(exists, 1, "missing v3 index {index}");
+        }
+
+        for trigger in [
+            "trg_missions_delete_nodes",
+            "trg_storyboards_delete_shots",
+        ] {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+            )
+            .bind(trigger)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(exists, 1, "missing v3 trigger {trigger}");
         }
     }
 

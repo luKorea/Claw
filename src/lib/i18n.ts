@@ -43,6 +43,15 @@ const MESSAGES = {
   'rail.mediaTooltip': ['AI 生图与生视频', 'AI Image & Video Studio'],
   'rail.arena': ['多模型 Arena', 'Multi-Model Arena'],
   'rail.arenaTooltip': ['多模型 Arena 同屏对比', 'Multi-Model Arena Side-by-Side'],
+  'rail.missions': ['AGI 任务台', 'AGI Missions'],
+  'rail.missionsTooltip': [
+    'AGI 自主长程任务台与多 Agent Swarm',
+    'AGI Autonomous Missions & Multi-Agent Swarm',
+  ],
+  'rail.runningMissions': [
+    '{count} 个自主任务运行中',
+    '{count} autonomous missions running',
+  ],
   'rail.agents': ['Agent 与 Skills', 'Agents & Skills'],
   'rail.knowledge': ['本地知识库', 'Knowledge Base'],
   'rail.memories': ['长期记忆', 'Memory'],
@@ -93,8 +102,8 @@ const MESSAGES = {
   ],
   'settings.section.tools': ['内置工具与安全', 'Built-in Tools & Safety'],
   'settings.section.toolsDesc': [
-    '设置默认审批策略与 13 项内置自主工具开关',
-    'Configure default approval policy and 13 built-in autonomous tools',
+    '设置默认审批策略与 21 项内置自主工具开关',
+    'Configure default approval policy and 21 built-in autonomous tools',
   ],
   'settings.section.display': ['常规与显示', 'General & Display'],
   'settings.section.displayDesc': [
@@ -410,6 +419,236 @@ const MESSAGES = {
   'onboarding.accentGraphite': ['石墨', 'Graphite'],
   'onboarding.prevStep': ['上一步', 'Back'],
   'onboarding.startUsingClaw': ['开始使用 Claw', 'Start Using Claw'],
+
+  // Chat -> Mission upgrade
+  'chat.slashMissionDesc': [
+    '创建并打开自主长程 AGI 任务（DAG 规划 + Swarm 协同）',
+    'Create & open an autonomous AGI Mission (DAG + Swarm)',
+  ],
+  'chat.upgradeToMission': ['升级为自主任务', 'Upgrade to Mission'],
+  'chat.upgradeToMissionTooltip': [
+    '将此内容升级为自主长程 AGI 任务并在任务台展开',
+    'Promote this message into an autonomous AGI Mission',
+  ],
+  'chat.missionCreatedToast': [
+    '已创建自主任务并切换至 AGI 任务台',
+    'Mission created — switched to AGI Missions',
+  ],
+  'chat.missionOpenedToast': [
+    '已打开 AGI 任务台',
+    'Opened AGI Missions',
+  ],
+
+  // AGI Missions Workstation
+  'missions.title': ['AGI 任务台', 'AGI Missions'],
+  'missions.subtitle': [
+    '自主拆解目标、并行 Swarm 协同、Browser 实机操控与自我进化',
+    'Autonomous goal decomposition, Swarm orchestration, CDP browser control & self-evolution',
+  ],
+  'missions.newButton': ['新建自主任务', 'New Mission'],
+  'missions.templatesTitle': ['高价值任务模板', 'Built-in Templates'],
+  'missions.listEmpty': [
+    '还没有自主任务，可点击上方按钮或选择模板快速启动。',
+    'No missions yet. Create one above or start from a template.',
+  ],
+  'missions.selectPrompt': [
+    '选择左侧任务或新建一个自主任务以开始规划与执行',
+    'Select a mission on the left or create a new one to begin',
+  ],
+  'missions.createDialogTitle': ['新建自主任务', 'Create Autonomous Mission'],
+  'missions.createDialogDesc': [
+    '输入高层目标并配置审批护栏与步数/成本熔断阈值，由 Architect 自动生成 DAG 执行计划。',
+    'Define your high-level goal, approval guardrails, and circuit-breaker limits for DAG planning.',
+  ],
+  'missions.fieldTitle': ['任务标题', 'Mission Title'],
+  'missions.fieldTitlePlaceholder': [
+    '例如：实现用户权限管理并补齐单测',
+    'e.g. Build RBAC permissions with unit tests',
+  ],
+  'missions.fieldGoal': ['任务目标与验收要求', 'Goal & Acceptance Criteria'],
+  'missions.fieldGoalPlaceholder': [
+    '清晰描述要交付的成果、约束条件与验收标准…',
+    'Describe deliverables, constraints, and acceptance criteria…',
+  ],
+  'missions.fieldApprovalMode': ['自治审批模式', 'Approval Mode'],
+  'missions.fieldMaxSteps': ['最大步数熔断', 'Max Steps Limit'],
+  'missions.fieldMaxCost': ['最大费用熔断 ($)', 'Max Cost Limit ($)'],
+  'missions.createAndPlan': ['创建并生成 DAG 计划', 'Create & Generate DAG Plan'],
+  'missions.createOnly': ['仅创建任务', 'Create Only'],
+  'missions.cancel': ['取消', 'Cancel'],
+  'missions.delete': ['删除任务', 'Delete Mission'],
+  'missions.deleteConfirmTitle': ['确认删除任务', 'Delete Mission'],
+  'missions.deleteConfirmDesc': [
+    '删除后将移除该任务及其 DAG 节点、日志与产物记录，操作不可撤销。',
+    'This permanently removes the mission, DAG nodes, logs, and artifacts.',
+  ],
+
+  // Mission statuses
+  'missions.status.planning': ['规划中', 'Planning'],
+  'missions.status.awaiting_plan': ['待确认计划', 'Awaiting Plan'],
+  'missions.status.running': ['运行中', 'Running'],
+  'missions.status.paused': ['已暂停', 'Paused'],
+  'missions.status.awaiting_approval': ['待审批', 'Awaiting Approval'],
+  'missions.status.completed': ['已完成', 'Completed'],
+  'missions.status.failed': ['执行失败', 'Failed'],
+  'missions.status.cancelled': ['已终止', 'Cancelled'],
+
+  // Node statuses
+  'missions.nodeStatus.pending': ['待执行', 'Pending'],
+  'missions.nodeStatus.running': ['执行中', 'Running'],
+  'missions.nodeStatus.completed': ['已完成', 'Completed'],
+  'missions.nodeStatus.failed': ['失败', 'Failed'],
+  'missions.nodeStatus.skipped': ['已跳过', 'Skipped'],
+  'missions.nodeStatus.awaiting_approval': ['待审批', 'Awaiting Approval'],
+
+  // Approval modes
+  'missions.approval.plan_first': ['规划确认', 'Plan First'],
+  'missions.approval.plan_firstDesc': [
+    '先审阅 DAG 计划，再拦截高危操作',
+    'Approve DAG plan first, plus guard risky actions',
+  ],
+  'missions.approval.guard_risky': ['高危拦截', 'Guard Risky'],
+  'missions.approval.guard_riskyDesc': [
+    '自动开跑，仅在写文件/Shell/提交等高危操作时暂停确认',
+    'Auto-run and pause only for risky file/shell/browser actions',
+  ],
+  'missions.approval.full_auto': ['全自主', 'Full Auto'],
+  'missions.approval.full_autoDesc': [
+    '全自动执行，仅在触及步数或费用熔断上限时暂停',
+    'Autonomous execution until step or cost circuit breaker triggers',
+  ],
+
+  // Mission actions & metrics
+  'missions.action.plan': ['生成计划', 'Generate Plan'],
+  'missions.action.approveAndStart': ['批准并开始', 'Approve & Start'],
+  'missions.action.start': ['开始执行', 'Start'],
+  'missions.action.rerun': ['重新执行', 'Re-run'],
+  'missions.action.pause': ['暂停', 'Pause'],
+  'missions.action.resume': ['恢复执行', 'Resume'],
+  'missions.action.stop': ['终止', 'Cancel'],
+  'missions.action.retryNode': ['重试节点', 'Retry Node'],
+  'missions.action.skipNode': ['跳过节点', 'Skip Node'],
+  'missions.action.editNode': ['编辑指令', 'Edit Prompt'],
+  'missions.action.saveNode': ['保存指令', 'Save Prompt'],
+  'missions.action.reflect': ['提炼经验 / 自我进化', 'Reflect & Evolve'],
+  'missions.action.toggleInspector': ['切换检查器', 'Toggle Inspector'],
+  'missions.metrics.progress': ['进度', 'Progress'],
+  'missions.metrics.steps': ['步数', 'Steps'],
+  'missions.metrics.cost': ['费用', 'Cost'],
+  'missions.metrics.circuitBreaker': ['熔断护栏', 'Circuit Breaker'],
+  'missions.metrics.attempts': ['第 {count} 次尝试', 'Attempt {count}'],
+  'missions.tab.dag': ['DAG 任务图', 'DAG Graph'],
+  'missions.tab.swarm': ['Swarm 泳道', 'Swarm Lanes'],
+  'missions.logs.title': ['实时执行日志', 'Live Execution Logs'],
+  'missions.logs.empty': ['暂无执行日志，启动任务后将实时流式输出。', 'No logs yet. Start the mission to stream logs.'],
+  'missions.inspector.title': ['检查器', 'Inspector'],
+  'missions.inspector.artifacts': ['产物与输出', 'Artifacts & Output'],
+  'missions.inspector.browser': ['实时浏览器', 'Live Browser'],
+  'missions.inspector.noNodeSelected': [
+    '点击 DAG 或 Swarm 中的任意节点查看详情与产物。',
+    'Select any node in the DAG or Swarm board to inspect output and artifacts.',
+  ],
+  'missions.inspector.noArtifacts': [
+    '当前节点暂无产物输出。',
+    'No artifacts produced by this node yet.',
+  ],
+  'missions.approvalCard.title': ['高危操作审批拦截', 'Risky Action Approval Required'],
+  'missions.approvalCard.approve': ['批准继续', 'Approve & Continue'],
+  'missions.approvalCard.reject': ['拒绝拦截', 'Reject'],
+  'missions.dag.empty': [
+    '尚未生成 DAG 执行计划，点击「生成计划」由 Architect 拆解任务节点。',
+    'No DAG nodes yet. Click "Generate Plan" to decompose the mission.',
+  ],
+  'missions.dag.layer': ['阶段 {index}', 'Stage {index}'],
+  'missions.dag.depsCount': ['{count} 项前置依赖', '{count} dependencies'],
+
+  // Swarm
+  'swarm.role.architect': ['主控架构师', 'Architect'],
+  'swarm.role.researcher': ['情报研究员', 'Researcher'],
+  'swarm.role.coder': ['全栈工程师', 'Coder'],
+  'swarm.role.reviewer': ['红队审校官', 'Reviewer'],
+  'swarm.role.director': ['视觉导演', 'Director'],
+  'swarm.modelOverrideLabel': ['角色模型覆写', 'Role Model Override'],
+  'swarm.modelFollowDefault': ['跟随全局默认模型', 'Follow Default Model'],
+  'swarm.laneEmpty': ['暂无分配给该角色的节点', 'No nodes assigned to this role'],
+  'swarm.editTitlePlaceholder': ['节点标题', 'Node title'],
+  'swarm.editDescPlaceholder': ['编辑该节点的具体执行指令…', 'Edit instructions for this node…'],
+
+  // Browser Agent Live Pane
+  'browser.title': ['Browser Agent 实时视窗', 'Browser Agent Live Viewport'],
+  'browser.modeHeadless': ['无头模式', 'Headless'],
+  'browser.modeVisible': ['可视窗口', 'Visible'],
+  'browser.idleTitle': ['浏览器当前空闲', 'Browser Idle'],
+  'browser.idleDesc': [
+    '当 Agent 或 Swarm 调用 browser_navigate / browser_screenshot 时，将在此实时回传页面截屏。',
+    'Live page screenshots appear here when an agent invokes browser_navigate or browser_screenshot.',
+  ],
+  'browser.refreshScreenshot': ['刷新截屏', 'Refresh Screenshot'],
+  'browser.closeSession': ['关闭浏览器', 'Close Browser'],
+  'browser.noUrl': ['未打开页面', 'No active page'],
+  'browser.updatedAt': ['更新于 {time}', 'Updated {time}'],
+
+  // Settings -> Browser Agent
+  'settings.browser.title': ['Browser Agent（本机 Chrome / Edge CDP）', 'Browser Agent (Local Chrome / Edge CDP)'],
+  'settings.browser.desc': [
+    '零重型依赖直连本机 Chrome / Edge 浏览器执行自主网页操作，使用独立隔离临时配置目录。',
+    'Connects directly to local Chrome / Edge via CDP using an isolated temporary profile.',
+  ],
+  'settings.browser.pathLabel': ['浏览器可执行文件路径覆写（可选）', 'Browser Executable Path Override (Optional)'],
+  'settings.browser.pathPlaceholder': [
+    '留空则自动探测本机 Chrome / Edge / Chromium',
+    'Leave blank to auto-detect Chrome / Edge / Chromium',
+  ],
+  'settings.browser.detectBtn': ['探测本机浏览器', 'Detect Runtime'],
+  'settings.browser.clearBtn': ['恢复自动探测', 'Reset Auto'],
+  'settings.browser.detected': ['已探测到：{path}', 'Detected: {path}'],
+  'settings.browser.notFound': ['未探测到本机 Chrome / Edge，请手动指定路径', 'Chrome / Edge not found — specify path manually'],
+  'settings.browser.localhostLabel': ['允许访问本机开发服务 (localhost / 127.0.0.1)', 'Allow Localhost Access (localhost / 127.0.0.1)'],
+  'settings.browser.localhostDesc': [
+    '开启后允许 Browser Agent 访问本机开发预览地址做实机验收；仍强制拦截云元数据与 file:// 协议。',
+    'Allows Browser Agent to inspect local dev servers while still blocking cloud metadata and file:// URLs.',
+  ],
+
+  // Evolution Drawer
+  'evolution.title': ['主动记忆与 SKILL.md 自我进化', 'Self-Evolution: Memory & SKILL.md'],
+  'evolution.desc': [
+    '基于任务执行轨迹自动提炼可复用的长期记忆与标准技能模板，勾选后一键写入本机知识资产。',
+    'Review distilled long-term memories and SKILL.md templates from this mission and commit selected items.',
+  ],
+  'evolution.generate': ['立即提炼经验', 'Run Reflection'],
+  'evolution.generating': ['正在复盘任务轨迹并提炼经验…', 'Reflecting on mission trajectory…'],
+  'evolution.summaryTitle': ['结案复盘摘要', 'Reflection Summary'],
+  'evolution.memoriesTab': ['候选长期记忆 ({count})', 'Candidate Memories ({count})'],
+  'evolution.skillsTab': ['候选 SKILL.md ({count})', 'Candidate SKILL.md ({count})'],
+  'evolution.noMemories': ['本次复盘未提取到新的长期记忆候选。', 'No new memory candidates extracted.'],
+  'evolution.noSkills': ['本次复盘未生成新的技能模板候选。', 'No new skill candidates generated.'],
+  'evolution.skillPreview': ['可编辑 SKILL.md 内容（含 YAML frontmatter）', 'Editable SKILL.md Content (YAML frontmatter)'],
+  'evolution.commitBtn': ['一键写入已勾选 ({count})', 'Commit Selected ({count})'],
+  'evolution.committing': ['写入中…', 'Committing…'],
+  'evolution.committedToast': [
+    '已写入 {memories} 条记忆与 {skills} 个本地 Skill',
+    'Committed {memories} memories and {skills} local skills',
+  ],
+  'evolution.close': ['关闭', 'Close'],
+
+  // Storyboard Director (Module A bilingual support)
+  'director.title': ['长视频导演台', 'Storyboard Director'],
+  'director.subtitle': [
+    'AI 一键拆镜 · 定妆锚点 · 尾帧接力连拍 · 本地 FFmpeg 合成',
+    'AI Script Breakdown · Style Anchor · Last-Frame Relay · Local FFmpeg Stitch',
+  ],
+  'director.tabImage': ['AI 生图', 'AI Image'],
+  'director.tabVideo': ['AI 生视频', 'AI Video'],
+  'director.tabDirector': ['长视频导演', 'Long-Video Director'],
+  'director.continueNext': ['续写下一段', 'Continue Next Clip'],
+  'director.newStoryboard': ['新建分镜项目', 'New Storyboard'],
+  'director.autoBreakdown': ['AI 一键拆镜', 'AI Breakdown'],
+  'director.styleAnchor': ['定妆参考图', 'Style Anchor Frame'],
+  'director.renderQueue': ['尾帧接力渲染', 'Last-Frame Relay Render'],
+  'director.stitchExport': ['合成完整 MP4', 'Stitch Final MP4'],
+  'director.exportBundle': ['导出素材包', 'Export Asset Bundle'],
+  'director.ffmpegReady': ['FFmpeg 已就绪', 'FFmpeg Ready'],
+  'director.ffmpegMissing': ['未检测到 FFmpeg（已启用无缝连播降级）', 'FFmpeg Not Found (Seamless Playback Fallback)'],
 } as const satisfies Record<string, readonly [string, string]>;
 
 export type I18nKey = keyof typeof MESSAGES;

@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ClapperboardIcon, FilmIcon, ImageIcon } from 'lucide-react';
 
 import type { MediaGeneration, MediaKind } from '@/types/media';
 import { enrichMediaPromptWithLlm, type MediaPolishStyle } from '@/lib/media';
+import { cn } from '@/lib/utils';
+import { extractLastFrameFromVideoUrl } from '@/lib/video-frame';
 import {
   useCustomProvidersStore,
   type CustomProvider,
@@ -12,6 +15,7 @@ import {
   type ProviderKeyStateMap,
 } from '@/stores/providerKeys';
 import { useSettingsStore } from '@/stores/settings';
+import { buildVideoContinuationPrompt } from '@/stores/storyboards';
 import { useWorkstationStore } from '@/stores/workstation';
 import { isStaticProviderId, makeCustomModelId } from '@/types/providers';
 
@@ -23,6 +27,7 @@ import {
 } from './MediaCapsuleComposer';
 import { MediaHistoryRail } from './MediaHistoryRail';
 import { MediaLightbox } from './MediaLightbox';
+import { StoryboardDirectorView } from './StoryboardDirectorView';
 import {
   copyTextSafe,
   enrichImagePrompt,
@@ -218,6 +223,8 @@ export function MediaStudioView() {
   } | null>(null);
 
   // Layout & shared UI state
+  const [studioMode, setStudioMode] = useState<'media' | 'director'>('media');
+  const [continuingVideo, setContinuingVideo] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [railMounted, setRailMounted] = useState(true);
   const [railEntered, setRailEntered] = useState(true);
@@ -483,6 +490,7 @@ export function MediaStudioView() {
   // 接收「以此图生视频」首帧数据
   useEffect(() => {
     if (!handoffFirstFrame?.url) return;
+    setStudioMode('media');
     setFirstFrameDataUrl(handoffFirstFrame.url);
     setFirstFrameFromImageStudio(true);
     if (handoffFirstFrame.prompt) {
@@ -498,6 +506,7 @@ export function MediaStudioView() {
   // 接收来自对话等入口的「转去 AI 图生图」参考图数据
   useEffect(() => {
     if (!handoffImageReference?.url) return;
+    setStudioMode('media');
     setActiveTab('image');
     setSourceImageDataUrl(handoffImageReference.url);
     if (handoffImageReference.prompt) {
@@ -1185,6 +1194,52 @@ export function MediaStudioView() {
     focusPromptTextarea();
   }, [activeTab, focusPromptTextarea, showNotice, undoPolishState]);
 
+  const handleContinueVideo = useCallback(
+    async (item: MediaGeneration, activeUrl: string) => {
+      if (continuingVideo) return;
+      setContinuingVideo(true);
+      setFormError(null);
+      try {
+        let lastFrameDataUrlExtracted: string;
+        try {
+          lastFrameDataUrlExtracted = await extractLastFrameFromVideoUrl(activeUrl);
+        } catch (err) {
+          if (item.thumbnailUrl) {
+            lastFrameDataUrlExtracted = item.thumbnailUrl;
+          } else {
+            throw err;
+          }
+        }
+        setStudioMode('media');
+        setActiveTab('video');
+        setVideoProvider(item.provider);
+        setVideoProviderTouched(true);
+        setVideoModel(item.model);
+        setVideoModelTouched(true);
+        setVideoAspectRatio(item.aspectRatio || '16:9');
+        setVideoResolution(item.resolution || '1080p');
+        setVideoDurationSecs(item.durationSecs ?? 5);
+        setFirstFrameDataUrl(lastFrameDataUrlExtracted);
+        setFirstFrameFromImageStudio(false);
+        setLastFrameDataUrl(null);
+        setVideoPrompt(buildVideoContinuationPrompt(item.prompt));
+        setIsDraftBlank(true);
+        setSelectedItemId(null);
+        showNotice('已提取视频尾帧并填入首帧，可直接续写下一段');
+        focusPromptTextarea();
+      } catch (err) {
+        setFormError(
+          err instanceof Error
+            ? `尾帧抽取失败：${err.message}`
+            : '尾帧抽取失败，请重试',
+        );
+      } finally {
+        setContinuingVideo(false);
+      }
+    },
+    [continuingVideo, focusPromptTextarea, setActiveTab, setSelectedItemId, showNotice],
+  );
+
   const handleToggleCameraMotion = useCallback(
     (motion: string) => {
       const nextMotion = cameraMotion === motion ? null : motion;
@@ -1202,76 +1257,152 @@ export function MediaStudioView() {
   const isRailVisuallyOpen = !sidebarCollapsed && railEntered;
 
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-1 overflow-hidden bg-background">
-      {/* Left 248px Collapsible Studio History Sidebar (200ms delayed unmount) */}
-      {shouldRenderRail && (
+    <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
+      {/* Top Studio Mode Segmented Bar: AI 生图 | AI 生视频 | 长视频导演 */}
+      <div className="flex h-[42px] shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-background/95 px-3.5">
         <div
-          aria-hidden={sidebarCollapsed || undefined}
-          className={
-            isRailVisuallyOpen
-              ? 'h-full w-[248px] shrink-0 translate-x-0 overflow-hidden opacity-100 transition-[width,opacity,transform] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]'
-              : 'pointer-events-none h-full w-0 shrink-0 -translate-x-2 overflow-hidden opacity-0 transition-[width,opacity,transform] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]'
-          }
+          role="group"
+          aria-label="媒体工作台模式"
+          className="inline-flex items-center gap-0.5 rounded-lg bg-muted/65 p-0.5"
         >
-          <MediaHistoryRail
-            activeTab={activeTab}
-            items={activeItems}
-            imageTotalCount={imageItems.length}
-            videoTotalCount={videoItems.length}
-            activeVideoCount={activeVideoCount}
-            selectedItemId={displayedItem?.id ?? null}
-            isDraftBlank={isDraftBlank}
-            statusFilter={statusFilter}
-            onChangeTab={handleChangeTab}
-            onCollapse={() => setSidebarCollapsed(true)}
-            onNewDraft={handleNewDraft}
-            onChangeStatusFilter={setStatusFilter}
-            onSelect={handleSelectHistoryItem}
-            onDelete={handleDelete}
-          />
-        </div>
-      )}
+          <button
+            type="button"
+            aria-pressed={studioMode === 'media' && activeTab === 'image'}
+            onClick={() => {
+              setStudioMode('media');
+              handleChangeTab('image');
+            }}
+            className={cn(
+              'claw-press inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer',
+              studioMode === 'media' && activeTab === 'image'
+                ? 'bg-background text-foreground shadow-2xs dark:bg-surface-elevated'
+                : 'text-muted-foreground hover:text-foreground',
+            )}
+          >
+            <ImageIcon className="size-3.5 shrink-0" />
+            <span>AI 生图</span>
+          </button>
 
-      {/* Right flex-1 Pure Studio Canvas + Centered Capsule Composer */}
-      <main
-        aria-label={activeTab === 'image' ? 'AI 绘画主画布' : 'AI 视频主画布'}
-        className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background"
-      >
-        <MediaArtboardStage
-          kind={activeTab}
-          item={displayedItem}
-          submitting={submittingKind === activeTab}
-          sidebarCollapsed={sidebarCollapsed}
-          pollingPaused={
-            Boolean(displayedItem && pausedPollingIds.includes(displayedItem.id))
-          }
-          pollingTimedOut={
-            Boolean(displayedItem && timedOutPollingIds.includes(displayedItem.id))
-          }
-          onExpandSidebar={() => setSidebarCollapsed(false)}
-          onOpenDefaultModelSettings={() => openSettings('default-model')}
-          onPickStarterPrompt={(sample) => {
-            if (activeTab === 'image') setImagePrompt(sample);
-            else setVideoPrompt(sample);
-            setFormError(null);
-            promptTextareaRef.current?.focus();
-            focusPromptTextarea();
-          }}
-          onInspect={handleInspect}
-          onHandoffToVideo={handleHandoffToVideo}
-          onUseAsReference={handleUseAsReference}
-          onReuseParams={handleReuseParams}
-          onFillPromptToComposer={handleFillPromptToComposer}
-          onRetryItem={handleRetryFailedItem}
-          onPollVideo={async (id) => {
-            await pollVideo(id);
-          }}
-          onCancelPolling={handleCancelVideoPolling}
-          onResumePolling={handleResumeVideoPolling}
-          onDownload={handleDownload}
-          onCopyPrompt={handleCopyPrompt}
-          onDelete={handleDelete}
-        />
+          <button
+            type="button"
+            aria-pressed={studioMode === 'media' && activeTab === 'video'}
+            onClick={() => {
+              setStudioMode('media');
+              handleChangeTab('video');
+            }}
+            className={cn(
+              'claw-press inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer',
+              studioMode === 'media' && activeTab === 'video'
+                ? 'bg-background text-foreground shadow-2xs dark:bg-surface-elevated'
+                : 'text-muted-foreground hover:text-foreground',
+            )}
+          >
+            <FilmIcon className="size-3.5 shrink-0" />
+            <span>AI 生视频</span>
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={studioMode === 'director'}
+            onClick={() => setStudioMode('director')}
+            className={cn(
+              'claw-press inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer',
+              studioMode === 'director'
+                ? 'bg-background text-foreground shadow-2xs dark:bg-surface-elevated'
+                : 'text-muted-foreground hover:text-foreground',
+            )}
+          >
+            <ClapperboardIcon className="size-3.5 shrink-0" />
+            <span>长视频导演</span>
+          </button>
+        </div>
+
+        <span className="hidden text-[11px] text-muted-foreground sm:inline">
+          {studioMode === 'director'
+            ? 'AI 拆镜 · 定妆锚点 · 尾帧接力 · 本地合成'
+            : activeTab === 'image'
+              ? '高质感多模型生图与参考重绘'
+              : '支持 5–15s 单镜与一键尾帧续写'}
+        </span>
+      </div>
+
+      {studioMode === 'director' ? (
+        <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+          <StoryboardDirectorView />
+        </div>
+      ) : (
+        <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+          {/* Left 248px Collapsible Studio History Sidebar (200ms delayed unmount) */}
+          {shouldRenderRail && (
+            <div
+              aria-hidden={sidebarCollapsed || undefined}
+              className={
+                isRailVisuallyOpen
+                  ? 'h-full w-[248px] shrink-0 translate-x-0 overflow-hidden opacity-100 transition-[width,opacity,transform] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]'
+                  : 'pointer-events-none h-full w-0 shrink-0 -translate-x-2 overflow-hidden opacity-0 transition-[width,opacity,transform] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]'
+              }
+            >
+              <MediaHistoryRail
+                activeTab={activeTab}
+                items={activeItems}
+                imageTotalCount={imageItems.length}
+                videoTotalCount={videoItems.length}
+                activeVideoCount={activeVideoCount}
+                selectedItemId={displayedItem?.id ?? null}
+                isDraftBlank={isDraftBlank}
+                statusFilter={statusFilter}
+                onChangeTab={handleChangeTab}
+                onCollapse={() => setSidebarCollapsed(true)}
+                onNewDraft={handleNewDraft}
+                onChangeStatusFilter={setStatusFilter}
+                onSelect={handleSelectHistoryItem}
+                onDelete={handleDelete}
+              />
+            </div>
+          )}
+
+          {/* Right flex-1 Pure Studio Canvas + Centered Capsule Composer */}
+          <main
+            aria-label={activeTab === 'image' ? 'AI 绘画主画布' : 'AI 视频主画布'}
+            className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background"
+          >
+            <MediaArtboardStage
+              kind={activeTab}
+              item={displayedItem}
+              submitting={submittingKind === activeTab}
+              continuingVideo={continuingVideo}
+              sidebarCollapsed={sidebarCollapsed}
+              pollingPaused={
+                Boolean(displayedItem && pausedPollingIds.includes(displayedItem.id))
+              }
+              pollingTimedOut={
+                Boolean(displayedItem && timedOutPollingIds.includes(displayedItem.id))
+              }
+              onExpandSidebar={() => setSidebarCollapsed(false)}
+              onOpenDefaultModelSettings={() => openSettings('default-model')}
+              onPickStarterPrompt={(sample) => {
+                if (activeTab === 'image') setImagePrompt(sample);
+                else setVideoPrompt(sample);
+                setFormError(null);
+                promptTextareaRef.current?.focus();
+                focusPromptTextarea();
+              }}
+              onInspect={handleInspect}
+              onHandoffToVideo={handleHandoffToVideo}
+              onContinueVideo={handleContinueVideo}
+              onUseAsReference={handleUseAsReference}
+              onReuseParams={handleReuseParams}
+              onFillPromptToComposer={handleFillPromptToComposer}
+              onRetryItem={handleRetryFailedItem}
+              onPollVideo={async (id) => {
+                await pollVideo(id);
+              }}
+              onCancelPolling={handleCancelVideoPolling}
+              onResumePolling={handleResumeVideoPolling}
+              onDownload={handleDownload}
+              onCopyPrompt={handleCopyPrompt}
+              onDelete={handleDelete}
+            />
 
         <MediaCapsuleComposer
           activeTab={activeTab}
@@ -1423,26 +1554,28 @@ export function MediaStudioView() {
           onChangeLastFrame={setLastFrameDataUrl}
           onSwapVideoFrames={handleSwapVideoFrames}
         />
-      </main>
+          </main>
 
-      {/* Fullscreen Split-Stage Lightbox */}
-      <MediaLightbox
-        item={lightboxItem}
-        hasPrevItem={hasLightboxPrevItem}
-        hasNextItem={hasLightboxNextItem}
-        galleryIndex={lightboxGalleryIndex >= 0 ? lightboxGalleryIndex : undefined}
-        galleryTotal={lightboxGalleryItems.length}
-        onPrevItem={handleLightboxPrevItem}
-        onNextItem={handleLightboxNextItem}
-        onClose={() => setLightboxItemId(null)}
-        onHandoffToVideo={handleHandoffToVideo}
-        onReuseParams={handleReuseParams}
-        onRetryItem={handleRetryFailedItem}
-        onUseAsReference={handleUseAsReference}
-        onDownload={handleDownload}
-        onCopyPrompt={handleCopyPrompt}
-        onDelete={handleDelete}
-      />
+          {/* Fullscreen Split-Stage Lightbox */}
+          <MediaLightbox
+            item={lightboxItem}
+            hasPrevItem={hasLightboxPrevItem}
+            hasNextItem={hasLightboxNextItem}
+            galleryIndex={lightboxGalleryIndex >= 0 ? lightboxGalleryIndex : undefined}
+            galleryTotal={lightboxGalleryItems.length}
+            onPrevItem={handleLightboxPrevItem}
+            onNextItem={handleLightboxNextItem}
+            onClose={() => setLightboxItemId(null)}
+            onHandoffToVideo={handleHandoffToVideo}
+            onReuseParams={handleReuseParams}
+            onRetryItem={handleRetryFailedItem}
+            onUseAsReference={handleUseAsReference}
+            onDownload={handleDownload}
+            onCopyPrompt={handleCopyPrompt}
+            onDelete={handleDelete}
+          />
+        </div>
+      )}
     </div>
   );
 }

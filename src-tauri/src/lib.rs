@@ -205,14 +205,45 @@ pub fn run() {
             // Voice (STT & TTS)
             commands::voice::transcribe_audio,
             commands::voice::synthesize_speech,
-            // AI Image & Video Generation Studio
+            // AI Image & Video Generation Studio & Long-Video FFmpeg Stitch Engine
             commands::media::list_media_generations,
             commands::media::generate_image,
             commands::media::generate_video,
             commands::media::poll_video_generation,
             commands::media::delete_media_generation,
             commands::media::save_media_to_disk,
+            commands::media::ffmpeg_stitch::detect_ffmpeg_status,
+            commands::media::ffmpeg_stitch::extract_video_last_frame,
+            commands::media::ffmpeg_stitch::stitch_storyboard_video,
+            // Claw v3.0 AGI Missions & Storyboard Persistence
+            commands::mission::list_missions,
+            commands::mission::get_mission_detail,
+            commands::mission::create_mission,
+            commands::mission::update_mission,
+            commands::mission::delete_mission,
+            commands::mission::upsert_mission_nodes,
+            commands::mission::update_mission_node,
+            commands::mission::list_storyboards,
+            commands::mission::get_storyboard_detail,
+            commands::mission::upsert_storyboard,
+            commands::mission::upsert_storyboard_shots,
+            commands::mission::delete_storyboard,
+            // Claw v3.0 Native CDP Browser Agent
+            commands::browser_cdp::browser_detect_runtime,
+            commands::browser_cdp::browser_navigate,
+            commands::browser_cdp::browser_snapshot,
+            commands::browser_cdp::browser_click,
+            commands::browser_cdp::browser_type,
+            commands::browser_cdp::browser_scroll,
+            commands::browser_cdp::browser_screenshot,
+            commands::browser_cdp::browser_extract,
+            commands::browser_cdp::browser_close,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                commands::browser_cdp::cleanup_all_browser_sessions();
+            }
+        });
 }
