@@ -2,6 +2,17 @@
 
 本文件记录 Claw 桌面客户端的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [2.2.2] - 2026-12-31
+
+### Fixed
+
+- **修复模型切换后下次提问回弹旧模型**：在已有会话中切换模型时同步持久化全局 `defaultModel`（`useModelSelection.ts`），Media Studio 手动切换生图/生视频模型同步持久化 `defaultImageModel` / `defaultVideoModel`（并在自定义服务商删除/停用时自动回退重置）。
+- **彻底消除 Windows 后台命令黑框弹窗**：为 `powershell`（剪贴板）、`reg`（系统代理）、`rundll32`（外链）、`git`、`cmd` 与 MCP stdio 子进程全量注入 `CREATE_NO_WINDOW`（`0x0800_0000`）。
+- **修复 Windows 11 悬浮窗黑标题栏透明残影与 `Alt+Space` 快捷键冲突**：移除启动时静态预建隐藏 `spotlight` 窗口改为按需懒创建；Windows 下关闭 `spotlight` 透明窗标志并启用原生阴影；Windows/Linux 全局快问快捷键改为 `Alt+Shift+Space`（macOS 维持 `⌥+Space`）。
+- **修复 Media Studio 左侧视频历史缩略图破图**：视频记录不再将 `.mp4` 传入 `<img>`，无封面图时改用 `<video preload="metadata">` 渲染首帧，并为所有媒体缩略图增加 `onError` 优雅降级。
+
+---
+
 ## [2.2.1] - 2026-12-31
 
 ### Fixed

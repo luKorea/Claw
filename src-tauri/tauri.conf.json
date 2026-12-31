@@ -25,23 +25,6 @@
         "decorations": true,
         "transparent": false,
         "titleBarStyle": "Visible"
-      },
-      {
-        "label": "spotlight",
-        "title": "Claw Quick Ask",
-        "url": "/?mode=spotlight",
-        "width": 680,
-        "height": 420,
-        "minWidth": 520,
-        "minHeight": 280,
-        "resizable": true,
-        "fullscreen": false,
-        "center": true,
-        "decorations": false,
-        "transparent": true,
-        "alwaysOnTop": true,
-        "skipTaskbar": true,
-        "visible": false
       }
     ],
     "security": {

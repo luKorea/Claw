@@ -1024,6 +1024,7 @@ fn resolve_stdio_working_directory(configured: Option<&str>) -> Option<std::path
 
 async fn open_pooled_stdio_client(server: &StoredMcpServer) -> Result<PooledStdioClient, String> {
     let mut command = Command::new(&server.command);
+    crate::util::configure_no_window_tokio(&mut command);
     command.args(&server.args);
     if let Some(working_directory) =
         resolve_stdio_working_directory(server.working_directory.as_deref())

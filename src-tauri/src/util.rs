@@ -641,6 +641,38 @@ pub fn build_enriched_path(current_path: Option<&str>, home_dir: Option<&Path>) 
     entries.join(sep)
 }
 
+/// 在 Windows 上为后台子进程附加 `CREATE_NO_WINDOW`（`0x0800_0000`），
+/// 防止 `powershell` / `reg` / `git` / `cmd` / MCP stdio 等后台命令弹出闪烁的黑色控制台窗口。
+#[cfg(windows)]
+pub fn configure_no_window_std(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW)
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn configure_no_window_std(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    cmd
+}
+
+/// `tokio::process::Command` 版本的 Windows `CREATE_NO_WINDOW` 静默后台启动辅助函数。
+#[cfg(windows)]
+pub fn configure_no_window_tokio(
+    cmd: &mut tokio::process::Command,
+) -> &mut tokio::process::Command {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW)
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn configure_no_window_tokio(
+    cmd: &mut tokio::process::Command,
+) -> &mut tokio::process::Command {
+    cmd
+}
+
 /// 检查路径是否命中高危系统敏感目录或用户凭据目录（`/etc`、`/System`、`~/.ssh`、`~/.aws` 等）。
 pub fn is_sensitive_system_path(path: &Path) -> bool {
     is_sensitive_system_path_with_home(path, dirs::home_dir().as_deref())

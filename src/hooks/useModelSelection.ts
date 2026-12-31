@@ -44,8 +44,10 @@ export function useModelSelection(): UseModelSelectionReturn {
   const selectModel = useCallback(
     (modelId: string) => {
       setChatError(null);
+      // 无论当前是否处于已有会话，切换模型时都同步持久化为全局默认模型，
+      // 避免用户新建对话或下一次提问时静默回弹到旧模型。
+      setDefaultModel(modelId);
       if (!conv.current) {
-        setDefaultModel(modelId);
         return;
       }
       void conv.update({ id: conv.current.id, model: modelId }).catch((err) => {

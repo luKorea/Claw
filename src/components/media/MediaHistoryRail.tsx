@@ -28,6 +28,16 @@ const FILTER_OPTIONS: readonly { id: MediaStatusFilter; label: string }[] = [
   { id: 'active', label: '生成中' },
 ];
 
+const VIDEO_EXT_RE = /\.(?:mp4|webm|mov|m4v|mkv|avi)(?:[?#].*)?$/i;
+
+function isLikelyVideoUrl(url: string | undefined): boolean {
+  if (!url) return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('data:video/')) return true;
+  return VIDEO_EXT_RE.test(trimmed);
+}
+
 export interface MediaHistoryRailProps {
   activeTab: MediaKind;
   items: MediaGeneration[];
@@ -69,6 +79,9 @@ export function MediaHistoryRail({
 }: MediaHistoryRailProps) {
   const ordered = useMemo(() => prioritizeActiveMediaItems(items), [items]);
   const [pendingDeleteItem, setPendingDeleteItem] = useState<MediaGeneration | null>(null);
+  const [brokenPreviewIds, setBrokenPreviewIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const isImage = activeTab === 'image';
   const activeFilterIndex = Math.max(
     0,
@@ -237,10 +250,28 @@ export function MediaHistoryRail({
         ) : (
           ordered.map((item) => {
             const selected = !isDraftBlank && item.id === selectedItemId;
-            const thumb = item.thumbnailUrl ?? item.outputUrls[0] ?? item.sourceImageUrl;
+            const imageCandidate =
+              item.kind === 'video'
+                ? [item.thumbnailUrl, item.sourceImageUrl].find(
+                    (url) => Boolean(url) && !isLikelyVideoUrl(url),
+                  )
+                : item.thumbnailUrl ?? item.outputUrls[0] ?? item.sourceImageUrl;
+            const videoCandidate =
+              item.kind === 'video'
+                ? item.outputUrls.find((url) => Boolean(url))
+                : undefined;
+            const previewBroken = brokenPreviewIds.has(item.id);
             const isRunning = item.status === 'queued' || item.status === 'running';
             const isFailed = item.status === 'failed';
             const progress = Math.min(100, Math.max(0, Math.round(item.progress)));
+            const markPreviewBroken = () => {
+              setBrokenPreviewIds((prev) => {
+                if (prev.has(item.id)) return prev;
+                const next = new Set(prev);
+                next.add(item.id);
+                return next;
+              });
+            };
 
             return (
               <article
@@ -275,11 +306,12 @@ export function MediaHistoryRail({
                       </div>
                     ) : isFailed ? (
                       <AlertCircleIcon className="size-4 text-rose-500" />
-                    ) : thumb ? (
+                    ) : imageCandidate && !previewBroken ? (
                       <>
                         <img
-                          src={thumb}
+                          src={imageCandidate}
                           alt=""
+                          onError={markPreviewBroken}
                           className="h-full w-full object-cover transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] group-hover:scale-[1.04]"
                         />
                         {item.kind === 'video' && (
@@ -288,8 +320,24 @@ export function MediaHistoryRail({
                           </span>
                         )}
                       </>
+                    ) : videoCandidate && !previewBroken ? (
+                      <>
+                        <video
+                          src={videoCandidate}
+                          muted
+                          playsInline
+                          preload="metadata"
+                          onError={markPreviewBroken}
+                          className="h-full w-full object-cover"
+                        />
+                        <span className="pointer-events-none absolute right-1 bottom-1 flex size-4 items-center justify-center rounded-full bg-black/70 text-white">
+                          <PlayIcon className="ml-0.5 size-2.5 fill-current" />
+                        </span>
+                      </>
+                    ) : item.kind === 'video' ? (
+                      <FilmIcon className="size-4 text-muted-foreground/75" />
                     ) : (
-                      <span className="text-[9px] text-muted-foreground">无图</span>
+                      <ImageIcon className="size-4 text-muted-foreground/75" />
                     )}
                   </div>
 

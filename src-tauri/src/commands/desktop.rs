@@ -63,18 +63,28 @@ fn ensure_spotlight_window(app: &AppHandle) -> AppResult<WebviewWindow> {
         return Ok(win);
     }
 
-    WebviewWindowBuilder::new(app, "spotlight", WebviewUrl::App("/?mode=spotlight".into()))
-        .title("Claw Quick Ask")
-        .inner_size(680.0, 420.0)
-        .min_inner_size(520.0, 280.0)
-        .decorations(false)
-        .transparent(true)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .center()
-        .visible(false)
-        .build()
-        .map_err(AppError::Tauri)
+    let builder = WebviewWindowBuilder::new(
+        app,
+        "spotlight",
+        WebviewUrl::App("/?mode=spotlight".into()),
+    )
+    .title("Claw Quick Ask")
+    .inner_size(680.0, 420.0)
+    .min_inner_size(520.0, 280.0)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .center()
+    .visible(false);
+
+    // Windows 11 DWM + WebView2 组合在 transparent(true) + decorations(false) 下易出现
+    // 黑色系统标题栏/透明残影，Windows 下改为不透明无边框阴影窗，macOS 保持原生透明圆角。
+    #[cfg(target_os = "windows")]
+    let builder = builder.transparent(false).shadow(true);
+    #[cfg(not(target_os = "windows"))]
+    let builder = builder.transparent(true);
+
+    builder.build().map_err(AppError::Tauri)
 }
 
 pub fn toggle_spotlight_window_inner(app: &AppHandle) -> AppResult<()> {
@@ -103,13 +113,13 @@ fn setup_tray(app: &tauri::App) {
         log::warn!("failed to create tray_open_main menu item");
         return;
     };
-    let Ok(spotlight_item) = MenuItem::with_id(
-        handle,
-        "tray_spotlight",
-        "快速提问 (⌥+Space)",
-        true,
-        None::<&str>,
-    ) else {
+    #[cfg(target_os = "macos")]
+    let spotlight_label = "快速提问 (⌥+Space)";
+    #[cfg(not(target_os = "macos"))]
+    let spotlight_label = "快速提问 (Alt+Shift+Space)";
+    let Ok(spotlight_item) =
+        MenuItem::with_id(handle, "tray_spotlight", spotlight_label, true, None::<&str>)
+    else {
         log::warn!("failed to create tray_spotlight menu item");
         return;
     };
@@ -329,9 +339,11 @@ pub async fn open_external_url(url: String) -> AppResult<()> {
         .spawn();
 
     #[cfg(target_os = "windows")]
-    let spawn_res = std::process::Command::new("rundll32")
-        .args(["url.dll,FileProtocolHandler", &validated])
-        .spawn();
+    let spawn_res = {
+        let mut cmd = std::process::Command::new("rundll32");
+        crate::util::configure_no_window_std(&mut cmd);
+        cmd.args(["url.dll,FileProtocolHandler", &validated]).spawn()
+    };
 
     spawn_res
         .map(|_| ())
@@ -498,7 +510,9 @@ pub(crate) fn detect_system_proxy() -> Option<String> {
     #[cfg(target_os = "windows")]
     {
         let key_path = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-        let enabled = std::process::Command::new("reg")
+        let mut enabled_cmd = std::process::Command::new("reg");
+        crate::util::configure_no_window_std(&mut enabled_cmd);
+        let enabled = enabled_cmd
             .args(["query", key_path, "/v", "ProxyEnable"])
             .output()
             .ok()
@@ -509,7 +523,9 @@ pub(crate) fn detect_system_proxy() -> Option<String> {
             })
             .unwrap_or(false);
         if enabled {
-            if let Ok(output) = std::process::Command::new("reg")
+            let mut server_cmd = std::process::Command::new("reg");
+            crate::util::configure_no_window_std(&mut server_cmd);
+            if let Ok(output) = server_cmd
                 .args(["query", key_path, "/v", "ProxyServer"])
                 .output()
             {
@@ -1627,9 +1643,12 @@ try {
 #[cfg(target_os = "windows")]
 async fn read_clipboard_content_platform() -> NativeClipboardContent {
     let mut cmd = tokio::process::Command::new("powershell");
+    crate::util::configure_no_window_tokio(&mut cmd);
     cmd.args([
         "-NoProfile",
         "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
         "-STA",
         "-Command",
         WINDOWS_CLIPBOARD_PS,

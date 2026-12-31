@@ -138,6 +138,7 @@ fn build_shell_command(command: &str, cwd: &PathBuf) -> Command {
     #[cfg(windows)]
     let mut cmd = {
         let mut c = Command::new("cmd");
+        crate::util::configure_no_window_tokio(&mut c);
         c.arg("/C").arg(command);
         c
     };

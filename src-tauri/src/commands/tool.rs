@@ -1158,7 +1158,9 @@ pub struct GitStatusResult {
 }
 
 pub(crate) async fn get_git_status_for_path(root: &Path) -> GitStatusResult {
-    let output_fut = tokio::process::Command::new("git")
+    let mut git_cmd = tokio::process::Command::new("git");
+    crate::util::configure_no_window_tokio(&mut git_cmd);
+    let output_fut = git_cmd
         .arg("-C")
         .arg(root)
         .args(["status", "--porcelain=v1", "-b"])
@@ -1245,9 +1247,11 @@ pub async fn get_git_diff(root_path: String, file_path: Option<String>) -> AppRe
         args.push(fp.to_string());
     }
 
+    let mut diff_cmd = tokio::process::Command::new("git");
+    crate::util::configure_no_window_tokio(&mut diff_cmd);
     let mut out = tokio::time::timeout(
         Duration::from_secs(8),
-        tokio::process::Command::new("git")
+        diff_cmd
             .arg("-C")
             .arg(&root)
             .args(&args)
@@ -1264,9 +1268,11 @@ pub async fn get_git_diff(root_path: String, file_path: Option<String>) -> AppRe
             fallback_args.push("--".to_string());
             fallback_args.push(fp.to_string());
         }
+        let mut fallback_cmd = tokio::process::Command::new("git");
+        crate::util::configure_no_window_tokio(&mut fallback_cmd);
         out = tokio::time::timeout(
             Duration::from_secs(8),
-            tokio::process::Command::new("git")
+            fallback_cmd
                 .arg("-C")
                 .arg(&root)
                 .args(&fallback_args)

@@ -119,6 +119,8 @@ export function MediaStudioView() {
 
   const defaultImageModel = useSettingsStore((s) => s.defaultImageModel);
   const defaultVideoModel = useSettingsStore((s) => s.defaultVideoModel);
+  const setDefaultImageModel = useSettingsStore((s) => s.setDefaultImageModel);
+  const setDefaultVideoModel = useSettingsStore((s) => s.setDefaultVideoModel);
   const disabledProviders = useSettingsStore((s) => s.disabledProviders);
   const providerCustomModels = useSettingsStore((s) => s.providerCustomModels);
   const providerHiddenModels = useSettingsStore((s) => s.providerHiddenModels);
@@ -326,6 +328,7 @@ export function MediaStudioView() {
     keys,
     providerCustomModels,
     providerHiddenModels,
+    setDefaultImageModel,
   ]);
 
   // 删除或停用当前选中的自定义服务商（或隐藏当前选中模型）时自动回退可用渠道，不被 touched 标记卡死
@@ -336,9 +339,11 @@ export function MediaStudioView() {
       !enabledCustomProviders.some((p) => p.id === imageProvider);
     const providerDisabled = disabledProviders.includes(imageProvider);
     if (customInvalid || providerDisabled) {
+      const candidateDefault =
+        defaultImageModel.trim() === imageModel.trim() ? '' : defaultImageModel;
       const fallback = resolveInitialMediaTarget(
         'image',
-        defaultImageModel,
+        candidateDefault,
         enabledCustomProviders,
         keys,
         disabledProviders,
@@ -349,6 +354,9 @@ export function MediaStudioView() {
       setImageModelTouched(false);
       setImageProvider(fallback.provider);
       setImageModel(fallback.model);
+      if (defaultImageModel.trim() === imageModel.trim()) {
+        setDefaultImageModel(fallback.model);
+      }
       return;
     }
 
@@ -382,6 +390,7 @@ export function MediaStudioView() {
     keys,
     providerCustomModels,
     providerHiddenModels,
+    setDefaultImageModel,
   ]);
 
   // 自动跟随默认生视频模型、内置密钥/停用状态与自定义中转站归属
@@ -417,9 +426,11 @@ export function MediaStudioView() {
       !enabledCustomProviders.some((p) => p.id === videoProvider);
     const providerDisabled = disabledProviders.includes(videoProvider);
     if (customInvalid || providerDisabled) {
+      const candidateDefault =
+        defaultVideoModel.trim() === videoModel.trim() ? '' : defaultVideoModel;
       const fallback = resolveInitialMediaTarget(
         'video',
-        defaultVideoModel,
+        candidateDefault,
         enabledCustomProviders,
         keys,
         disabledProviders,
@@ -430,6 +441,9 @@ export function MediaStudioView() {
       setVideoModelTouched(false);
       setVideoProvider(fallback.provider);
       setVideoModel(fallback.model);
+      if (defaultVideoModel.trim() === videoModel.trim()) {
+        setDefaultVideoModel(fallback.model);
+      }
       return;
     }
 
@@ -461,6 +475,7 @@ export function MediaStudioView() {
     keys,
     providerCustomModels,
     providerHiddenModels,
+    setDefaultVideoModel,
     videoModel,
     videoProvider,
   ]);
@@ -1324,6 +1339,7 @@ export function MediaStudioView() {
                   if (matchingModels.length > 0) {
                     setImageModel(matchingModels[0]!);
                     setImageModelTouched(true);
+                    setDefaultImageModel(matchingModels[0]!);
                   }
                 }
               }
@@ -1332,6 +1348,9 @@ export function MediaStudioView() {
           onChangeImageModel={(nextModel, presetProvider) => {
             setImageModel(nextModel);
             setImageModelTouched(true);
+            if (nextModel.trim()) {
+              setDefaultImageModel(nextModel.trim());
+            }
             if (presetProvider && !imageProviderTouched) {
               setImageProvider((prev) =>
                 prev.startsWith('custom:') ? prev : presetProvider,
@@ -1375,6 +1394,7 @@ export function MediaStudioView() {
                   if (matchingModels.length > 0) {
                     setVideoModel(matchingModels[0]!);
                     setVideoModelTouched(true);
+                    setDefaultVideoModel(matchingModels[0]!);
                   }
                 }
               }
@@ -1383,6 +1403,9 @@ export function MediaStudioView() {
           onChangeVideoModel={(nextModel, presetProvider) => {
             setVideoModel(nextModel);
             setVideoModelTouched(true);
+            if (nextModel.trim()) {
+              setDefaultVideoModel(nextModel.trim());
+            }
             if (presetProvider && !videoProviderTouched) {
               setVideoProvider((prev) =>
                 prev.startsWith('custom:') ? prev : presetProvider,

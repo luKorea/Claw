@@ -1,6 +1,6 @@
 [package]
 name = "claw-client"
-version = "2.2.1"
+version = "2.2.2"
 description = "Claw 2.0 Local-First Multi-Provider AI Workstation"
 authors = ["you"]
 edition = "2021"

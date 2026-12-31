@@ -20,11 +20,16 @@ pub fn run() {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = {
         use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut, ShortcutState};
-        let alt_space = Shortcut::new(Some(Modifiers::ALT), Code::Space);
+        // macOS 保留 ⌥+Space；Windows / Linux 使用 Alt+Shift+Space，避免劫持 Windows 原生 Alt+Space 系统窗口菜单
+        #[cfg(target_os = "macos")]
+        let spotlight_shortcut = Shortcut::new(Some(Modifiers::ALT), Code::Space);
+        #[cfg(not(target_os = "macos"))]
+        let spotlight_shortcut =
+            Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::Space);
         builder.plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(move |app, shortcut, event| {
-                    if event.state == ShortcutState::Pressed && shortcut == &alt_space {
+                    if event.state == ShortcutState::Pressed && shortcut == &spotlight_shortcut {
                         if let Err(e) = commands::desktop::toggle_spotlight_window_inner(app) {
                             log::warn!("global shortcut toggle spotlight failed: {e}");
                         }
