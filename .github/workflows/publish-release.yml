@@ -91,6 +91,12 @@ jobs:
             fi
           done
 
+      - name: Verify updater signing keypair
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node scripts/verify-updater-key.mjs
+
       - name: Publish release assets
         uses: tauri-apps/tauri-action@v0
         env:

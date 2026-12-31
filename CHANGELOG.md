@@ -2,6 +2,17 @@
 
 本文件记录 Claw 桌面客户端的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [2.2.1] - 2026-12-31
+
+### Fixed
+
+- **修复应用内自动更新签名验签失败**：将 `src-tauri/tauri.conf.json` 内置 `plugins.updater.pubkey` 更新为与发布签名私钥匹配的公钥（Key ID `305F1B79494D7DD4`），解决热更新提示 `The signature was created with a different key than the one provided` 的问题。
+- **CI 签名密钥一致性前置门禁**：新增 `scripts/verify-updater-key.mjs` 并接入 `.github/workflows/publish-release.yml`，在三端构建前自动校验签名私钥与 `tauri.conf.json` 公钥 Key ID 完全一致。
+
+> **升级提示**：从 `v2.2.0` 及更早版本升级到 `v2.2.1` 需手动覆盖安装一次新安装包以更新内置公钥；安装 `v2.2.1` 后，后续 `v2.2.2+` 版本即可直接使用应用内一键自动更新。
+
+---
+
 ## [2.2.0] - 2026-12-30
 
 ### GA 1.0 Public Release & Full-Stack Hardening

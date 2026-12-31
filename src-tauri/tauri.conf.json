@@ -94,7 +94,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDRFRDVDNkU3MUEyMDRBNkYKUldSdlNpQWE1OGJWVGxta0pJcVN5eEZKOFVPWVdXV2tvR3JCTkxxSjQxWWV6czA1UDI1ZU1nanQK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDMwNUYxQjc5NDk0RDdERDQKUldUVWZVMUplUnRmTUNjQUFiMmsvWXRWWEVCSjRlUllla0sxSWdzSEtZZWg1azNJS092d3ZlbGcK",
       "endpoints": [
         "https://korealu.top/claw-releases/latest.json",
         "https://github.com/luKorea/Claw/releases/latest/download/latest.json"
