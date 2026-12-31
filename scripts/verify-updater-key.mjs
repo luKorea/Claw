@@ -68,9 +68,10 @@ const sigFile = `${probeFile}.sig`;
 
 try {
   fs.writeFileSync(probeFile, 'claw-updater-key-consistency-probe\n', 'utf8');
-  const pnpmCmd = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
-  execFileSync(pnpmCmd, ['tauri', 'signer', 'sign', probeFile], {
+  const isWin = process.platform === 'win32';
+  execFileSync(isWin ? 'pnpm.cmd' : 'pnpm', ['tauri', 'signer', 'sign', probeFile], {
     cwd: repoRoot,
+    shell: isWin,
     env: {
       ...process.env,
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ?? '',
