@@ -9,11 +9,14 @@ import Anthropic from '@anthropic-ai/sdk';
 
 import {
   mergeStreamUsage,
+  resolveAnthropicMaxTokens,
   type AdapterEvent,
   type AdapterRequest,
   type AdapterThinkingBlock,
   type ProviderAdapter,
 } from '@/lib/providers/types';
+
+export { resolveAnthropicMaxTokens };
 import type { ToolDefinition } from '@/types/tool';
 import type { ContentBlock, Usage } from '@/types/claude';
 import type { ProviderId } from '@/types/providers';
@@ -68,21 +71,6 @@ function toAnthropicUserBlocks(blocks: readonly ContentBlock[]): Anthropic.Conte
     }
   }
   return out;
-}
-
-/** Anthropic 强制 max_tokens > budget_tokens；未开思考时优先遵循调用方请求的 max_tokens。 */
-export function resolveAnthropicMaxTokens(
-  thinking?: { budget_tokens: number } | null,
-  requestedMaxTokens?: number,
-): number {
-  const validRequested =
-    typeof requestedMaxTokens === 'number' &&
-    Number.isFinite(requestedMaxTokens) &&
-    requestedMaxTokens > 0
-      ? Math.floor(requestedMaxTokens)
-      : undefined;
-  if (!thinking) return validRequested ?? 8192;
-  return Math.max(validRequested ?? 0, thinking.budget_tokens * 2, thinking.budget_tokens + 1024, 4096);
 }
 
 function toAdapterTool(d: ToolDefinition): Anthropic.Tool {

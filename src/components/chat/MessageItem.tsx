@@ -39,12 +39,7 @@ import { formatModelDisplayLabel } from '@/lib/model-routing';
 import { calculateMessageUsageCostUsd, formatUsd } from '@/lib/pricing';
 import { splitInlineThinkTags } from '@/lib/think-tag-parser';
 import { cn } from '@/lib/utils';
-import {
-  getTtsState,
-  speakMessageText,
-  stopSpeaking,
-  subscribeTtsState,
-} from '@/lib/voice';
+import { getTtsState, subscribeTtsState } from '@/lib/voice-state';
 import { useArtifactsStore } from '@/stores/artifacts';
 import { getSiblingInfo, useChatStore } from '@/stores/chat';
 import { useWorkspacesStore } from '@/stores/workspaces';
@@ -301,12 +296,14 @@ export const MessageItem = memo(function MessageItem({ message }: Props) {
 
   const handleToggleTts = () => {
     if (isSpeakingThis) {
-      stopSpeaking();
+      void import('@/lib/voice').then(({ stopSpeaking }) => stopSpeaking());
       return;
     }
     const contentToSpeak = displayText || rawFullText;
     if (!contentToSpeak.trim()) return;
-    void speakMessageText(message.id, contentToSpeak);
+    void import('@/lib/voice').then(({ speakMessageText }) =>
+      speakMessageText(message.id, contentToSpeak),
+    );
   };
 
   const handleOpenShareImage = () => {

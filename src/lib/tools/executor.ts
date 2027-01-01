@@ -1,6 +1,6 @@
 import { tauriInvoke } from '@/lib/tauri-bridge';
-import { executeBrowserTool, isBrowserToolName } from '@/lib/agi/browser-tools';
-import { executeDesktopTool, isDesktopToolName } from '@/lib/v4/computer-use';
+import { isBrowserToolName } from '@/lib/agi/browser-tool-defs';
+import { isDesktopToolName } from '@/lib/v4/desktop-tool-defs';
 import { getApiKey } from '@/lib/keyring';
 import { callMcpTool } from '@/lib/mcp';
 import { buildArtifactFromToolInput } from '@/lib/artifacts';
@@ -461,9 +461,11 @@ export async function executeBuiltinTool(
       }
       default: {
         if (isBrowserToolName(name)) {
+          const { executeBrowserTool } = await import('@/lib/agi/browser-tools');
           return executeBrowserTool(name, input);
         }
         if (isDesktopToolName(name)) {
+          const { executeDesktopTool } = await import('@/lib/v4/computer-use');
           return executeDesktopTool(name, input);
         }
         return { ok: false, content: `未知工具: ${name}` };

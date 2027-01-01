@@ -27,8 +27,19 @@ import {
   type ProviderId,
 } from '@/types/providers';
 import type { VoiceTtsEngine } from '@/types/workstation';
+import {
+  clearTtsStateForTest,
+  formatRecordingDuration,
+  getTtsState,
+  IDLE_TTS_STATE,
+  setTtsState,
+  subscribeTtsState,
+  type TtsPlaybackState,
+  type TtsStatus,
+} from '@/lib/voice-state';
 
-export type { VoiceTtsEngine };
+export type { VoiceTtsEngine, TtsPlaybackState, TtsStatus };
+export { formatRecordingDuration, getTtsState, subscribeTtsState };
 
 export interface VoiceTtsVoiceOption {
   id: string;
@@ -118,16 +129,6 @@ export interface RecordedAudioResult {
   durationMs: number;
 }
 
-export type TtsStatus = 'idle' | 'loading' | 'speaking';
-
-export interface TtsPlaybackState {
-  status: TtsStatus;
-  messageId: string | null;
-  engine: VoiceTtsEngine | null;
-  notice: string | null;
-  error: string | null;
-}
-
 export interface SpeakMessageOptions {
   engine?: VoiceTtsEngine;
   model?: string;
@@ -193,14 +194,6 @@ interface WindowWithSpeechRecognition extends Window {
 export function clampVoiceSpeed(speed: number): number {
   if (!Number.isFinite(speed)) return 1;
   return Math.min(2, Math.max(0.5, Math.round(speed * 100) / 100));
-}
-
-/** 将录音秒数格式化为 `mm:ss`。 */
-export function formatRecordingDuration(totalSeconds: number): string {
-  const safe = Math.max(0, Math.floor(Number.isFinite(totalSeconds) ? totalSeconds : 0));
-  const mins = Math.floor(safe / 60);
-  const secs = safe % 60;
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 /** 获取当前已启用且支持 OpenAI 音频协议的自定义服务商。 */
@@ -955,44 +948,8 @@ export function pickBestSpeechVoice(
 
 // ── Singleton Dual-Engine TTS Playback Manager ──────────────────────────────
 
-const IDLE_TTS_STATE: TtsPlaybackState = Object.freeze({
-  status: 'idle',
-  messageId: null,
-  engine: null,
-  notice: null,
-  error: null,
-});
-
-let currentTtsState: TtsPlaybackState = IDLE_TTS_STATE;
-const ttsListeners = new Set<(state: TtsPlaybackState) => void>();
 let activeAudioElement: HTMLAudioElement | null = null;
 let playbackToken = 0;
-
-function setTtsState(next: TtsPlaybackState): void {
-  currentTtsState = Object.freeze(next);
-  for (const listener of ttsListeners) {
-    try {
-      listener(currentTtsState);
-    } catch {
-      // ignore subscriber errors
-    }
-  }
-}
-
-/** 读取当前全局 TTS 朗读状态快照（兼容 React `useSyncExternalStore`）。 */
-export function getTtsState(): TtsPlaybackState {
-  return currentTtsState;
-}
-
-/** 订阅全局 TTS 朗读状态变化。 */
-export function subscribeTtsState(
-  listener: (state: TtsPlaybackState) => void,
-): () => void {
-  ttsListeners.add(listener);
-  return () => {
-    ttsListeners.delete(listener);
-  };
-}
 
 function stopActiveMediaHandles(): void {
   if (activeAudioElement) {
@@ -1024,7 +981,7 @@ function stopActiveMediaHandles(): void {
 export function stopSpeaking(): void {
   playbackToken += 1;
   stopActiveMediaHandles();
-  if (currentTtsState !== IDLE_TTS_STATE) {
+  if (getTtsState() !== IDLE_TTS_STATE) {
     setTtsState(IDLE_TTS_STATE);
   }
 }
@@ -1272,7 +1229,6 @@ export async function speakMessageText(
 /** 仅供单元测试重置全局语音播放状态。 */
 export function resetVoiceStateForTest(): void {
   stopSpeaking();
-  currentTtsState = IDLE_TTS_STATE;
-  ttsListeners.clear();
+  clearTtsStateForTest();
   playbackToken = 0;
 }

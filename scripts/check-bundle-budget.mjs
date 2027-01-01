@@ -18,7 +18,7 @@ const ASSETS_DIR = join(DIST_DIR, 'assets');
 const INDEX_HTML_PATH = join(DIST_DIR, 'index.html');
 const BOOT_THEME_PATH = join(DIST_DIR, 'boot-theme.js');
 
-const MAX_ENTRY_RAW_KB = 550;
+const MAX_ENTRY_RAW_KB = 450;
 const MAX_ENTRY_RAW_BYTES = MAX_ENTRY_RAW_KB * 1024;
 const MAX_TOTAL_ASSETS_MB = 9.5;
 const MAX_TOTAL_ASSETS_BYTES = Math.round(MAX_TOTAL_ASSETS_MB * 1024 * 1024);

@@ -25,7 +25,6 @@ import { listMcpResources, readMcpResource } from '@/lib/mcp';
 import { tauriInvoke } from '@/lib/tauri-bridge';
 import { uuid } from '@/lib/utils';
 import { getGitDiff, getGitStatus, webFetch } from '@/lib/workstation';
-import { useArenaStore } from '@/stores/arena';
 import type { McpServer } from '@/types/mcp';
 import type {
   ContextMention,
@@ -354,9 +353,10 @@ export function useComposerPopovers({
         description: '切换到多模型 Arena 并排对比回答',
         badge: '对比',
         icon: Columns3Icon,
-        onExecute: (rest) => {
+        onExecute: async (rest) => {
           setText('');
           if (rest) {
+            const { useArenaStore } = await import('@/stores/arena');
             useArenaStore.getState().setPrompt(rest);
           }
           setActiveNavView('arena');

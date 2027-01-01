@@ -10,7 +10,6 @@ import { useHotkeys } from 'react-hotkeys-hook';
 import type { PromptPreset } from '@/lib/prompts';
 import { uuid } from '@/lib/utils';
 import { webFetch } from '@/lib/workstation';
-import { useArenaStore } from '@/stores/arena';
 import { useMediaStore } from '@/stores/media';
 import type { Conversation, UpdateConversationInput } from '@/types/conversation';
 import type {
@@ -191,7 +190,10 @@ export function useComposerActions({
       if (cmd === '/arena') {
         setText('');
         resetTextareaHeight();
-        if (rest) useArenaStore.getState().setPrompt(rest);
+        if (rest) {
+          const { useArenaStore } = await import('@/stores/arena');
+          useArenaStore.getState().setPrompt(rest);
+        }
         setActiveNavView('arena');
         return;
       }

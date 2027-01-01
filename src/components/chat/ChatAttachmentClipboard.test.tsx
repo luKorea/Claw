@@ -445,7 +445,7 @@ describe('Chat Composer 智能附件菜单、剪贴板感知与非阻塞粘贴�
     fireEvent.click(screen.getByRole('button', { name: '添加附件' }));
     fireEvent.click(await screen.findByRole('button', { name: /抓取网页链接 \(URL\)/ }));
     expect(
-      screen.getByPlaceholderText(/输入要抓取的网页 URL/),
+      await screen.findByPlaceholderText(/输入要抓取的网页 URL/),
     ).toBeInTheDocument();
   });
 

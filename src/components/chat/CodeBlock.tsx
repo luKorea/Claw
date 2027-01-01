@@ -16,7 +16,7 @@ import {
   enqueueMermaidRender,
   LIGHT_MERMAID_THEME_VARS,
   sanitizeMermaidSvg,
-} from '@/components/canvas/canvas-utils';
+} from '@/components/canvas/code-render-utils';
 import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
 import { saveTextFileWithDialog } from '@/lib/file-export';

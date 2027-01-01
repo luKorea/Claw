@@ -1,4 +1,6 @@
 import {
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useMemo,
@@ -33,7 +35,12 @@ import { AttachmentPreviewDialog } from './composer/AttachmentPreviewDialog';
 import { AttachmentStrip } from './composer/AttachmentStrip';
 import { ComposerToolbar } from './composer/ComposerToolbar';
 import { MentionSlashPopover } from './composer/MentionSlashPopover';
-import { SmartPasteBars } from './composer/SmartPasteBars';
+
+const SmartPasteBars = lazy(() =>
+  import('./composer/SmartPasteBars').then((m) => ({
+    default: m.SmartPasteBars,
+  })),
+);
 import {
   APPROVAL_LABELS,
   MAX_ROWS,
@@ -484,40 +491,46 @@ export function MessageInput({ onSend, className }: MessageInputProps) {
           }}
         />
 
-        <SmartPasteBars
-          urlInputOpen={urlInputOpen}
-          urlDraft={urlDraft}
-          fetchingUrl={fetchingUrl}
-          onUrlDraftChange={setUrlDraft}
-          onFetchInlineUrl={() => void actions.handleFetchInlineUrl()}
-          onCloseUrlInput={() => setUrlInputOpen(false)}
-          smartPaste={attachState.smartPaste}
-          smartPasteBusy={attachState.smartPasteBusy}
-          onDismissSmartPaste={() => setSmartPaste(null)}
-          onHandoffToMedia={attachState.handleHandoffToMedia}
-          onFallbackPasteText={attachState.dismissSmartPasteAndFallbackText}
-          onUndoPastedImages={attachState.undoSmartPasteImages}
-          onAttachSmartPasteFiles={(files) =>
-            void attachState.handleSmartPasteAttachFiles(files)
-          }
-          onInsertSmartPastePaths={(files) => {
-            insertTextIntoComposer(files.map((item) => item.path).join('\n'));
-            setSmartPaste(null);
-            showToast('已插入本地文件路径');
-          }}
-          onFetchSmartPasteImageUrl={(url) =>
-            void attachState.handleSmartPasteFetchImageUrl(url)
-          }
-          onSmartPasteImageUrlToI2i={(url) =>
-            void attachState.handleSmartPasteImageUrlToI2i(url)
-          }
-          onFetchSmartPasteWebUrl={(url) =>
-            void attachState.handleSmartPasteFetchWebUrl(url)
-          }
-          onCollapseLongText={attachState.handleSmartPasteCollapseLongText}
-          voicePhase={voice.voicePhase}
-          voiceInterimText={voice.voiceInterimText}
-        />
+        {(urlInputOpen ||
+          attachState.smartPaste !== null ||
+          voice.voicePhase !== 'idle') && (
+          <Suspense fallback={null}>
+            <SmartPasteBars
+              urlInputOpen={urlInputOpen}
+              urlDraft={urlDraft}
+              fetchingUrl={fetchingUrl}
+              onUrlDraftChange={setUrlDraft}
+              onFetchInlineUrl={() => void actions.handleFetchInlineUrl()}
+              onCloseUrlInput={() => setUrlInputOpen(false)}
+              smartPaste={attachState.smartPaste}
+              smartPasteBusy={attachState.smartPasteBusy}
+              onDismissSmartPaste={() => setSmartPaste(null)}
+              onHandoffToMedia={attachState.handleHandoffToMedia}
+              onFallbackPasteText={attachState.dismissSmartPasteAndFallbackText}
+              onUndoPastedImages={attachState.undoSmartPasteImages}
+              onAttachSmartPasteFiles={(files) =>
+                void attachState.handleSmartPasteAttachFiles(files)
+              }
+              onInsertSmartPastePaths={(files) => {
+                insertTextIntoComposer(files.map((item) => item.path).join('\n'));
+                setSmartPaste(null);
+                showToast('已插入本地文件路径');
+              }}
+              onFetchSmartPasteImageUrl={(url) =>
+                void attachState.handleSmartPasteFetchImageUrl(url)
+              }
+              onSmartPasteImageUrlToI2i={(url) =>
+                void attachState.handleSmartPasteImageUrlToI2i(url)
+              }
+              onFetchSmartPasteWebUrl={(url) =>
+                void attachState.handleSmartPasteFetchWebUrl(url)
+              }
+              onCollapseLongText={attachState.handleSmartPasteCollapseLongText}
+              voicePhase={voice.voicePhase}
+              voiceInterimText={voice.voiceInterimText}
+            />
+          </Suspense>
+        )}
 
         {/* 统一 2-Tier 命令卡片 */}
         <div

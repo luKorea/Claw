@@ -14,7 +14,7 @@ import {
 
 import { formatCompactTokens } from '@/lib/compaction';
 import { cn } from '@/lib/utils';
-import { formatRecordingDuration } from '@/lib/voice';
+import { formatRecordingDuration } from '@/lib/voice-state';
 import type { PromptPreset } from '@/lib/prompts';
 
 import { PresetDropdown } from '@/components/chat/PresetDropdown';

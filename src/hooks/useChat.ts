@@ -40,7 +40,6 @@ import {
   resolveRuntimeTarget,
   type ResolvedRuntimeTarget,
 } from '@/lib/model-routing';
-import { selectAdapter } from '@/lib/providers';
 import {
   BROWSER_DEMO_API_KEY,
   shouldUseBrowserFallback,
@@ -365,6 +364,7 @@ export async function generateSmartConversationTitle(params: {
 
     let rawTitle = '';
     try {
+      const { selectAdapter } = await import('@/lib/providers');
       const adapter = selectAdapter(runtime.provider);
       const stream = adapter.stream(
         {

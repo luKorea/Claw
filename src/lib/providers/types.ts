@@ -133,3 +133,23 @@ export interface ProviderAdapter {
    */
   stream(req: AdapterRequest, apiKey: string, signal: AbortSignal): AsyncIterable<AdapterEvent>;
 }
+
+/** Anthropic 强制 max_tokens > budget_tokens；未开思考时优先遵循调用方请求的 max_tokens。 */
+export function resolveAnthropicMaxTokens(
+  thinking?: { budget_tokens: number } | null,
+  requestedMaxTokens?: number,
+): number {
+  const validRequested =
+    typeof requestedMaxTokens === 'number' &&
+    Number.isFinite(requestedMaxTokens) &&
+    requestedMaxTokens > 0
+      ? Math.floor(requestedMaxTokens)
+      : undefined;
+  if (!thinking) return validRequested ?? 8192;
+  return Math.max(
+    validRequested ?? 0,
+    thinking.budget_tokens * 2,
+    thinking.budget_tokens + 1024,
+    4096,
+  );
+}

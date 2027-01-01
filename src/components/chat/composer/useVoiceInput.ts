@@ -1,11 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { shouldUseBrowserFallback } from '@/lib/tauri-bridge';
-import {
+import type {
   BrowserSpeechRecognizer,
-  isBrowserSpeechRecognitionSupported,
-  resolveVoiceSttTarget,
-  transcribeRecordedBlob,
   VoiceRecorder,
 } from '@/lib/voice';
 
@@ -68,9 +65,10 @@ export function useVoiceInput({
     }, 1000);
   }, [clearVoiceTimer]);
 
-  const startBrowserVoiceRecognition = useCallback(() => {
+  const startBrowserVoiceRecognition = useCallback(async () => {
     try {
-      const recognizer = new BrowserSpeechRecognizer();
+      const { BrowserSpeechRecognizer: SpeechRecognizerCtor } = await import('@/lib/voice');
+      const recognizer = new SpeechRecognizerCtor();
       speechRecognizerRef.current = recognizer;
       voiceEngineRef.current = 'browser';
       setVoiceInterimText('');
@@ -147,6 +145,7 @@ export function useVoiceInput({
       setVoicePhase('transcribing');
       try {
         const recorded = await recorder.stop();
+        const { transcribeRecordedBlob } = await import('@/lib/voice');
         const result = await transcribeRecordedBlob(recorded.blob, {
           mimeType: recorded.mimeType,
         });
@@ -169,14 +168,19 @@ export function useVoiceInput({
       return;
     }
 
+    const {
+      isBrowserSpeechRecognitionSupported,
+      resolveVoiceSttTarget,
+      VoiceRecorder: VoiceRecorderCtor,
+    } = await import('@/lib/voice');
     const apiTarget = resolveVoiceSttTarget();
     const canUseApiRecorder =
       Boolean(apiTarget) &&
       !shouldUseBrowserFallback() &&
-      VoiceRecorder.isSupported();
+      VoiceRecorderCtor.isSupported();
 
     if (canUseApiRecorder) {
-      const recorder = new VoiceRecorder();
+      const recorder = new VoiceRecorderCtor();
       try {
         await recorder.start();
         voiceRecorderRef.current = recorder;
@@ -192,7 +196,7 @@ export function useVoiceInput({
           !message.includes('权限被拒绝') &&
           isBrowserSpeechRecognitionSupported()
         ) {
-          startBrowserVoiceRecognition();
+          await startBrowserVoiceRecognition();
           return;
         }
         showToast(message);
@@ -201,7 +205,7 @@ export function useVoiceInput({
     }
 
     if (isBrowserSpeechRecognitionSupported()) {
-      startBrowserVoiceRecognition();
+      await startBrowserVoiceRecognition();
       return;
     }
 

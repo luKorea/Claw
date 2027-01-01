@@ -23,14 +23,13 @@ import type {
   ToolApprovalRequest,
   ToolApprovalRisk,
 } from '@/types/workstation';
+import { buildAdapterMessages } from '@/lib/providers/messages';
 import {
-  buildAdapterMessages,
   mergeStreamUsage,
   resolveAnthropicMaxTokens,
-  selectAdapter,
   type AdapterEvent,
   type AdapterRequest,
-} from '@/lib/providers';
+} from '@/lib/providers/types';
 import {
   BROWSER_DEMO_API_KEY,
   shouldUseBrowserFallback,
@@ -353,7 +352,9 @@ export async function* runChatTurn(
 ): AsyncGenerator<EngineEvent, void, void> {
   const useDemoStream =
     shouldUseBrowserFallback() && ctx.apiKey === BROWSER_DEMO_API_KEY;
-  const adapter = useDemoStream ? null : selectAdapter(ctx.provider);
+  const adapter = useDemoStream
+    ? null
+    : (await import('@/lib/providers')).selectAdapter(ctx.provider);
   const maxRounds = Math.min(
     Math.max(1, ctx.maxRounds ?? MAX_TOOL_ROUNDS),
     HARD_MAX_TOOL_ROUNDS,

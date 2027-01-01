@@ -11,12 +11,12 @@ import {
   BROWSER_MUTATING_TOOLS,
   BROWSER_READ_ONLY_TOOLS,
   BROWSER_TOOLS,
-} from '@/lib/agi/browser-tools';
+} from '@/lib/agi/browser-tool-defs';
 import {
   DESKTOP_MUTATING_TOOLS,
   DESKTOP_READ_ONLY_TOOLS,
   DESKTOP_TOOLS,
-} from '@/lib/v4/computer-use';
+} from '@/lib/v4/desktop-tool-defs';
 import type { ToolDefinition } from '@/types/tool';
 import type { ToolApprovalRisk } from '@/types/workstation';
 

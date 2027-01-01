@@ -4,16 +4,44 @@
 # 并生成含免证书首次安装安全指南的下载引导页，让国内用户免代理极速下载与更新。
 #
 # 用法：
-#   bash scripts/sync-release-mirror.sh               # 自动同步最新正式 Release
-#   bash scripts/sync-release-mirror.sh v2.1.1        # 同步指定 Tag
-#   DEPLOY_HOST=8.138.128.168 bash scripts/sync-release-mirror.sh v2.1.1
+#   bash scripts/sync-release-mirror.sh                 # 自动同步最新正式 Release
+#   bash scripts/sync-release-mirror.sh v4.0.0          # 同步指定 Tag
+#   DRY_RUN=1 OUT_DIR=/tmp/claw-mirror bash scripts/sync-release-mirror.sh v4.0.0
+#   SSH_KEY=~/.ssh/aliyun_ed25519 DEPLOY_HOST=8.138.128.168 bash scripts/sync-release-mirror.sh v4.0.0
 set -euo pipefail
 
 DEPLOY_HOST="${DEPLOY_HOST:-8.138.128.168}"
 DEPLOY_USER="${DEPLOY_USER:-root}"
+DEPLOY_PORT="${DEPLOY_PORT:-22}"
+SSH_KEY="${SSH_KEY:-}"
 REMOTE_DIR="${REMOTE_DIR:-/var/www/claw-releases}"
 PUBLIC_BASE_URL="${PUBLIC_BASE_URL:-https://korealu.top/claw-releases}"
 REPO="${REPO:-luKorea/Claw}"
+DRY_RUN="${DRY_RUN:-0}"
+OUT_DIR="${OUT_DIR:-}"
+
+TAG=""
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run)
+      DRY_RUN=1
+      ;;
+    *)
+      if [ -z "$TAG" ]; then
+        TAG="$arg"
+      fi
+      ;;
+  esac
+done
+
+SSH_OPTS=(-p "$DEPLOY_PORT" -o StrictHostKeyChecking=accept-new)
+if [ -n "$SSH_KEY" ]; then
+  SSH_OPTS+=(-i "$SSH_KEY")
+fi
+RSYNC_RSH="ssh -p ${DEPLOY_PORT} -o StrictHostKeyChecking=accept-new"
+if [ -n "$SSH_KEY" ]; then
+  RSYNC_RSH="${RSYNC_RSH} -i ${SSH_KEY}"
+fi
 
 compute_sha256() {
   local file_path="$1"
@@ -26,7 +54,6 @@ compute_sha256() {
   fi
 }
 
-TAG="${1:-}"
 if [ -z "$TAG" ]; then
   TAG="$(gh release view --repo "$REPO" --json tagName --jq '.tagName')"
 fi
@@ -36,8 +63,13 @@ if [ -z "$TAG" ]; then
   exit 1
 fi
 
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+if [ -n "$OUT_DIR" ]; then
+  mkdir -p "$OUT_DIR"
+  TMP_DIR="$OUT_DIR"
+else
+  TMP_DIR="$(mktemp -d)"
+  trap 'rm -rf "$TMP_DIR"' EXIT
+fi
 
 RELEASE_DIR="$TMP_DIR/$TAG"
 mkdir -p "$RELEASE_DIR"
@@ -354,10 +386,22 @@ with open(os.path.join(out_root, "index.html"), "w", encoding="utf-8") as f:
     f.write(page)
 PY
 
+if [ "$DRY_RUN" = "1" ]; then
+  echo ">>> [3/4] DRY_RUN=1：跳过 SSH/rsync 上传，已生成国内镜像清单与引导页："
+  echo "    - ${TMP_DIR}/latest.json"
+  echo "    - ${TMP_DIR}/index.html"
+  echo "    - ${RELEASE_DIR}/SHA256SUMS.txt"
+  head -c 400 "${TMP_DIR}/latest.json"
+  echo ""
+  echo ">>> [4/4] 校验完成（干跑模式）。推送到服务器请执行："
+  echo "    bash scripts/sync-release-mirror.sh ${TAG}"
+  exit 0
+fi
+
 echo ">>> [3/4] 同步至 ${DEPLOY_USER}@${DEPLOY_HOST}:${REMOTE_DIR} ..."
-ssh "${DEPLOY_USER}@${DEPLOY_HOST}" "mkdir -p '${REMOTE_DIR}/${TAG}'"
-rsync -avz --progress "$RELEASE_DIR/" "${DEPLOY_USER}@${DEPLOY_HOST}:${REMOTE_DIR}/${TAG}/"
-rsync -avz "$TMP_DIR/latest.json" "$TMP_DIR/index.html" "${DEPLOY_USER}@${DEPLOY_HOST}:${REMOTE_DIR}/"
+ssh "${SSH_OPTS[@]}" "${DEPLOY_USER}@${DEPLOY_HOST}" "mkdir -p '${REMOTE_DIR}/${TAG}'"
+rsync -avz --progress -e "$RSYNC_RSH" "$RELEASE_DIR/" "${DEPLOY_USER}@${DEPLOY_HOST}:${REMOTE_DIR}/${TAG}/"
+rsync -avz -e "$RSYNC_RSH" "$TMP_DIR/latest.json" "$TMP_DIR/index.html" "${DEPLOY_USER}@${DEPLOY_HOST}:${REMOTE_DIR}/"
 
 echo ">>> [4/4] 校验线上镜像可达性..."
 curl -fsSL -m 8 "${PUBLIC_BASE_URL}/latest.json" | head -c 400
