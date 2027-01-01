@@ -38,32 +38,32 @@ const TAG_TONE_ORDER: readonly TagToneKey[] = [
 const TAG_TONE_TOKENS: Record<TagToneKey, TagToneTokens> = {
   emerald: {
     badgeClass:
-      'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:bg-emerald-500/15 dark:text-emerald-300',
+      'border-emerald-500/18 bg-emerald-500/[0.08] text-emerald-700/95 dark:border-emerald-400/25 dark:bg-emerald-500/15 dark:text-emerald-300',
     dotClass: 'bg-emerald-500 dark:bg-emerald-400',
   },
   blue: {
     badgeClass:
-      'border-blue-500/25 bg-blue-500/10 text-blue-700 dark:border-blue-400/30 dark:bg-blue-500/15 dark:text-blue-300',
+      'border-blue-500/18 bg-blue-500/[0.08] text-blue-700/95 dark:border-blue-400/25 dark:bg-blue-500/15 dark:text-blue-300',
     dotClass: 'bg-blue-500 dark:bg-blue-400',
   },
   violet: {
     badgeClass:
-      'border-violet-500/25 bg-violet-500/10 text-violet-700 dark:border-violet-400/30 dark:bg-violet-500/15 dark:text-violet-300',
+      'border-violet-500/18 bg-violet-500/[0.08] text-violet-700/95 dark:border-violet-400/25 dark:bg-violet-500/15 dark:text-violet-300',
     dotClass: 'bg-violet-500 dark:bg-violet-400',
   },
   amber: {
     badgeClass:
-      'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-300',
+      'border-amber-500/20 bg-amber-500/[0.09] text-amber-700/95 dark:border-amber-400/25 dark:bg-amber-500/15 dark:text-amber-300',
     dotClass: 'bg-amber-500 dark:bg-amber-400',
   },
   rose: {
     badgeClass:
-      'border-rose-500/25 bg-rose-500/10 text-rose-700 dark:border-rose-400/30 dark:bg-rose-500/15 dark:text-rose-300',
+      'border-rose-500/18 bg-rose-500/[0.08] text-rose-700/95 dark:border-rose-400/25 dark:bg-rose-500/15 dark:text-rose-300',
     dotClass: 'bg-rose-500 dark:bg-rose-400',
   },
   slate: {
     badgeClass:
-      'border-slate-500/25 bg-slate-500/10 text-slate-700 dark:border-slate-400/30 dark:bg-slate-400/15 dark:text-slate-300',
+      'border-slate-500/18 bg-slate-500/[0.08] text-slate-700/95 dark:border-slate-400/25 dark:bg-slate-400/15 dark:text-slate-300',
     dotClass: 'bg-slate-500 dark:bg-slate-400',
   },
 };

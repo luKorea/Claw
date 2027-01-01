@@ -27,7 +27,7 @@ import { resolveLocale, type ResolvedLocale } from '@/lib/i18n';
 import { useSettingsStore } from '@/stores/settings';
 
 export const OPEN_WHATS_NEW_EVENT = 'claw:open-whats-new';
-export const APP_RELEASE_VERSION = '3.0.0';
+export const APP_RELEASE_VERSION = '4.0.0';
 
 const BRAND_ICON_SRC = '/brand/final/claw-ui-mark.svg';
 
@@ -45,6 +45,66 @@ interface HighlightItem {
 }
 
 const RELEASE_HIGHLIGHTS: readonly HighlightItem[] = [
+  {
+    id: 'os-jarvis-computer-use',
+    icon: MicIcon,
+    category: { 'zh-CN': 'Jarvis 桌面操控', 'en-US': 'Computer Use' },
+    title: {
+      'zh-CN': 'OS 级混合桌面操控与实时看屏语音（Jarvis）',
+      'en-US': 'Hybrid OS Computer Use & Jarvis Live Voice',
+    },
+    description: {
+      'zh-CN':
+        '融合原生无障碍树与视觉坐标兜底操控任意桌面应用，配备双模全双工语音、分应用权限沙箱与全局紧急急停热键（⌘⇧⎋）。',
+      'en-US':
+        'Controls native desktop apps via Accessibility Tree + vision fallback with dual-mode live voice, per-app sandbox policies, and global kill-switch.',
+    },
+  },
+  {
+    id: 'im-bridge-triggers',
+    icon: Share2Icon,
+    category: { 'zh-CN': '远程遥控', 'en-US': 'IM Remote' },
+    title: {
+      'zh-CN': '7×24 事件代理与零公网手机 IM 双向遥控',
+      'en-US': '24/7 Event Triggers & Zero-Server IM Remote Control',
+    },
+    description: {
+      'zh-CN':
+        '原生出站长连接直连飞书 WS / 钉钉 Stream / Telegram / Discord，支持手机发任务、卡片审批高危操作及文件/网页变更自动触发。',
+      'en-US':
+        'Outbound connections for Feishu, DingTalk, Telegram, and Discord to trigger missions, approve risky actions, and monitor files/webpages 24/7.',
+    },
+  },
+  {
+    id: 'remote-mcp-daemon-hub',
+    icon: CloudIcon,
+    category: { 'zh-CN': '开放生态', 'en-US': 'Ecosystem Hub' },
+    title: {
+      'zh-CN': '远程 MCP 2025 OAuth、GitHub 市场与本机 Daemon/CLI',
+      'en-US': 'Remote MCP 2025 OAuth, Skill Hub & Local Daemon/CLI',
+    },
+    description: {
+      'zh-CN':
+        '支持 Streamable HTTP/SSE + OAuth 2.1 PKCE 一键接入云端 MCP、GitHub 安全 Diff 市场及 127.0.0.1 分级 Token 本机 API 与 claw CLI。',
+      'en-US':
+        'Connect cloud MCPs over HTTP/SSE with OAuth 2.1 PKCE, audit GitHub skills with pre-install diffs, and drive Claw via local 127.0.0.1 API & CLI.',
+    },
+  },
+  {
+    id: 'nle-graphrag-worktree',
+    icon: PaletteIcon,
+    category: { 'zh-CN': '超级大脑', 'en-US': 'NLE & Superbrain' },
+    title: {
+      'zh-CN': '多轨 NLE 剪辑台 2.0、Worktree 沙箱与 GraphRAG',
+      'en-US': 'Multi-Track NLE 2.0, Git Worktree Sandbox & GraphRAG',
+    },
+    description: {
+      'zh-CN':
+        '新增 BGM 自动闪避与无 libass Canvas PNG 花字字幕、角色定妆库与唇形同步，以及 Swarm 独立 Worktree 编码、纯 SQLite 知识图谱与回放评测。',
+      'en-US':
+        'Adds multi-track NLE with BGM ducking, libass-free Canvas PNG captions, Cast Bible/Lip-Sync, isolated Git Worktrees, SQLite GraphRAG & Eval Lab.',
+    },
+  },
   {
     id: 'agi-missions-swarm',
     icon: RocketIcon,

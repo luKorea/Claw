@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ToolsSection } from '@/components/settings/ToolsSection';
 import { getBrowserAgentSettings } from '@/lib/agi/browser-tools';
@@ -101,5 +101,27 @@ describe('ToolsSection', () => {
     fireEvent.click(webFetchSwitch);
     expect(useToolsStore.getState().disabled).not.toContain('web_fetch');
     expect(useSettingsStore.getState().webFetchEnabled).toBe(true);
+  });
+
+  it('展示 27 项内置工具（含 6 项 OS 桌面操控工具）及 Jarvis 沙箱状态卡与一键打开事件', () => {
+    render(<ToolsSection />);
+
+    expect(BUILTIN_TOOLS.length).toBe(27);
+    expect(screen.getByText(/Claw 4\.0 内置 27 项自主工具/)).toBeInTheDocument();
+    expect(screen.getByText('desktop_list_windows')).toBeInTheDocument();
+    expect(screen.getByText('desktop_click')).toBeInTheDocument();
+
+    const osCard = screen.getByTestId('os-computer-use-settings');
+    expect(osCard).toHaveTextContent('OS 桌面操控沙箱');
+    expect(osCard).toHaveTextContent('Keychain Access');
+
+    const handler = vi.fn();
+    window.addEventListener('claw:open-jarvis', handler);
+    try {
+      fireEvent.click(screen.getByTestId('open-jarvis-from-settings-btn'));
+      expect(handler).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener('claw:open-jarvis', handler);
+    }
   });
 });

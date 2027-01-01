@@ -1,0 +1,220 @@
+{
+  "version": 1,
+  "gear": "L3",
+  "scope": {
+    "allowedRepos": [],
+    "allowedPaths": [],
+    "nonGoals": []
+  },
+  "actors": [],
+  "stateMachines": [
+    {
+      "entity": "ComputerUseSession",
+      "states": [
+        "IDLE",
+        "OBSERVING",
+        "AWAITING_APPROVAL",
+        "ACTING",
+        "EMERGENCY_STOPPED",
+        "COMPLETED"
+      ],
+      "terminalStates": [
+        "EMERGENCY_STOPPED",
+        "COMPLETED"
+      ],
+      "transitions": [
+        {
+          "from": "IDLE",
+          "to": "OBSERVING",
+          "event": "START_TASK"
+        },
+        {
+          "from": "OBSERVING",
+          "to": "ACTING",
+          "event": "SAFE_ACTION_READY"
+        },
+        {
+          "from": "OBSERVING",
+          "to": "AWAITING_APPROVAL",
+          "event": "RISKY_ACTION_DETECTED"
+        },
+        {
+          "from": "AWAITING_APPROVAL",
+          "to": "ACTING",
+          "event": "APPROVED"
+        },
+        {
+          "from": "AWAITING_APPROVAL",
+          "to": "EMERGENCY_STOPPED",
+          "event": "REJECTED_OR_TIMEOUT"
+        },
+        {
+          "from": "ACTING",
+          "to": "OBSERVING",
+          "event": "STEP_DONE"
+        },
+        {
+          "from": "OBSERVING",
+          "to": "COMPLETED",
+          "event": "GOAL_MET"
+        },
+        {
+          "from": "OBSERVING",
+          "to": "EMERGENCY_STOPPED",
+          "event": "KILL_SWITCH_HOTKEY"
+        },
+        {
+          "from": "ACTING",
+          "to": "EMERGENCY_STOPPED",
+          "event": "KILL_SWITCH_HOTKEY"
+        },
+        {
+          "from": "AWAITING_APPROVAL",
+          "to": "EMERGENCY_STOPPED",
+          "event": "KILL_SWITCH_HOTKEY"
+        },
+        {
+          "from": "IDLE",
+          "to": "COMPLETED",
+          "event": "CANCEL"
+        }
+      ]
+    },
+    {
+      "entity": "ImBridgeConnection",
+      "states": [
+        "DISCONNECTED",
+        "CONNECTING",
+        "CONNECTED",
+        "BACKOFF_RETRY",
+        "STOPPED"
+      ],
+      "terminalStates": [
+        "STOPPED"
+      ],
+      "transitions": [
+        {
+          "from": "DISCONNECTED",
+          "to": "CONNECTING",
+          "event": "START"
+        },
+        {
+          "from": "CONNECTING",
+          "to": "CONNECTED",
+          "event": "HANDSHAKE_OK"
+        },
+        {
+          "from": "CONNECTING",
+          "to": "BACKOFF_RETRY",
+          "event": "CONNECT_TIMEOUT_OR_ERR"
+        },
+        {
+          "from": "CONNECTED",
+          "to": "BACKOFF_RETRY",
+          "event": "DROPPED"
+        },
+        {
+          "from": "BACKOFF_RETRY",
+          "to": "CONNECTING",
+          "event": "RETRY_TIMER_FIRED"
+        },
+        {
+          "from": "DISCONNECTED",
+          "to": "STOPPED",
+          "event": "STOP_OR_REVOKE"
+        },
+        {
+          "from": "CONNECTING",
+          "to": "STOPPED",
+          "event": "STOP_OR_REVOKE"
+        },
+        {
+          "from": "CONNECTED",
+          "to": "STOPPED",
+          "event": "STOP_OR_REVOKE"
+        },
+        {
+          "from": "BACKOFF_RETRY",
+          "to": "STOPPED",
+          "event": "STOP_OR_REVOKE"
+        }
+      ]
+    }
+  ],
+  "contracts": [
+    {
+      "method": "IPC",
+      "path": "desktop_perform_action",
+      "errorCodes": [],
+      "idempotent": false
+    },
+    {
+      "method": "IPC",
+      "path": "upsert_im_channel",
+      "errorCodes": [],
+      "idempotent": false
+    },
+    {
+      "method": "IPC",
+      "path": "remote_mcp_start_oauth",
+      "errorCodes": [],
+      "idempotent": false
+    },
+    {
+      "method": "HTTP_LOCAL",
+      "path": "http://127.0.0.1:18789/v1/missions",
+      "errorCodes": [],
+      "idempotent": false
+    },
+    {
+      "method": "IPC",
+      "path": "render_nle_timeline",
+      "errorCodes": [],
+      "idempotent": false
+    },
+    {
+      "method": "IPC",
+      "path": "kb_hybrid_graph_search",
+      "errorCodes": [],
+      "idempotent": false
+    }
+  ],
+  "acceptanceAssertions": [
+    {
+      "id": "A1-os-sandbox",
+      "type": "redteam",
+      "target": "src-tauri/src/commands/computer_use.rs",
+      "expected": "Blocked apps and active kill-switch deterministically reject OS actions"
+    },
+    {
+      "id": "A2-im-bridge",
+      "type": "unit",
+      "target": "src-tauri/src/commands/im_bridge.rs",
+      "expected": "Outbound IM parsers, allowed_chat_ids gate, and idempotent approvals pass unit tests"
+    },
+    {
+      "id": "A3-remote-mcp-daemon",
+      "type": "redteam",
+      "target": "src-tauri/src/commands/local_daemon.rs",
+      "expected": "OAuth 2.1 PKCE tokens encrypted at rest; local daemon binds 127.0.0.1 with constant-time Bearer token check"
+    },
+    {
+      "id": "A4-director-nle",
+      "type": "unit",
+      "target": "src-tauri/src/commands/media/nle_timeline.rs",
+      "expected": "Multi-track NLE filtergraph, Cast Bible CRUD, and libass-free Canvas PNG caption overlay pass unit tests"
+    },
+    {
+      "id": "A5-worktree-graphrag-eval",
+      "type": "unit",
+      "target": "src-tauri/src/commands/graph_rag.rs",
+      "expected": "Isolated git worktree create/diff/merge/cleanup and SQLite Float32 cosine + 2-hop GraphRAG pass unit tests"
+    },
+    {
+      "id": "A6-page-and-bundle",
+      "type": "page4pt",
+      "target": "http://localhost:1420/",
+      "expected": "All v4.0 lazy views render in real browser (Light & Dark) with 0 console errors and main entry JS <= 550 KB"
+    }
+  ]
+}

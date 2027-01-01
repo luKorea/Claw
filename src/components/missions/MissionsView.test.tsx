@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MissionsView } from '@/components/missions/MissionsView';
 import { MessageItem } from '@/components/chat/MessageItem';
+import { setBrowserFallbackOverrideForTest } from '@/lib/tauri-bridge';
+import { resetSuperbrainFallbackForTest } from '@/lib/v4/superbrain';
 import type {
   BrowserLiveFrame,
   Mission,
@@ -528,5 +530,57 @@ describe('MissionsView (Claw v3.0 AGI Workstation)', () => {
         }),
       );
     });
+  });
+
+  it('Claw v4.0: 支持切换 Worktree 沙箱与回放与评测标签页并执行沙箱 Diff / 多模型评测矩阵', async () => {
+    setBrowserFallbackOverrideForTest(true);
+    resetSuperbrainFallbackForTest();
+    try {
+      const mission = makeMission({ status: 'completed' });
+      const nodes = makeNodes(mission.id);
+
+      useMissionsStore.setState({
+        missions: [mission],
+        nodesByMissionId: { [mission.id]: nodes },
+        activeMissionId: mission.id,
+        refreshBrowserRuntime: vi.fn().mockResolvedValue({
+          available: false,
+          executablePath: null,
+          browserName: null,
+          version: null,
+          activeSessionId: null,
+          headless: true,
+        }),
+        initBrowserFrameListener: vi.fn().mockResolvedValue(() => {}),
+      });
+
+      render(<MissionsView />);
+
+      // Switch to Worktree Sandbox tab
+      const worktreeTab = screen.getByTestId('tab-worktree');
+      expect(worktreeTab).toHaveTextContent('Worktree 沙箱');
+      fireEvent.click(worktreeTab);
+
+      expect(await screen.findByTestId('worktree-diff-panel')).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId('worktree-create-btn'));
+      await waitFor(() => {
+        expect(screen.getByTestId('worktree-diff-viewer')).toHaveTextContent(
+          'claw/n_code-',
+        );
+      });
+
+      // Switch to Replay & Eval Lab tab
+      const evalTab = screen.getByTestId('tab-eval');
+      expect(evalTab).toHaveTextContent('回放与评测');
+      fireEvent.click(evalTab);
+
+      expect(await screen.findByTestId('eval-replay-lab')).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId('eval-run-matrix-btn'));
+      await waitFor(() => {
+        expect(screen.getByTestId('eval-replay-lab')).toHaveTextContent('Pareto Optimal');
+      });
+    } finally {
+      setBrowserFallbackOverrideForTest(null);
+    }
   });
 });

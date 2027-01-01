@@ -2,6 +2,33 @@
 
 本文件记录 Claw 桌面客户端的所有重要变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [4.0.0] - 2027-01-01
+
+### Claw v4.0 桌面级全能 AGI OS（五大终态支柱全量落地）
+
+#### Added
+
+- **Pillar 1 · OS 级桌面操控与 Jarvis 实时看屏语音**：
+  - 新增 `src-tauri/src/commands/computer_use.rs`（9 命令）与 `src/components/jarvis/JarvisOverlay.tsx`（`React.lazy` 懒加载，快捷键 `⌘⇧J` / 全局急停 `⌘⇧⎋`）：融合原生无障碍树（macOS AX / Windows UIA / Linux AT-SPI）与视觉坐标兜底操控桌面应用，内置双模全双工语音（Realtime 直连 + 本地 VAD/STT/LLM/TTS 降级）、硬编码密码管理器与安全弹窗屏蔽、分应用 `allow/ask/deny` 策略与审计日志。
+  - 将 6 项 `desktop_*` OS 操控工具统一注册进 Chat Agent 与 AGI Swarm（内置自主工具总数升级至 **27 项**）。
+- **Pillar 2 · 7×24 事件触发器与零公网手机 IM 双向遥控**：
+  - 新增 `src-tauri/src/commands/im_bridge.rs`（13 命令）与 `src/components/studios/ImBridgeView.tsx`：零公网出站长连接直连飞书 WS、钉钉 Stream、Telegram Long-Polling、Discord Gateway（外加可选企微中转），支持 `allowed_chat_ids` 白名单、AES-256-GCM 密文凭据、幂等手机卡片审批，以及文件监控 / 网页 Diff / Webhook / Cron 7×24 事件触发器。
+- **Pillar 3 · 远程 MCP 2025 全协议 + GitHub 开放市场 + 本机 Daemon / CLI**：
+  - 新增 `src-tauri/src/commands/remote_mcp.rs`（11 命令）：完整支持 MCP 2025 Streamable HTTP / SSE、OAuth 2.1 PKCE S256（`127.0.0.1:0` 回调与加密存库）、7 大云端 MCP 一键预设，以及去中心化 GitHub Skill/Agent/模板市场（安装前安全 Diff 与风险扫描）。
+  - 新增 `src-tauri/src/commands/local_daemon.rs`（6 命令）与 `scripts/claw-cli.mjs`：严格绑定 `127.0.0.1` 的本地 HTTP Daemon 与 SHA-256 恒定时间校验的分级 Bearer Token（`read/chat/mission/admin`），支持外部 IDE / 脚本调用。
+- **Pillar 4 · 长视频导演台 2.0（多轨 NLE × 角色定妆库 × 唇形同步）**：
+  - 新增 `src-tauri/src/commands/media/nle_timeline.rs`（7 命令）、`NleTimelineEditor.tsx` 与 `CastLibraryPanel.tsx`：支持 5 轨可视化时间轴（主视频 / B-Roll 画中画 / 多角色对白 / BGM `sidechaincompress` 自动闪避 / 动态字幕）、SQLite 角色定妆库、**无 `libass` 依赖的 Canvas 透明 PNG 花字字幕叠加烧录**（配 `mov_text`/`.srt` 兜底）以及可插拔唇形同步/数字人中转适配。
+- **Pillar 5 · 深度工程与科研超级大脑（Git Worktree × GraphRAG × 回放评测）**：
+  - 新增 `src-tauri/src/commands/worktree.rs`（5 命令）与 `WorktreeDiffPanel.tsx`：Swarm 独立 `.claw-worktrees/` 沙箱并行编码、统一 Diff 审阅与一键合入清理。
+  - 新增 `src-tauri/src/commands/graph_rag.rs`（7 命令）、`KnowledgeGraphPane.tsx` 与 `EvalReplayLab.tsx`：纯本地 SQLite Float32 向量 + 实体关系图谱三路混合召回（FTS5 + Cosine + 2-hop GraphRAG）、交互式椭圆径向 SVG 知识图谱，以及任务时间旅行分叉回放与多模型 Pareto 评测矩阵。
+- **SQLite v4 幂等迁移与 OPC 活规格**：新增 `0006_v4_agi_os.sql`（15 张 v4.0 幂等表与索引，零新增 Cargo 依赖）及 `docs/claw-v4-agi-os-blueprint.md`、`.opc/spec.json`。
+
+#### Changed
+
+- **侧栏标签与媒体模型预设选择器细节打磨**：统一聊天侧栏筛选胶囊与行内圆点微胶囊视觉语言并对齐置顶标题缩进；将媒体工坊「推荐预设模型」升级为全宽单列结构化选项列表（含能力说明、和谐徽章与选中勾选，消除不规则换行与撞色）。
+
+---
+
 ## [3.0.0] - 2026-12-31
 
 ### AGI 自主工作站 × 全链路长视频导演台

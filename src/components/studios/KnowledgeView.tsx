@@ -1,10 +1,11 @@
-import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DatabaseIcon,
   FilePlus2Icon,
   FileTextIcon,
   FolderUpIcon,
   LayersIcon,
+  NetworkIcon,
   PlusIcon,
   SearchIcon,
   Trash2Icon,
@@ -45,6 +46,12 @@ import {
 import { Spinner } from '@/components/ui/spinner';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
+
+const KnowledgeGraphPane = lazy(() =>
+  import('./KnowledgeGraphPane').then((m) => ({ default: m.KnowledgeGraphPane })),
+);
+
+type KnowledgeWorkspaceTab = 'docs' | 'graph';
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -394,6 +401,7 @@ export function KnowledgeView() {
   );
 
   const [activeKbId, setActiveKbId] = useState<string | null>(null);
+  const [workspaceTab, setWorkspaceTab] = useState<KnowledgeWorkspaceTab>('docs');
   const [createOpen, setCreateOpen] = useState(false);
   const [ingestDialogOpen, setIngestDialogOpen] = useState(false);
   const [deletingKb, setDeletingKb] = useState<KnowledgeBase | null>(null);
@@ -691,6 +699,64 @@ export function KnowledgeView() {
               </div>
             ) : (
               <>
+                {/* 视图切换条：文档与检索 | 知识图谱 (GraphRAG) */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/75 bg-card px-3.5 py-2 shadow-2xs">
+                  <div
+                    role="tablist"
+                    aria-label="知识库视图模式"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-border/70 bg-muted/40 p-0.5"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={workspaceTab === 'docs'}
+                      onClick={() => setWorkspaceTab('docs')}
+                      className={cn(
+                        'claw-press inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer',
+                        workspaceTab === 'docs'
+                          ? 'bg-background text-foreground shadow-2xs dark:bg-surface-elevated'
+                          : 'text-muted-foreground hover:text-foreground',
+                      )}
+                    >
+                      <FileTextIcon className="size-3.5" />
+                      <span>文档与检索</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={workspaceTab === 'graph'}
+                      onClick={() => setWorkspaceTab('graph')}
+                      className={cn(
+                        'claw-press inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer',
+                        workspaceTab === 'graph'
+                          ? 'bg-background text-foreground shadow-2xs dark:bg-surface-elevated'
+                          : 'text-muted-foreground hover:text-foreground',
+                      )}
+                    >
+                      <NetworkIcon className="size-3.5" />
+                      <span>知识图谱 (GraphRAG)</span>
+                    </button>
+                  </div>
+                  <span className="hidden truncate text-[11px] text-muted-foreground sm:inline">
+                    {workspaceTab === 'docs'
+                      ? '本地 SQLite FTS5 文档切片索引与即时检索测试'
+                      : '纯 SQLite Float32 向量 + 2-hop 实体关系图谱混合召回'}
+                  </span>
+                </div>
+
+                {workspaceTab === 'graph' ? (
+                  <Suspense
+                    fallback={
+                      <div className="flex items-center justify-center gap-2 rounded-xl border bg-card py-16 text-xs text-muted-foreground">
+                        <Spinner size="sm" />
+                        <span>正在载入知识图谱 (GraphRAG)…</span>
+                      </div>
+                    }
+                  >
+                    <KnowledgeGraphPane kbId={activeKb.id} kbName={activeKb.name} />
+                  </Suspense>
+                ) : (
+                  <>
                 {/* 知识库文档管理卡片（h-12 顶栏与左侧知识库列表顶栏水平对齐，1024px 窄屏不挤压） */}
                 <div className="overflow-hidden rounded-xl border bg-card">
                   <div className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-muted/20 px-4 py-2">
@@ -932,6 +998,8 @@ export function KnowledgeView() {
                     )}
                   </div>
                 </div>
+                  </>
+                )}
               </>
             )}
           </div>

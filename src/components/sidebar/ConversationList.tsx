@@ -242,21 +242,30 @@ function ConversationItem({
             </span>
           </div>
           {tags.length > 0 && (
-            <div className="mt-0.5 flex min-w-0 items-center gap-1 overflow-hidden">
+            <div
+              className={cn(
+                'mt-1 flex min-w-0 items-center gap-1 overflow-hidden',
+                pinned ? 'pl-[18px]' : active ? 'pl-3' : '',
+              )}
+            >
               {tags.slice(0, 2).map((tag) => (
                 <span
                   key={tag}
                   data-testid="conversation-row-tag"
                   className={cn(
-                    'inline-flex max-w-[78px] shrink-0 items-center truncate rounded border px-1 py-0 text-[10px] leading-[15px] font-medium',
+                    'inline-flex max-w-[88px] shrink-0 items-center gap-1 truncate rounded-full border px-1.5 py-0 text-[10px] leading-[16px] font-medium',
                     getTagToneClass(tag),
                   )}
                 >
-                  {tag}
+                  <span
+                    aria-hidden="true"
+                    className={cn('size-1 shrink-0 rounded-full', getTagDotClass(tag))}
+                  />
+                  <span className="truncate">{tag}</span>
                 </span>
               ))}
               {tags.length > 2 && (
-                <span className="shrink-0 text-[10px] leading-[15px] text-muted-foreground/75">
+                <span className="shrink-0 text-[10px] leading-[16px] text-muted-foreground/70">
                   +{tags.length - 2}
                 </span>
               )}
@@ -596,15 +605,15 @@ export function ConversationList() {
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       {/* 紧凑内联搜索框 + 静默批量管理栏 */}
-      <div className="space-y-1.5 px-3 pt-1 pb-2">
+      <div className="space-y-2 border-b border-border/45 px-3 pt-1.5 pb-2">
         <div className="relative">
-          <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground/80" />
+          <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground/75" />
           <Input
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="筛选会话…"
             aria-label="筛选会话"
-            className="h-8 rounded-lg border-transparent bg-background/70 pr-7 pl-8 text-xs shadow-none transition-colors focus-visible:border-border focus-visible:bg-background"
+            className="h-8 rounded-lg border-border/55 bg-background/85 pr-7 pl-8 text-xs shadow-2xs transition-colors focus-visible:border-primary/40 focus-visible:bg-background"
           />
           {searchQuery && (
             <button
@@ -623,21 +632,21 @@ export function ConversationList() {
             data-testid="sidebar-tag-filter"
             role="group"
             aria-label="按标签筛选会话"
-            className="flex flex-wrap items-center gap-1"
+            className="flex flex-wrap items-center gap-1.5"
           >
             <button
               type="button"
               aria-pressed={selectedTag === null}
               onClick={() => setSelectedTag(null)}
               className={cn(
-                'claw-press inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] leading-tight font-medium transition-colors',
+                'claw-press inline-flex h-6 shrink-0 items-center gap-1 rounded-full border px-2.5 text-[11px] leading-none font-medium transition-colors',
                 selectedTag === null
-                  ? 'border-primary/30 bg-primary/12 text-accent-foreground'
-                  : 'border-border/70 bg-background/60 text-muted-foreground hover:bg-background hover:text-foreground',
+                  ? 'border-primary/35 bg-primary/10 text-primary'
+                  : 'border-border/55 bg-background/80 text-muted-foreground hover:border-border hover:bg-background hover:text-foreground',
               )}
             >
               <span>全部</span>
-              <span className="tabular-nums text-[10px] opacity-75">
+              <span className="tabular-nums text-[10px] opacity-70">
                 {conv.list.length}
               </span>
             </button>
@@ -652,10 +661,10 @@ export function ConversationList() {
                   aria-pressed={active}
                   onClick={() => setSelectedTag(active ? null : tag)}
                   className={cn(
-                    'claw-press inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] leading-tight font-medium transition-colors',
+                    'claw-press inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[11px] leading-none font-medium transition-colors',
                     active
                       ? getTagToneClass(tag)
-                      : 'border-border/70 bg-background/60 text-muted-foreground hover:bg-background hover:text-foreground',
+                      : 'border-border/55 bg-background/80 text-muted-foreground hover:border-border hover:bg-background hover:text-foreground',
                   )}
                 >
                   <span
@@ -663,7 +672,7 @@ export function ConversationList() {
                     className={cn('size-1.5 shrink-0 rounded-full', getTagDotClass(tag))}
                   />
                   <span>{tag}</span>
-                  <span className="tabular-nums text-[10px] opacity-75">{count}</span>
+                  <span className="tabular-nums text-[10px] opacity-65">{count}</span>
                 </button>
               );
             })}
@@ -673,7 +682,7 @@ export function ConversationList() {
                 data-testid="sidebar-tag-filter-toggle"
                 aria-expanded={tagFilterExpanded}
                 onClick={() => setTagFilterExpanded((v) => !v)}
-                className="claw-press inline-flex shrink-0 items-center rounded-full border border-dashed border-border/80 bg-transparent px-2 py-0.5 text-[11px] leading-tight font-medium text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
+                className="claw-press inline-flex h-6 shrink-0 items-center rounded-full border border-dashed border-border/75 bg-transparent px-2 text-[11px] leading-none font-medium text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
               >
                 {tagFilterExpanded
                   ? '收起'
@@ -737,7 +746,7 @@ export function ConversationList() {
             <>
               {pinnedList.length > 0 && (
                 <section aria-label="已置顶" className="space-y-0.5">
-                  <div className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-muted-foreground/80">
+                  <div className="flex items-center gap-1 px-2 pt-1.5 pb-1 text-[11px] font-medium text-muted-foreground/75">
                     <PinIcon className="size-2.5" />
                     <span>已置顶</span>
                   </div>
@@ -751,7 +760,7 @@ export function ConversationList() {
                   aria-label={group.label}
                   className="space-y-0.5"
                 >
-                  <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground/80">
+                  <div className="px-2 pt-1.5 pb-1 text-[11px] font-medium text-muted-foreground/75">
                     {group.label}
                   </div>
                   {group.items.map(renderItem)}

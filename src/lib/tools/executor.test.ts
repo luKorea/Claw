@@ -473,4 +473,69 @@ describe('lib/tools/executor', () => {
       expect(closeRes.ok).toBe(true);
     });
   });
+
+  describe('OS Computer Use 桌面工具路由与安全拦截', () => {
+    it('路由 desktop_list_windows 与 desktop_click，并拦截急停及密码管理器', async () => {
+      mockedInvoke.mockResolvedValueOnce([
+        {
+          windowId: 'w1',
+          appId: 'com.microsoft.VSCode',
+          appName: 'Visual Studio Code',
+          title: 'claw-client',
+          pid: 100,
+          x: 0,
+          y: 0,
+          width: 1200,
+          height: 800,
+          focused: true,
+          isSecurityBlocked: false,
+        },
+      ]);
+      const winRes = await executeTool('desktop_list_windows', {});
+      expect(winRes.ok).toBe(true);
+      expect(JSON.parse(winRes.content).windows).toHaveLength(1);
+
+      // Kill-switch active blocks desktop_click immediately
+      mockedInvoke.mockResolvedValueOnce({ active: true, reason: 'User pressed Esc' });
+      const stoppedRes = await executeTool('desktop_click', { x: 100, y: 200 });
+      expect(stoppedRes.ok).toBe(false);
+      expect(stoppedRes.content).toContain('急停拦截');
+
+      // Security app blocklist rejects 1Password even if kill-switch is inactive
+      mockedInvoke.mockResolvedValueOnce({ active: false });
+      const blockedAppRes = await executeTool('desktop_type', {
+        text: 'secret',
+        app_name: '1Password',
+      });
+      expect(blockedAppRes.ok).toBe(false);
+      expect(blockedAppRes.content).toContain('安全红线拦截');
+
+      // Allowed desktop_hotkey reaches desktop_perform_action with `request` payload
+      mockedInvoke
+        .mockResolvedValueOnce({ active: false })
+        .mockResolvedValueOnce([
+          { appId: 'com.microsoft.VSCode', appName: 'Visual Studio Code', policy: 'allow', updatedAt: 1 },
+        ])
+        .mockResolvedValueOnce({
+          ok: true,
+          blocked: false,
+          action: 'hotkey',
+          appName: 'Visual Studio Code',
+          message: 'sent Command+S',
+          executedAt: 10,
+        });
+      const hotkeyRes = await executeTool('desktop_hotkey', {
+        keys: ['Command', 'S'],
+        app_name: 'Visual Studio Code',
+      });
+      expect(hotkeyRes.ok).toBe(true);
+      expect(mockedInvoke).toHaveBeenLastCalledWith('desktop_perform_action', {
+        request: expect.objectContaining({
+          action: 'hotkey',
+          keys: ['Command', 'S'],
+          appName: 'Visual Studio Code',
+        }),
+      });
+    });
+  });
 });

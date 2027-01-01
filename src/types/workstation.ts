@@ -18,6 +18,8 @@ export type WorkstationNavView =
   | 'knowledge'
   | 'memories'
   | 'automations'
+  | 'im-bridge'
+  | 'ecosystem'
   | 'analytics'
   | 'settings';
 

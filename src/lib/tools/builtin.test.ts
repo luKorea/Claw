@@ -8,6 +8,7 @@ import {
   isWriteOrShellTool,
 } from '@/lib/tools/builtin';
 import { BROWSER_TOOL_NAMES } from '@/lib/agi/browser-tools';
+import { DESKTOP_TOOL_NAMES } from '@/lib/v4/computer-use';
 import type { ToolDefinition } from '@/types/tool';
 
 describe('lib/tools/builtin', () => {
@@ -42,6 +43,26 @@ describe('lib/tools/builtin', () => {
       expect(isWriteOrShellTool('browser_type')).toBe(true);
       expect(getToolRisk('browser_click')).toBe('medium');
       expect(getToolRisk('browser_snapshot')).toBe('low');
+    });
+
+    it('完整注册 6 个 OS Computer Use 桌面工具（总计 27 工具）且高危操控分级准确', () => {
+      expect(BUILTIN_TOOLS).toHaveLength(27);
+      const names = BUILTIN_TOOLS.map((t) => t.name);
+      for (const desktopTool of DESKTOP_TOOL_NAMES) {
+        expect(names).toContain(desktopTool);
+      }
+      expect(isReadOnlyTool('desktop_list_windows')).toBe(true);
+      expect(isReadOnlyTool('desktop_capture_screen')).toBe(true);
+      expect(isReadOnlyTool('desktop_ui_tree')).toBe(true);
+      expect(getToolRisk('desktop_list_windows')).toBe('low');
+
+      expect(isReadOnlyTool('desktop_click')).toBe(false);
+      expect(isWriteOrShellTool('desktop_click')).toBe(true);
+      expect(isWriteOrShellTool('desktop_type')).toBe(true);
+      expect(isWriteOrShellTool('desktop_hotkey')).toBe(true);
+      expect(getToolRisk('desktop_click')).toBe('high');
+      expect(getToolRisk('desktop_type')).toBe('high');
+      expect(getToolRisk('desktop_hotkey')).toBe('high');
     });
 
     it('read_file 的 max_bytes 是 integer + minimum: 1', () => {

@@ -1,6 +1,5 @@
-import { CameraIcon, ChevronDownIcon } from 'lucide-react';
+import { CameraIcon, CheckIcon, ChevronDownIcon } from 'lucide-react';
 
-import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
@@ -109,7 +108,7 @@ export function ModelProviderPopover({
             <span className="text-primary text-[11px] font-medium">
               当前中转站可用模型 ({selectedCustomModels.length})
             </span>
-            <div className="flex max-h-36 flex-wrap gap-1 overflow-y-auto">
+            <div className="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto">
               {selectedCustomModels.map((modelId) => {
                 const active = activeModel === modelId;
                 return (
@@ -120,10 +119,10 @@ export function ModelProviderPopover({
                       isImage ? onChangeImageModel(modelId) : onChangeVideoModel(modelId)
                     }
                     className={cn(
-                      'claw-press cursor-pointer rounded-md border px-2 py-0.5 font-mono text-[11px] transition-all duration-150',
+                      'claw-press cursor-pointer rounded-lg border px-2 py-1 font-mono text-[11px] leading-none transition-all duration-150',
                       active
-                        ? 'border-primary bg-primary/10 text-primary font-medium'
-                        : 'border-border/80 bg-background text-muted-foreground hover:border-foreground/30 hover:text-foreground',
+                        ? 'border-primary/45 bg-primary/10 text-primary font-medium'
+                        : 'border-border/60 bg-muted/35 text-muted-foreground hover:border-border hover:bg-muted/70 hover:text-foreground',
                     )}
                   >
                     {modelId}
@@ -137,7 +136,7 @@ export function ModelProviderPopover({
         {/* Recommended Model Presets */}
         <div className="space-y-1.5">
           <span className="text-muted-foreground text-[11px] font-medium">推荐预设模型</span>
-          <div className="flex flex-wrap gap-1">
+          <div className="flex flex-col gap-1">
             {(isImage ? PRESET_IMAGE_MODELS : PRESET_VIDEO_MODELS).map((chip) => {
               const active = activeModel === chip.id;
               return (
@@ -145,24 +144,51 @@ export function ModelProviderPopover({
                   key={chip.id}
                   type="button"
                   title={chip.description}
+                  aria-pressed={active}
                   onClick={() =>
                     isImage
                       ? onChangeImageModel(chip.id, chip.provider)
                       : onChangeVideoModel(chip.id, chip.provider)
                   }
                   className={cn(
-                    'claw-press inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] transition-all duration-150',
+                    'claw-press flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left transition-all duration-150',
                     active
-                      ? 'border-primary bg-primary/10 text-primary font-medium'
-                      : 'border-border/80 bg-background text-muted-foreground hover:border-foreground/30 hover:text-foreground',
+                      ? 'border-primary/40 bg-primary/[0.08] text-primary shadow-2xs'
+                      : 'border-transparent bg-muted/40 text-foreground/90 hover:border-border/75 hover:bg-muted/70',
                   )}
                 >
-                  <span>{chip.id}</span>
-                  {chip.badge && (
-                    <Badge variant="secondary" className="h-3.5 px-1 py-0 font-sans text-[9px]">
-                      {chip.badge}
-                    </Badge>
-                  )}
+                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span className="truncate font-mono text-[11.5px] leading-tight font-medium">
+                      {chip.id}
+                    </span>
+                    {chip.description && (
+                      <span
+                        className={cn(
+                          'truncate text-[10px] leading-tight',
+                          active ? 'text-primary/75' : 'text-muted-foreground/80',
+                        )}
+                      >
+                        {chip.description}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {chip.badge && (
+                      <span
+                        className={cn(
+                          'inline-flex h-4.5 items-center rounded-md border px-1.5 font-sans text-[10px] leading-none font-medium',
+                          active
+                            ? 'border-primary/20 bg-primary/12 text-primary'
+                            : 'border-border/60 bg-background/85 text-muted-foreground',
+                        )}
+                      >
+                        {chip.badge}
+                      </span>
+                    )}
+                    {active && (
+                      <CheckIcon aria-hidden="true" className="size-3.5 shrink-0 text-primary" />
+                    )}
+                  </div>
                 </button>
               );
             })}

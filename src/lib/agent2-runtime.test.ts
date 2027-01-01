@@ -72,7 +72,7 @@ describe('Agent 2.0 runtime: approval gate, subagent, multimodal & toolbelt', ()
   });
 
   describe('needsToolApproval policy matrix', () => {
-    it('默认 MAX_TOOL_ROUNDS 升级为 25 且内置完整 21 工具带（含 8 个 CDP 浏览器工具）', () => {
+    it('默认 MAX_TOOL_ROUNDS 升级为 25 且内置完整 27 工具带（含 8 个 CDP 浏览器工具 + 6 个 OS 桌面工具）', () => {
       expect(MAX_TOOL_ROUNDS).toBe(25);
       expect(BUILTIN_TOOLS.map((t) => t.name)).toEqual([
         'read_file',
@@ -96,6 +96,12 @@ describe('Agent 2.0 runtime: approval gate, subagent, multimodal & toolbelt', ()
         'browser_screenshot',
         'browser_extract',
         'browser_close',
+        'desktop_list_windows',
+        'desktop_capture_screen',
+        'desktop_ui_tree',
+        'desktop_click',
+        'desktop_type',
+        'desktop_hotkey',
       ]);
     });
 
@@ -120,6 +126,18 @@ describe('Agent 2.0 runtime: approval gate, subagent, multimodal & toolbelt', ()
         needsToolApproval('run_shell', { command: 'ls' }, 'workspace-auto', undefined, '/ws').action,
       ).toBe('ask');
       expect(needsToolApproval('run_shell', { command: 'ls' }, 'full-auto').action).toBe('allow');
+      // OS Computer Use tools: read-only allow, mutating strictly guarded with high risk
+      expect(needsToolApproval('desktop_list_windows', {}, 'read-only').action).toBe('allow');
+      expect(needsToolApproval('desktop_click', { x: 10, y: 20 }, 'read-only')).toMatchObject({
+        action: 'deny',
+        risk: 'high',
+      });
+      expect(
+        needsToolApproval('desktop_type', { text: 'hi' }, 'workspace-auto', undefined, '/ws'),
+      ).toMatchObject({
+        action: 'ask',
+        risk: 'high',
+      });
     });
   });
 

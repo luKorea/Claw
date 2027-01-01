@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircleIcon,
   ArrowDownIcon,
@@ -11,6 +11,7 @@ import {
   DownloadIcon,
   FilmIcon,
   ImagePlusIcon,
+  LayersIcon,
   Link2Icon,
   PackageIcon,
   PauseIcon,
@@ -25,6 +26,7 @@ import {
   TerminalIcon,
   Trash2Icon,
   UploadIcon,
+  UsersIcon,
   Volume2Icon,
   Wand2Icon,
   XIcon,
@@ -37,6 +39,7 @@ import {
   type StoryboardShot,
   type StoryboardTransition,
 } from '@/lib/storyboard';
+import type { CastProfile } from '@/lib/v4/types';
 import { cn } from '@/lib/utils';
 import { useCustomProvidersStore } from '@/stores/customProviders';
 import { useSettingsStore } from '@/stores/settings';
@@ -70,6 +73,16 @@ import {
   isPlayableVideoUrl,
   readFileAsDataUrl,
 } from './media-studio-helpers';
+
+const NleTimelineEditor = lazy(() =>
+  import('./NleTimelineEditor').then((m) => ({ default: m.NleTimelineEditor })),
+);
+
+const CastLibraryPanel = lazy(() =>
+  import('./CastLibraryPanel').then((m) => ({ default: m.CastLibraryPanel })),
+);
+
+type DirectorWorkspaceTab = 'storyboard' | 'nle' | 'cast';
 
 const STORYBOARD_STATUS_META: Record<
   Storyboard['status'],
@@ -498,6 +511,7 @@ export function StoryboardDirectorView() {
     useState<StoryboardTransition>('fade');
 
   // Local UI feedback state
+  const [activeTab, setActiveTab] = useState<DirectorWorkspaceTab>('storyboard');
   const [notice, setNotice] = useState<string | null>(null);
   const [copiedInstallCmd, setCopiedInstallCmd] = useState(false);
   const [pendingDeleteBoard, setPendingDeleteBoard] =
@@ -679,6 +693,30 @@ export function StoryboardDirectorView() {
       // storeError handles error
     }
   };
+
+  const handleInsertCastIntoShot = useCallback(
+    (cast: CastProfile) => {
+      if (!activeStoryboard || activeShots.length === 0) {
+        showNotice('请先在当前项目中创建至少 1 个分镜后再注入角色');
+        return;
+      }
+      const targetIdx = activeShots.findIndex((s) => s.status !== 'succeeded');
+      const idx = targetIdx >= 0 ? targetIdx : 0;
+      const targetShot = activeShots[idx]!;
+      const tag = `[角色:${cast.name}]`;
+      const anchorFragment = cast.promptAnchor
+        ? `${tag} ${cast.promptAnchor}`
+        : tag;
+      const nextPrompt = targetShot.prompt.includes(tag)
+        ? targetShot.prompt
+        : `${anchorFragment}；${targetShot.prompt}`;
+      void updateShot(activeStoryboard.id, targetShot.id, {
+        prompt: nextPrompt,
+      });
+      showNotice(`已将角色「${cast.name}」定妆锚点注入第 ${idx + 1} 镜`);
+    },
+    [activeShots, activeStoryboard, showNotice, updateShot],
+  );
 
   const showNewForm = creatingNew || !activeStoryboard;
 
@@ -1105,22 +1143,27 @@ export function StoryboardDirectorView() {
           </div>
         ) : (
           <>
-            {/* Top 52px Director Action & Stitch Header */}
-            <header className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-background/95 px-4">
-              <div className="flex min-w-0 items-center gap-2">
-                <h2 className="truncate text-sm font-semibold text-foreground">
-                  {activeStoryboard.title}
-                </h2>
-                <span className="hidden shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground tabular-nums sm:inline">
-                  {activeStoryboard.aspectRatio} · {activeStoryboard.resolution} ·{' '}
-                  {activeStoryboard.videoModel}
-                </span>
-                <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+            {/* Top 2-Row Director Action & Stitch Header (zero overlap at compact widths) */}
+            <header className="flex shrink-0 flex-col gap-2 border-b border-border/70 bg-background/95 px-4 py-2.5">
+              <div className="flex min-w-0 items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+                  <h2 className="min-w-0 truncate text-sm font-semibold text-foreground">
+                    {activeStoryboard.title}
+                  </h2>
+                  <span
+                    title={`${activeStoryboard.aspectRatio} · ${activeStoryboard.resolution} · ${activeStoryboard.videoModel}`}
+                    className="min-w-0 truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground tabular-nums"
+                  >
+                    {activeStoryboard.aspectRatio} · {activeStoryboard.resolution} ·{' '}
+                    {activeStoryboard.videoModel}
+                  </span>
+                </div>
+                <span className="shrink-0 whitespace-nowrap font-mono text-[11px] text-muted-foreground tabular-nums">
                   {readyShotCount}/{activeShots.length} 镜 ({totalShotDuration}s)
                 </span>
               </div>
 
-              <div className="flex shrink-0 items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <Button
                   type="button"
                   size="sm"
@@ -1347,8 +1390,102 @@ export function StoryboardDirectorView() {
               </div>
             )}
 
-            {/* Main Scrollable Stage: Anchor + Player + Shot Timeline */}
+            {/* Director v4.0 Segmented Workspace Tabs */}
+            <div className="flex shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-border/60 bg-background px-4 py-2">
+              <div
+                role="tablist"
+                aria-label="导演台工作模式"
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-border/70 bg-muted/40 p-0.5"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'storyboard'}
+                  onClick={() => setActiveTab('storyboard')}
+                  className={cn(
+                    'claw-press inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer',
+                    activeTab === 'storyboard'
+                      ? 'bg-background text-foreground shadow-2xs dark:bg-surface-elevated'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  <ClapperboardIcon className="size-3.5" />
+                  <span>分镜时间轴</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'nle'}
+                  onClick={() => setActiveTab('nle')}
+                  className={cn(
+                    'claw-press inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer',
+                    activeTab === 'nle'
+                      ? 'bg-background text-foreground shadow-2xs dark:bg-surface-elevated'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  <LayersIcon className="size-3.5" />
+                  <span>多轨剪辑 NLE</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'cast'}
+                  onClick={() => setActiveTab('cast')}
+                  className={cn(
+                    'claw-press inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer',
+                    activeTab === 'cast'
+                      ? 'bg-background text-foreground shadow-2xs dark:bg-surface-elevated'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  <UsersIcon className="size-3.5" />
+                  <span>角色定妆 & 唇形</span>
+                </button>
+              </div>
+              <span className="hidden truncate text-[11px] text-muted-foreground md:inline">
+                {activeTab === 'storyboard'
+                  ? '首尾帧接力分镜与双轨无缝审片'
+                  : activeTab === 'nle'
+                    ? '主视频 / B-Roll 画中画 / 多角色对白 / BGM 闪避 / Canvas 花字字幕'
+                    : '跨镜头角色一致性定妆库与可插拔数字人唇形驱动'}
+              </span>
+            </div>
+
+            {/* Main Scrollable Stage: Storyboard | Multi-Track NLE | Cast Bible & Lip-Sync */}
             <div className="min-h-0 flex-1 space-y-5 overflow-y-auto bg-surface-subtle/40 p-4 dark:bg-rail">
+              {activeTab === 'nle' ? (
+                <Suspense
+                  fallback={
+                    <div className="flex items-center justify-center gap-2 py-16 text-xs text-muted-foreground">
+                      <Spinner size="sm" />
+                      <span>正在载入多轨剪辑台 NLE…</span>
+                    </div>
+                  }
+                >
+                  <NleTimelineEditor
+                    storyboardId={activeStoryboard.id}
+                    storyboardTitle={activeStoryboard.title}
+                    shots={activeShots}
+                    ffmpegAvailable={Boolean(ffmpegStatus?.available)}
+                  />
+                </Suspense>
+              ) : activeTab === 'cast' ? (
+                <Suspense
+                  fallback={
+                    <div className="flex items-center justify-center gap-2 py-16 text-xs text-muted-foreground">
+                      <Spinner size="sm" />
+                      <span>正在载入角色定妆库与唇形面板…</span>
+                    </div>
+                  }
+                >
+                  <CastLibraryPanel
+                    onInsertCastIntoShot={handleInsertCastIntoShot}
+                    activeStoryboardTitle={activeStoryboard.title}
+                  />
+                </Suspense>
+              ) : (
+                <>
               {/* Top 2-Column Grid: Style Anchor Card + Dual-Video Player */}
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
                 {/* Style Anchor Reference Card */}
@@ -1797,6 +1934,8 @@ export function StoryboardDirectorView() {
                   </div>
                 )}
               </section>
+                </>
+              )}
             </div>
           </>
         )}

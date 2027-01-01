@@ -226,4 +226,35 @@ describe('StoryboardDirectorView (Long-Video Director Studio UI)', () => {
       );
     });
   });
+
+  it('支持在分镜时间轴、多轨剪辑 NLE 与角色定妆 & 唇形标签间切换，并将角色锚点注入分镜', async () => {
+    render(<StoryboardDirectorView />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('storyboard-shot-card-1')).toBeInTheDocument();
+    });
+
+    // 切换至多轨剪辑 NLE 标签页
+    fireEvent.click(screen.getByRole('tab', { name: /多轨剪辑 NLE/ }));
+    expect(await screen.findByTestId('nle-timeline-editor')).toBeInTheDocument();
+
+    // 切换至角色定妆 & 唇形标签页
+    fireEvent.click(screen.getByRole('tab', { name: /角色定妆 & 唇形/ }));
+    expect(await screen.findByTestId('cast-library-panel')).toBeInTheDocument();
+
+    // 一键注入角色定妆锚点至当前分镜
+    const insertButtons = await screen.findAllByRole('button', { name: /插入分镜/ });
+    fireEvent.click(insertButtons[0]!);
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('status')[0]).toHaveTextContent('定妆锚点注入');
+    });
+
+    // 切回分镜时间轴，确认第 1 镜提示词已包含角色锚点标签
+    fireEvent.click(screen.getByRole('tab', { name: /分镜时间轴/ }));
+    await waitFor(() => {
+      const promptInput = screen.getByLabelText('第 1 镜画面提示词') as HTMLTextAreaElement;
+      expect(promptInput.value).toContain('[角色:林诺瓦 (Lin Nova)]');
+    });
+  });
 });

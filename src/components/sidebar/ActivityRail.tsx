@@ -11,8 +11,11 @@ import {
   MoonIcon,
   OrbitIcon,
   PanelLeftIcon,
+  PlugIcon,
+  RadioIcon,
   SearchIcon,
   SettingsIcon,
+  SmartphoneIcon,
   SunIcon,
   ZapIcon,
 } from 'lucide-react';
@@ -33,6 +36,8 @@ interface ActivityRailProps {
   sidebarCollapsed: boolean;
   onToggleSidebar: () => void;
   onOpenSettings: (tab?: SettingsTab) => void;
+  jarvisOpen?: boolean;
+  onToggleJarvis?: () => void;
 }
 
 interface NavItem {
@@ -91,6 +96,18 @@ const NAV_ITEMS: readonly NavItem[] = [
     icon: ClockIcon,
   },
   {
+    id: 'im-bridge',
+    labelKey: 'rail.imBridge',
+    tooltipKey: 'rail.imBridgeTooltip',
+    icon: SmartphoneIcon,
+  },
+  {
+    id: 'ecosystem',
+    labelKey: 'rail.ecosystem',
+    tooltipKey: 'rail.ecosystemTooltip',
+    icon: PlugIcon,
+  },
+  {
     id: 'analytics',
     labelKey: 'rail.analytics',
     icon: BarChart3Icon,
@@ -111,6 +128,8 @@ export function ActivityRail({
   sidebarCollapsed,
   onToggleSidebar,
   onOpenSettings,
+  jarvisOpen = false,
+  onToggleJarvis,
 }: ActivityRailProps) {
   const activeNavView = useWorkstationStore((s) => s.activeNavView);
   const setActiveNavView = useWorkstationStore((s) => s.setActiveNavView);
@@ -399,8 +418,42 @@ export function ActivityRail({
         )}
       </div>
 
-      {/* 底部全局工具（独占 ⌘K / Spotlight / 主题 / 设置） */}
+      {/* 底部全局工具（独占 ⌘K / Spotlight / Jarvis / 主题 / 设置） */}
       <div className="mt-2 flex flex-col items-center gap-1 border-t border-border/70 pt-2.5">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              aria-label={t('rail.jarvis')}
+              aria-pressed={jarvisOpen}
+              data-testid="rail-jarvis-toggle"
+              onClick={() => {
+                if (onToggleJarvis) {
+                  onToggleJarvis();
+                } else if (typeof window !== 'undefined') {
+                  window.dispatchEvent(new CustomEvent('claw:toggle-jarvis'));
+                }
+              }}
+              className={cn(
+                'claw-press group/tool flex size-9 items-center justify-center rounded-lg',
+                jarvisOpen
+                  ? 'bg-primary/15 text-primary ring-1 ring-primary/30 dark:bg-primary/22 dark:text-primary dark:ring-primary/40'
+                  : 'text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]',
+              )}
+            >
+              <RadioIcon
+                className={cn(
+                  'size-[18px] transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] group-hover/tool:scale-[1.05]',
+                  jarvisOpen && 'animate-pulse',
+                )}
+              />
+            </button>
+          </TooltipTrigger>
+          <TooltipContent side="right" sideOffset={16}>
+            {t('rail.jarvisTooltip')}
+          </TooltipContent>
+        </Tooltip>
+
         <Tooltip>
           <TooltipTrigger asChild>
             <button

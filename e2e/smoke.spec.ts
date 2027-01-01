@@ -490,9 +490,63 @@ test('5. Claw v3.0 smoke: AGI Missions DAG/Swarm/Evolution, Long-Video Director 
   await page.getByRole('button', { name: '长视频导演' }).click();
   await expect(page.getByText('长视频导演台').first()).toBeVisible();
 
-  // 5c. Settings -> Tools: Browser Agent config + 21 builtin tools copy consistency
+  // 5c. Settings -> Tools: Browser Agent config + 27 builtin tools copy consistency
   await page.locator('button[data-nav-view="settings"]').click();
   await page.getByRole('button', { name: '内置工具与安全' }).click();
-  await expect(page.getByText('设置默认审批策略与 21 项内置自主工具开关')).toBeVisible();
+  await expect(page.getByText('设置默认审批策略与 27 项内置自主工具开关')).toBeVisible();
   await expect(page.getByRole('heading', { name: /Browser Agent/ })).toBeVisible();
+  await expect(page.getByTestId('os-computer-use-settings')).toBeVisible();
+});
+
+test('6. Claw v4.0 smoke: ImBridgeView, EcosystemHubView, JarvisOverlay, Missions Worktree/Eval, Director NLE & Knowledge GraphRAG', async ({
+  page,
+}) => {
+  await gotoWorkstation(page);
+
+  // 6a. Pillar 2: 7x24 Event Triggers & IM Remote Bridge
+  await page.locator('button[data-nav-view="im-bridge"]').click();
+  await expect(page.getByTestId('im-bridge-view')).toBeVisible();
+  await page.getByTestId('tab-im-triggers').click();
+  await expect(page.getByTestId('tab-im-triggers')).toHaveAttribute('aria-selected', 'true');
+  await page.getByTestId('tab-im-approvals').click();
+  await expect(page.getByTestId('tab-im-approvals')).toHaveAttribute('aria-selected', 'true');
+
+  // 6b. Pillar 3: Remote MCP 2025, GitHub Marketplace Security Diff & Local Daemon/CLI
+  await page.locator('button[data-nav-view="ecosystem"]').click();
+  await expect(page.getByTestId('ecosystem-hub-view')).toBeVisible();
+  await expect(page.getByTestId('mcp-preset-preset_github')).toBeVisible();
+  await page.getByTestId('tab-eco-market').click();
+  await expect(page.getByTestId('tab-eco-market')).toHaveAttribute('aria-selected', 'true');
+  await page.getByTestId('tab-eco-daemon').click();
+  await expect(page.getByTestId('daemon-status-card')).toBeVisible();
+
+  // 6c. Pillar 1: Jarvis Live Screen & Dual-Mode Voice Overlay + Emergency Kill-Switch
+  await page.getByTestId('rail-jarvis-toggle').click();
+  const jarvisOverlay = page.getByTestId('jarvis-overlay');
+  await expect(jarvisOverlay).toBeVisible();
+  await expect(jarvisOverlay.getByTestId('jarvis-policy-table')).toBeVisible();
+  await jarvisOverlay.getByTestId('jarvis-kill-switch-btn').click();
+  await expect(jarvisOverlay.getByTestId('jarvis-kill-switch-banner')).toBeVisible();
+  await jarvisOverlay.getByTestId('jarvis-kill-switch-btn').click();
+  await page.keyboard.press('Escape');
+  await expect(jarvisOverlay).toBeHidden();
+
+  // 6d. Pillar 5: Missions Worktree Sandbox & Time-Travel Eval Replay Lab
+  await page.locator('button[data-nav-view="missions"]').click();
+  await page.getByRole('button', { name: /全栈功能开发/ }).click();
+  await page.getByTestId('tab-worktree').click();
+  await expect(page.getByTestId('worktree-diff-panel')).toBeVisible();
+  await page.getByTestId('tab-eval').click();
+  await expect(page.getByTestId('eval-replay-lab')).toBeVisible();
+
+  // 6e. Pillar 4: StoryboardDirector Multi-Track NLE tab
+  await page.locator('button[data-nav-view="media"]').click();
+  await page.getByRole('button', { name: '长视频导演' }).click();
+  await page.getByRole('tab', { name: /多轨剪辑 NLE/ }).click();
+  await expect(page.getByTestId('nle-timeline-editor')).toBeVisible();
+
+  // 6f. Pillar 5: KnowledgeView GraphRAG tab
+  await page.locator('button[data-nav-view="knowledge"]').click();
+  await page.getByRole('tab', { name: /知识图谱 \(GraphRAG\)/ }).click();
+  await expect(page.getByTestId('knowledge-graph-pane')).toBeVisible();
 });

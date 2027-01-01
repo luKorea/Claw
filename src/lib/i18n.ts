@@ -56,6 +56,21 @@ const MESSAGES = {
   'rail.knowledge': ['本地知识库', 'Knowledge Base'],
   'rail.memories': ['长期记忆', 'Memory'],
   'rail.automations': ['定时自动化', 'Automations'],
+  'rail.imBridge': ['远程 IM 与触发器', 'Remote IM & Triggers'],
+  'rail.imBridgeTooltip': [
+    '7×24 事件触发器与手机 IM 双向遥控',
+    '7×24 Event Triggers & Zero-Server IM Remote Bridge',
+  ],
+  'rail.ecosystem': ['MCP 与生态中心', 'MCP & Ecosystem Hub'],
+  'rail.ecosystemTooltip': [
+    '远程 MCP 2025、GitHub 开放市场与本机 Daemon/CLI',
+    'Remote MCP 2025, GitHub Marketplace & Local Daemon/CLI',
+  ],
+  'rail.jarvis': ['Jarvis 实时看屏语音', 'Jarvis Live Screen & Voice'],
+  'rail.jarvisTooltip': [
+    'Jarvis 实时看屏与双模语音操控 (⌘⇧J)',
+    'Jarvis Live Screen & Dual-Mode Voice (⌘⇧J)',
+  ],
   'rail.analytics': ['用量与成本', 'Analytics'],
   'rail.pendingApprovals': ['{count} 项待审批', '{count} pending approvals'],
   'rail.expandSidebar': ['展开会话侧栏', 'Expand Conversation Sidebar'],
@@ -102,8 +117,8 @@ const MESSAGES = {
   ],
   'settings.section.tools': ['内置工具与安全', 'Built-in Tools & Safety'],
   'settings.section.toolsDesc': [
-    '设置默认审批策略与 21 项内置自主工具开关',
-    'Configure default approval policy and 21 built-in autonomous tools',
+    '设置默认审批策略与 27 项内置自主工具开关',
+    'Configure default approval policy and 27 built-in autonomous tools',
   ],
   'settings.section.display': ['常规与显示', 'General & Display'],
   'settings.section.displayDesc': [
@@ -539,6 +554,8 @@ const MESSAGES = {
   'missions.metrics.attempts': ['第 {count} 次尝试', 'Attempt {count}'],
   'missions.tab.dag': ['DAG 任务图', 'DAG Graph'],
   'missions.tab.swarm': ['Swarm 泳道', 'Swarm Lanes'],
+  'missions.tab.worktree': ['Worktree 沙箱', 'Worktree Sandbox'],
+  'missions.tab.eval': ['回放与评测', 'Replay & Eval'],
   'missions.logs.title': ['实时执行日志', 'Live Execution Logs'],
   'missions.logs.empty': ['暂无执行日志，启动任务后将实时流式输出。', 'No logs yet. Start the mission to stream logs.'],
   'missions.inspector.title': ['检查器', 'Inspector'],
@@ -649,6 +666,105 @@ const MESSAGES = {
   'director.exportBundle': ['导出素材包', 'Export Asset Bundle'],
   'director.ffmpegReady': ['FFmpeg 已就绪', 'FFmpeg Ready'],
   'director.ffmpegMissing': ['未检测到 FFmpeg（已启用无缝连播降级）', 'FFmpeg Not Found (Seamless Playback Fallback)'],
+
+  // Settings -> OS Computer Use Sandbox
+  'settings.osControl.title': ['OS 桌面操控沙箱（Jarvis 模式）', 'OS Computer Use Sandbox (Jarvis Mode)'],
+  'settings.osControl.desc': [
+    '混合无障碍树与视觉坐标操控，强制保护密码管理器与系统安全弹窗，支持 ⌘⇧⎋ 一键急停。',
+    'Hybrid AX/UIA tree + vision control with blocked security apps and ⌘⇧⎋ emergency kill-switch.',
+  ],
+  'settings.osControl.openJarvis': ['打开 Jarvis 控制台', 'Open Jarvis Console'],
+  'settings.osControl.killSwitchHint': ['全局急停热键：⌘⇧⎋ / Ctrl+Shift+Esc', 'Global Kill-Switch: ⌘⇧⎋ / Ctrl+Shift+Esc'],
+  'settings.osControl.blockedAppsNote': [
+    '已内置强制黑名单：Keychain Access / 1Password / Bitwarden / 系统安全授权弹窗',
+    'Hardcoded blocklist active: Keychain Access / 1Password / Bitwarden / OS Security Prompts',
+  ],
+
+  // Pillar 1: Jarvis Live Screen & Dual-Mode Voice Overlay
+  'jarvis.title': ['Jarvis 实时看屏与语音操控', 'Jarvis Live Screen & Voice'],
+  'jarvis.subtitle': [
+    '原生无障碍树优先 · 盲区视觉坐标降级 · 双模全双工语音 · 分应用沙箱护栏',
+    'Native AX/UIA Tree First · Vision Fallback · Dual-Mode Voice · Per-App Sandbox',
+  ],
+  'jarvis.killSwitch': ['紧急急停 (Kill-Switch)', 'Emergency Kill-Switch'],
+  'jarvis.killSwitchActive': ['已触发急停（点击恢复）', 'Kill-Switch Armed (Click to Resume)'],
+  'jarvis.voiceModeRealtime': ['Realtime 直连模式', 'Realtime WebSocket'],
+  'jarvis.voiceModeVad': ['本地 VAD+STT+TTS 降级', 'Local VAD+STT+TTS'],
+  'jarvis.voiceStart': ['开始语音会话', 'Start Voice Session'],
+  'jarvis.voiceStop': ['停止语音', 'Stop Voice'],
+  'jarvis.captureScreen': ['实时截屏', 'Capture Screen'],
+  'jarvis.refreshUiTree': ['刷新无障碍树', 'Refresh AX Tree'],
+  'jarvis.refreshWindows': ['刷新窗口列表', 'Refresh Windows'],
+  'jarvis.screenPreview': ['实时桌面画面', 'Live Desktop Preview'],
+  'jarvis.uiTreeTitle': ['无障碍 UI 树检查器 (AX / UIA)', 'Accessibility UI Tree Inspector'],
+  'jarvis.policiesTitle': ['分应用操控权限策略', 'Per-App Sandbox Policy'],
+  'jarvis.auditLogTitle': ['OS 操控审计日志', 'OS Action Audit Log'],
+  'jarvis.policy.allow': ['允许', 'Allow'],
+  'jarvis.policy.ask': ['需审批', 'Ask'],
+  'jarvis.policy.deny': ['禁止', 'Deny'],
+  'jarvis.addPolicy': ['添加应用规则', 'Add App Policy'],
+  'jarvis.close': ['关闭面板', 'Close Overlay'],
+
+  // Pillar 2: 7x24 Event Triggers & Zero-Server IM Remote Bridge
+  'imBridge.title': ['7×24 事件代理与手机 IM 遥控', '7×24 Event Triggers & IM Bridge'],
+  'imBridge.subtitle': [
+    '零公网原生出站长连接（飞书 WS / 钉钉 Stream / Telegram / Discord / 企微）+ 全事件监控与手机卡片审批',
+    'Zero-server outbound IM gateways (Feishu / DingTalk / Telegram / Discord / WeCom), event triggers & mobile approvals',
+  ],
+  'imBridge.tabChannels': ['IM 远程通道', 'IM Channels'],
+  'imBridge.tabTriggers': ['事件触发器', 'Event Triggers'],
+  'imBridge.tabApprovals': ['待审批队列', 'Pending Approvals'],
+  'imBridge.addChannel': ['新增 IM 通道', 'Add IM Channel'],
+  'imBridge.addTrigger': ['新增事件触发器', 'Add Event Trigger'],
+  'imBridge.connect': ['启动连接', 'Connect'],
+  'imBridge.stop': ['停止', 'Stop'],
+  'imBridge.test': ['连通测试', 'Test'],
+  'imBridge.runNow': ['立即检测执行', 'Run Now'],
+  'imBridge.approve': ['批准放行', 'Approve'],
+  'imBridge.reject': ['拒绝拦截', 'Reject'],
+  'imBridge.allowedChats': ['已配对白名单会话 (allowed_chat_ids)', 'Paired Allowed Chat IDs'],
+
+  // Pillar 3: Remote MCP 2025, Ecosystem Marketplace & Local Daemon/CLI
+  'ecosystem.title': ['MCP 2025 与开放生态中心', 'MCP 2025 & Open Ecosystem Hub'],
+  'ecosystem.subtitle': [
+    'Streamable HTTP / OAuth 2.1 PKCE 远程扩展 · GitHub 去中心化技能市场 · 本机 Daemon/CLI 接口',
+    'Streamable HTTP / OAuth 2.1 PKCE · GitHub Skill Marketplace · Local 127.0.0.1 Daemon & CLI',
+  ],
+  'ecosystem.tabMcp': ['远程 MCP 2025', 'Remote MCP 2025'],
+  'ecosystem.tabMarket': ['GitHub 开放市场', 'GitHub Marketplace'],
+  'ecosystem.tabDaemon': ['本机 Daemon 与 CLI', 'Local Daemon & CLI'],
+  'ecosystem.oauthConnect': ['OAuth 2.1 PKCE 授权', 'OAuth 2.1 PKCE Connect'],
+  'ecosystem.oauthRevoke': ['撤销授权', 'Revoke OAuth'],
+  'ecosystem.connectTest': ['连接并探测工具', 'Test & List Tools'],
+  'ecosystem.securityPreview': ['安装前安全 Diff 审查', 'Pre-Install Security Diff'],
+  'ecosystem.installSkill': ['确认安全并安装', 'Confirm & Install'],
+  'ecosystem.daemonStart': ['启动本机 Daemon', 'Start Local Daemon'],
+  'ecosystem.daemonStop': ['停止 Daemon', 'Stop Daemon'],
+  'ecosystem.createToken': ['生成分级 Token', 'Create Scoped Token'],
+  'ecosystem.revokeToken': ['吊销', 'Revoke'],
+  'ecosystem.copyCli': ['复制 CLI 命令', 'Copy CLI Snippet'],
+
+  // Pillar 5: Worktree Sandbox & Eval Replay Lab
+  'worktree.title': ['Swarm 独立 Git Worktree 沙箱', 'Swarm Isolated Git Worktree Sandbox'],
+  'worktree.subtitle': [
+    '每个编码节点在 .claw-worktrees/ 独立分支并行改动，支持统一 Diff 审阅、一键合入与自动回收。',
+    'Each coder node edits in an isolated .claw-worktrees/ branch with unified diff review, 1-click merge & cleanup.',
+  ],
+  'worktree.create': ['创建节点沙箱', 'Create Node Worktree'],
+  'worktree.inspectDiff': ['查看 Diff', 'Inspect Diff'],
+  'worktree.merge': ['一键合入', 'Merge'],
+  'worktree.cleanup': ['清理沙箱', 'Cleanup'],
+  'worktree.mergeAndCleanup': ['合入并清理', 'Merge & Cleanup'],
+
+  'evalLab.title': ['任务时间旅行回放与多模型评测矩阵', 'Time-Travel Replay & Multi-Model Eval Lab'],
+  'evalLab.subtitle': [
+    '从任意历史节点分叉重跑（修改模型或提示词），对比得分、延迟与费用 Pareto 曲线。',
+    'Fork and replay from any historical node with alternate models/prompts and compare score, latency, and cost.',
+  ],
+  'evalLab.runEval': ['运行对比评测', 'Run Eval Matrix'],
+  'evalLab.forkNode': ['选择分叉起点节点', 'Fork From Historical Node'],
+  'evalLab.promptOverride': ['提示词覆写（可选）', 'Prompt Override (Optional)'],
+  'evalLab.modelsLabel': ['对比模型列表（逗号分隔）', 'Comparison Models (comma-separated)'],
 } as const satisfies Record<string, readonly [string, string]>;
 
 export type I18nKey = keyof typeof MESSAGES;

@@ -12,10 +12,15 @@ import {
   BROWSER_READ_ONLY_TOOLS,
   BROWSER_TOOLS,
 } from '@/lib/agi/browser-tools';
+import {
+  DESKTOP_MUTATING_TOOLS,
+  DESKTOP_READ_ONLY_TOOLS,
+  DESKTOP_TOOLS,
+} from '@/lib/v4/computer-use';
 import type { ToolDefinition } from '@/types/tool';
 import type { ToolApprovalRisk } from '@/types/workstation';
 
-export { BROWSER_TOOLS };
+export { BROWSER_TOOLS, DESKTOP_TOOLS };
 
 export const BUILTIN_TOOLS: ToolDefinition[] = [
   {
@@ -295,6 +300,7 @@ export const BUILTIN_TOOLS: ToolDefinition[] = [
     },
   },
   ...BROWSER_TOOLS,
+  ...DESKTOP_TOOLS,
 ];
 
 /** 无需写入审批即可自动放行的只读/纯展示工具集合 */
@@ -309,6 +315,7 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   'create_artifact',
   'spawn_subagent',
   ...BROWSER_READ_ONLY_TOOLS,
+  ...DESKTOP_READ_ONLY_TOOLS,
 ]);
 
 /** 文件写入、持久化修改或有页面提交副作用的浏览器交互类工具 */
@@ -319,8 +326,11 @@ export const WRITE_TOOLS: ReadonlySet<string> = new Set([
   ...BROWSER_MUTATING_TOOLS,
 ]);
 
-/** Shell 命令执行类高危工具 */
-export const SHELL_TOOLS: ReadonlySet<string> = new Set(['run_shell']);
+/** Shell 命令执行及 OS 键鼠注入类高危工具（强制 high 风险审批） */
+export const SHELL_TOOLS: ReadonlySet<string> = new Set([
+  'run_shell',
+  ...DESKTOP_MUTATING_TOOLS,
+]);
 
 /** 判断工具是否属于只读安全工具 */
 export function isReadOnlyTool(toolName: string): boolean {

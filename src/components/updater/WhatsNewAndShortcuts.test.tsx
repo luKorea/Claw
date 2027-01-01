@@ -149,7 +149,7 @@ describe('WhatsNewDialog & ShortcutsOverlay', () => {
     setDefaultModel.mockReset();
     mockedUseHotkeys.mockClear();
     mockedGetVersion.mockReset();
-    mockedGetVersion.mockResolvedValue('3.0.0');
+    mockedGetVersion.mockResolvedValue('4.0.0');
     mockedUseSettings.mockReturnValue({
       settings: {
         defaultModel: 'claude-opus-4-6',
@@ -176,7 +176,7 @@ describe('WhatsNewDialog & ShortcutsOverlay', () => {
 
   it('WhatsNewDialog 导出约定常量并在 zh-CN / en-US 下完整渲染 v2.2.0 / GA 1.0 亮点', () => {
     expect(OPEN_WHATS_NEW_EVENT).toBe('claw:open-whats-new');
-    expect(APP_RELEASE_VERSION).toBe('3.0.0');
+    expect(APP_RELEASE_VERSION).toBe('4.0.0');
 
     const onOpenChange = vi.fn();
     const { rerender } = render(
@@ -184,7 +184,11 @@ describe('WhatsNewDialog & ShortcutsOverlay', () => {
     );
 
     const dialog = screen.getByTestId('whats-new-dialog');
-    expect(dialog).toHaveTextContent('Claw v3.0.0 更新亮点');
+    expect(dialog).toHaveTextContent('Claw v4.0.0 更新亮点');
+    expect(dialog).toHaveTextContent('Jarvis 桌面操控');
+    expect(dialog).toHaveTextContent('远程遥控');
+    expect(dialog).toHaveTextContent('开放生态');
+    expect(dialog).toHaveTextContent('多轨 NLE 剪辑台 2.0');
     expect(dialog).toHaveTextContent('AGI 任务台');
     expect(dialog).toHaveTextContent('长视频导演台');
     expect(dialog).toHaveTextContent('Chrome / Edge CDP');
@@ -206,7 +210,11 @@ describe('WhatsNewDialog & ShortcutsOverlay', () => {
     });
     rerender(<WhatsNewDialog open={true} onOpenChange={onOpenChange} />);
 
-    expect(dialog).toHaveTextContent("What's New in Claw v3.0.0");
+    expect(dialog).toHaveTextContent("What's New in Claw v4.0.0");
+    expect(dialog).toHaveTextContent('Hybrid OS Computer Use & Jarvis Live Voice');
+    expect(dialog).toHaveTextContent('24/7 Event Triggers & Zero-Server IM Remote Control');
+    expect(dialog).toHaveTextContent('Remote MCP 2025 OAuth, Skill Hub & Local Daemon/CLI');
+    expect(dialog).toHaveTextContent('Multi-Track NLE 2.0, Git Worktree Sandbox & GraphRAG');
     expect(dialog).toHaveTextContent('Autonomous DAG Mission Engine & 5-Role Swarm');
     expect(dialog).toHaveTextContent('Last-Frame Continuation, AI Storyboard & FFmpeg Stitch');
     expect(dialog).toHaveTextContent('Zero-Dep Local Chrome / Edge CDP Agent');

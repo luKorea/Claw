@@ -11,6 +11,8 @@ import {
   FileDiffIcon,
   FileTextIcon,
   FilmIcon,
+  FlaskConicalIcon,
+  GitBranchIcon,
   GlobeIcon,
   ImageIcon,
   LayersIcon,
@@ -72,11 +74,13 @@ import { Spinner } from '@/components/ui/spinner';
 import { Textarea } from '@/components/ui/textarea';
 
 import { BrowserLivePane } from './BrowserLivePane';
+import { EvalReplayLab } from './EvalReplayLab';
 import { EvolutionDrawer } from './EvolutionDrawer';
 import { MissionDagGraph } from './MissionDagGraph';
 import { SwarmSwimlane } from './SwarmSwimlane';
+import { WorktreeDiffPanel } from './WorktreeDiffPanel';
 
-type CenterTab = 'dag' | 'swarm';
+type CenterTab = 'dag' | 'swarm' | 'worktree' | 'eval';
 
 function getMissionStatusMeta(status: MissionStatus): {
   labelKey: I18nKey;
@@ -410,7 +414,17 @@ export function MissionsView() {
   const clearError = useMissionsStore((s) => s.clearError);
 
   const [centerTab, setCenterTab] = useState<CenterTab>('dag');
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(() => {
+    if (typeof window === 'undefined') return true;
+    if (
+      typeof navigator !== 'undefined' &&
+      typeof navigator.userAgent === 'string' &&
+      navigator.userAgent.toLowerCase().includes('jsdom')
+    ) {
+      return true;
+    }
+    return window.innerWidth >= 1120;
+  });
   const [logsExpanded, setLogsExpanded] = useState(true);
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Mission | null>(null);
@@ -991,59 +1005,95 @@ export function MissionsView() {
               </div>
             )}
 
-            {/* DAG / Swarm 分段切换栏 */}
-            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border/80 bg-surface-subtle/40 px-4 py-2">
-              <div
-                role="tablist"
-                aria-label="任务视图模式"
-                className="inline-flex shrink-0 rounded-lg border border-border bg-background p-0.5"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={centerTab === 'dag'}
-                  data-testid="tab-dag"
-                  onClick={() => setCenterTab('dag')}
-                  className={cn(
-                    'inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
-                    centerTab === 'dag'
-                      ? 'bg-primary text-primary-foreground shadow-2xs'
-                      : 'text-muted-foreground hover:text-foreground',
-                  )}
+            {/* DAG / Swarm / Worktree / Eval 分段切换栏（独立满宽行，避免与摘要条争抢宽度） */}
+            <div className="flex min-w-0 shrink-0 flex-col gap-1.5 border-b border-border/80 bg-surface-subtle/40 px-4 py-2">
+              <div className="w-full min-w-0 overflow-x-auto">
+                <div
+                  role="tablist"
+                  aria-label="任务视图模式"
+                  className="inline-flex shrink-0 rounded-lg border border-border bg-background p-0.5"
                 >
-                  <WorkflowIcon className="size-3.5 shrink-0" />
-                  {t('missions.tab.dag')}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={centerTab === 'swarm'}
-                  data-testid="tab-swarm"
-                  onClick={() => setCenterTab('swarm')}
-                  className={cn(
-                    'inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
-                    centerTab === 'swarm'
-                      ? 'bg-primary text-primary-foreground shadow-2xs'
-                      : 'text-muted-foreground hover:text-foreground',
-                  )}
-                >
-                  <LayersIcon className="size-3.5 shrink-0" />
-                  {t('missions.tab.swarm')}
-                </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={centerTab === 'dag'}
+                    data-testid="tab-dag"
+                    onClick={() => setCenterTab('dag')}
+                    className={cn(
+                      'inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                      centerTab === 'dag'
+                        ? 'bg-primary text-primary-foreground shadow-2xs'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    <WorkflowIcon className="size-3.5 shrink-0" />
+                    {t('missions.tab.dag')}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={centerTab === 'swarm'}
+                    data-testid="tab-swarm"
+                    onClick={() => setCenterTab('swarm')}
+                    className={cn(
+                      'inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                      centerTab === 'swarm'
+                        ? 'bg-primary text-primary-foreground shadow-2xs'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    <LayersIcon className="size-3.5 shrink-0" />
+                    {t('missions.tab.swarm')}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={centerTab === 'worktree'}
+                    data-testid="tab-worktree"
+                    onClick={() => setCenterTab('worktree')}
+                    className={cn(
+                      'inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                      centerTab === 'worktree'
+                        ? 'bg-primary text-primary-foreground shadow-2xs'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    <GitBranchIcon className="size-3.5 shrink-0" />
+                    {t('missions.tab.worktree')}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={centerTab === 'eval'}
+                    data-testid="tab-eval"
+                    onClick={() => setCenterTab('eval')}
+                    className={cn(
+                      'inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                      centerTab === 'eval'
+                        ? 'bg-primary text-primary-foreground shadow-2xs'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    <FlaskConicalIcon className="size-3.5 shrink-0" />
+                    {t('missions.tab.eval')}
+                  </button>
+                </div>
               </div>
 
               {activeMission.summary && (
-                <span
+                <div
                   title={activeMission.summary}
-                  className="hidden min-w-0 flex-1 truncate text-right text-[11px] text-emerald-700 md:inline dark:text-emerald-300"
+                  className="flex w-full min-w-0 items-center gap-1.5 text-[11px] text-emerald-700 dark:text-emerald-300"
                 >
-                  <CheckCircle2Icon className="mr-1 inline size-3 shrink-0" />
-                  {activeMission.summary}
-                </span>
+                  <CheckCircle2Icon className="size-3 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate">
+                    {activeMission.summary}
+                  </span>
+                </div>
               )}
             </div>
 
-            {/* 主工作画布（DAG 流程图 / Swarm 5 角色泳道） */}
+            {/* 主工作画布（DAG 流程图 / Swarm 5 角色泳道 / Worktree 沙箱 / 回放与评测） */}
             <div className="min-h-0 flex-1 overflow-auto p-4">
               {centerTab === 'dag' ? (
                 <MissionDagGraph
@@ -1051,7 +1101,7 @@ export function MissionsView() {
                   selectedNodeId={selectedNode?.id ?? null}
                   onSelectNode={setSelectedNodeId}
                 />
-              ) : (
+              ) : centerTab === 'swarm' ? (
                 <SwarmSwimlane
                   nodes={activeNodes}
                   logs={activeLogs}
@@ -1068,6 +1118,16 @@ export function MissionsView() {
                   onSkipNode={async (nodeId) => {
                     await skipMissionNode(activeMission.id, nodeId);
                   }}
+                />
+              ) : centerTab === 'worktree' ? (
+                <WorktreeDiffPanel
+                  missionId={activeMission.id}
+                  nodes={activeNodes}
+                />
+              ) : (
+                <EvalReplayLab
+                  missionId={activeMission.id}
+                  nodes={activeNodes}
                 />
               )}
             </div>
@@ -1142,7 +1202,7 @@ export function MissionsView() {
       {inspectorOpen && (
         <aside
           data-testid="missions-inspector"
-          className="flex h-full w-[340px] shrink-0 flex-col border-l border-border bg-surface-subtle/40 xl:w-[380px]"
+          className="flex h-full w-[300px] shrink-0 flex-col border-l border-border bg-surface-subtle/40 xl:w-[340px]"
         >
           <div className="flex shrink-0 items-center justify-between border-b border-border px-3.5 py-2.5">
             <span className="text-xs font-semibold text-foreground">

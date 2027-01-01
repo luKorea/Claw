@@ -4,7 +4,9 @@ import {
   EyeIcon,
   FolderCheckIcon,
   GlobeIcon,
+  LockIcon,
   MonitorIcon,
+  RadioIcon,
   RefreshCwIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
@@ -445,13 +447,62 @@ export function ToolsSection() {
         </Card>
       </section>
 
+      {/* OS Computer Use Sandbox (Jarvis Mode) Card */}
+      <section
+        data-testid="os-computer-use-settings"
+        className="space-y-3 border-t pt-5"
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <RadioIcon className="size-4 shrink-0 text-primary" />
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold">
+                {t('settings.osControl.title')}
+              </h3>
+              <p className="text-xs text-muted-foreground">
+                {t('settings.osControl.desc')}
+              </p>
+            </div>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            data-testid="open-jarvis-from-settings-btn"
+            onClick={() => {
+              if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('claw:open-jarvis'));
+              }
+            }}
+            className="h-7.5 shrink-0 gap-1.5 text-xs"
+          >
+            <RadioIcon className="size-3.5" />
+            {t('settings.osControl.openJarvis')}
+          </Button>
+        </div>
+
+        <Card className="space-y-2.5 p-4 shadow-2xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-medium text-foreground">
+              <LockIcon className="size-3.5 text-rose-600 dark:text-rose-400" />
+              <span>{t('settings.osControl.blockedAppsNote')}</span>
+            </div>
+            <Badge variant="outline" className="font-mono text-[10.5px]">
+              {t('settings.osControl.killSwitchHint')}
+            </Badge>
+          </div>
+          <p className="text-[11px] leading-relaxed text-muted-foreground">
+            包含 6 项 OS 桌面操控工具（desktop_list_windows、desktop_capture_screen、desktop_ui_tree、desktop_click、desktop_type、desktop_hotkey），严格受分应用 allow/ask/deny 策略与全局急停开关保护。
+          </p>
+        </Card>
+      </section>
+
       {/* Builtin Tools Categorized Grid */}
       <section className="space-y-4 border-t pt-5">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
             <h3 className="text-sm font-semibold">内置工具</h3>
             <p className="mt-1 text-xs text-muted-foreground">
-              Claw 3.0 内置 {BUILTIN_TOOLS.length} 项自主工具（含本机 CDP Browser Agent），关闭后模型将不可调用。写文件与终端执行受工作区审批模式保护。
+              Claw 4.0 内置 {BUILTIN_TOOLS.length} 项自主工具（含本机 CDP Browser Agent 与 6 项 OS 桌面操控工具），关闭后模型将不可调用。写文件、终端与桌面操控受审批与沙箱策略保护。
             </p>
           </div>
           <Badge variant="secondary" className="tabular-nums">

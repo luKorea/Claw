@@ -66,6 +66,21 @@ const AutomationsView = lazy(() =>
     default: m.AutomationsView,
   })),
 );
+const ImBridgeView = lazy(() =>
+  import('@/components/studios/ImBridgeView').then((m) => ({
+    default: m.ImBridgeView,
+  })),
+);
+const EcosystemHubView = lazy(() =>
+  import('@/components/studios/EcosystemHubView').then((m) => ({
+    default: m.EcosystemHubView,
+  })),
+);
+const JarvisOverlay = lazy(() =>
+  import('@/components/jarvis/JarvisOverlay').then((m) => ({
+    default: m.JarvisOverlay,
+  })),
+);
 const AnalyticsView = lazy(() =>
   import('@/components/studios/AnalyticsView').then((m) => ({
     default: m.AnalyticsView,
@@ -104,7 +119,7 @@ const ShortcutsOverlay = lazy(() =>
 
 // 与 WhatsNewDialog.tsx 保持同值，避免静态导入懒加载弹窗进入主入口分包
 const OPEN_WHATS_NEW_EVENT = 'claw:open-whats-new';
-const APP_RELEASE_VERSION = '3.0.0';
+const APP_RELEASE_VERSION = '4.0.0';
 
 function LazyViewFallback({ transparent = false }: { transparent?: boolean }) {
   return (
@@ -271,6 +286,7 @@ function WorkstationShell() {
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [whatsNewOpen, setWhatsNewOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [jarvisOpen, setJarvisOpen] = useState(false);
   const whatsNewAutoOpenedRef = useRef(false);
 
   const { settings, keys, configuredProviders } = useSettings();
@@ -366,16 +382,22 @@ function WorkstationShell() {
     if (!customProvidersHydrated) void hydrateCustomProviders();
   }, [customProvidersHydrated, hydrateCustomProviders]);
 
-  // 允许从设置或其他入口重新唤起首次引导向导与更新日志弹窗
+  // 允许从设置或其他入口重新唤起首次引导向导、更新日志与 Jarvis 实时看屏语音面板
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
     const handleOpenOnboarding = () => setOnboardingOpen(true);
     const handleOpenWhatsNew = () => setWhatsNewOpen(true);
+    const handleOpenJarvis = () => setJarvisOpen(true);
+    const handleToggleJarvis = () => setJarvisOpen((prev) => !prev);
     window.addEventListener('claw:open-onboarding', handleOpenOnboarding);
     window.addEventListener(OPEN_WHATS_NEW_EVENT, handleOpenWhatsNew);
+    window.addEventListener('claw:open-jarvis', handleOpenJarvis);
+    window.addEventListener('claw:toggle-jarvis', handleToggleJarvis);
     return () => {
       window.removeEventListener('claw:open-onboarding', handleOpenOnboarding);
       window.removeEventListener(OPEN_WHATS_NEW_EVENT, handleOpenWhatsNew);
+      window.removeEventListener('claw:open-jarvis', handleOpenJarvis);
+      window.removeEventListener('claw:toggle-jarvis', handleToggleJarvis);
     };
   }, []);
 
@@ -554,12 +576,41 @@ function WorkstationShell() {
     [],
   );
 
+  useHotkeys(
+    'mod+shift+j',
+    (e) => {
+      e.preventDefault();
+      setJarvisOpen((prev) => !prev);
+    },
+    { enableOnFormTags: true },
+    [],
+  );
+
+  useHotkeys(
+    'mod+shift+escape',
+    (e) => {
+      e.preventDefault();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('claw:jarvis-kill-switch'));
+      }
+      void import('@/lib/v4/computer-use')
+        .then(({ desktopEmergencyStop }) =>
+          desktopEmergencyStop(true, 'Global hotkey (Cmd/Ctrl+Shift+Esc)'),
+        )
+        .catch(() => {});
+    },
+    { enableOnFormTags: true },
+    [],
+  );
+
   return (
     <div className="flex h-full w-full max-w-full min-w-0 overflow-hidden bg-background text-foreground">
       <ActivityRail
         sidebarCollapsed={sidebarCollapsed}
         onToggleSidebar={handleToggleSidebar}
         onOpenSettings={openSettings}
+        jarvisOpen={jarvisOpen}
+        onToggleJarvis={() => setJarvisOpen((prev) => !prev)}
       />
 
       {activeNavView === 'chat' && (
@@ -617,6 +668,10 @@ function WorkstationShell() {
                 <MemoryView />
               ) : activeNavView === 'automations' ? (
                 <AutomationsView />
+              ) : activeNavView === 'im-bridge' ? (
+                <ImBridgeView />
+              ) : activeNavView === 'ecosystem' ? (
+                <EcosystemHubView />
               ) : (
                 <AnalyticsView />
               )}
@@ -671,6 +726,15 @@ function WorkstationShell() {
           <ShortcutsOverlay
             open={shortcutsOpen}
             onOpenChange={setShortcutsOpen}
+          />
+        </Suspense>
+      )}
+
+      {jarvisOpen && (
+        <Suspense fallback={null}>
+          <JarvisOverlay
+            open={jarvisOpen}
+            onClose={() => setJarvisOpen(false)}
           />
         </Suspense>
       )}

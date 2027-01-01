@@ -1,5 +1,6 @@
 pub mod ffmpeg_stitch;
 mod image;
+pub mod nle_timeline;
 mod storage;
 mod types;
 mod video;
@@ -33,6 +34,13 @@ pub use types::{
 pub use ffmpeg_stitch::{
     detect_ffmpeg_status, extract_video_last_frame, stitch_storyboard_video, FfmpegStatus,
     StitchShotInput, StitchStoryboardInput, StitchStoryboardResult,
+};
+#[allow(unused_imports)]
+pub use nle_timeline::{
+    delete_cast_profile, get_nle_timeline, list_cast_profiles, render_nle_timeline,
+    save_nle_timeline, submit_lipsync_job, upsert_cast_profile, CastProfile, CastProfileInput,
+    LipSyncJobInput, LipSyncJobResult, NleCaptionOverlayFrame, NleCaptionStyle, NleClip,
+    NleTimeline, NleTrack, RenderNleTimelineInput, RenderNleTimelineResult, SaveNleTimelineInput,
 };
 #[allow(unused_imports)]
 pub use video_protocol::{
